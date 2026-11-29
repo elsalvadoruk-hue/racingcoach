@@ -15,6 +15,24 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, text, capture, token=''):
         return await self.service.ask(LocalQuestion(owner='test-owner',capture_id=capture,text=text,dialogue_id=token))
 
+    async def test_car_gap_transcript_keeps_raw_text_and_requires_target_confirmation(self):
+        for index, text in enumerate(('차 간격 알려 줘.', '차와 간격 알려 줘.')):
+            with self.subTest(text=text), patch('pit_voice_commands.execute') as execute:
+                capture=f'gap-{index}'
+                self.runtime.recognize=lambda *args: {'text':text, 'asr_ms':100}
+                first=await self.service.ask(LocalQuestion(owner='test-owner',capture_id=capture,audio_base64=fixtures.wav()))
+                self.assertEqual(first['dialogue']['kind'],'clarification')
+                self.assertEqual(first['spoken_text'],'앞차 간격이요?')
+                stored=self.store.get(capture)
+                self.assertEqual(stored['text'],text)
+                self.assertEqual(stored['context']['local_question']['classifier_version'],11)
+                self.assertIsNone(stored['context']['local_question']['topic'])
+                reply=await self.ask('아니 뒤차 간격',capture+'-answer',first['dialogue']['id'])
+                self.assertEqual(reply['note']['context']['local_question']['topic'],'behind')
+                self.assertFalse(reply['note']['context']['local_question']['dialogue']['confirmed'])
+                self.assertIn('뒤차',reply['spoken_text'])
+                execute.assert_not_called()
+
     async def test_confirmation_and_timeout_are_saved_without_sdk(self):
         now=[100.]
         self.service.dialogue.clock=lambda:now[0]

@@ -19,8 +19,8 @@ const WAIT_REASONS = new Set(['radio_disconnected', 'overlap', 'stale_frame', 'p
   'call_spacing', 'render_busy', 'queue_priority', 'eligible', 'render_deferred',
   'audio_unavailable', 'playback_declined']);
 
-export function createRadioWait(key, now, speechRequired) {
-  return ['lap_time', 'personal_best'].includes(key) || Number.isFinite(speechRequired)
+export function createRadioWait(key, now, speechRequired, dynamic = false) {
+  return dynamic || ['lap_time', 'personal_best'].includes(key) || Number.isFinite(speechRequired)
     ? { first: now, observations: 0, elapsed_ms: 0, reasons: {}, last_reason: null } : undefined;
 }
 
@@ -38,10 +38,10 @@ export function snapshotRadioWait(wait) {
     ...(wait.preparation ? { preparation: { ...wait.preparation } } : {}) } : undefined;
 }
 
-export function observeRadioPreparation(wait, status, now = Date.now()) {
+export function observeRadioPreparation(wait, status, now = Date.now(), details = {}) {
   if (!wait) return;
   const elapsed = Math.min(120000, Math.max(0, now - wait.first));
   wait.preparation = status === 'requested'
-    ? { requests: Math.min(255, (wait.preparation?.requests || 0) + 1), requested_ms: elapsed, status }
-    : { ...wait.preparation, response_ms: elapsed, status };
+    ? { requests: Math.min(255, (wait.preparation?.requests || 0) + 1), requested_ms: elapsed, status, ...details }
+    : { requests: 0, ...wait.preparation, response_ms: elapsed, status, ...details };
 }

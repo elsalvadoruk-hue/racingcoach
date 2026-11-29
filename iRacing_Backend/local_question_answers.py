@@ -6,6 +6,7 @@ from radio_buttons import TOPICS as BUTTON_TOPICS, wordings as button_wordings
 from radio_phrases import build
 import local_question_details as details
 import local_question_audio as question_audio
+from precision_audio import fuel_caveat
 
 
 EXTRA_TOPICS = {
@@ -140,7 +141,7 @@ def wordings(topic, context, style='default'):
         short = number(view.get('fuel_finish_shortfall_l'))
         if short is None or short < 0:
             return []
-        if short > 0:
+        if short > 0 and (view.get('fuel_evidence') or {}).get('verdict') != 'BORDERLINE':
             return [phrase('fuel_short_by', short=math.ceil(short))]
         # No prepared yes/no sentence: read the range and finish distance as a
         # pair, never tell a driver to stop saving or change their pace.
@@ -187,7 +188,9 @@ def _groups(topic, context, style, detail):
     words = wordings(topic, context, style)
     if not words:
         return []
-    groups = [(topic, words)]
+    caveat = fuel_caveat(topic, context.get('pit_wall') or {})
+    # Keep the caveat and the calculation atomic if a required clip is missing.
+    groups = [(topic, ([caveat] if caveat else []) + words)]
     if topic == 'fuel_finish' and (number((context.get('pit_wall') or {}).get('fuel_finish_shortfall_l')) or 0) > 0:
         extra = wordings('fuel_add', context, style)
         if extra:
@@ -205,7 +208,7 @@ def _groups(topic, context, style, detail):
             caveats.append(('strategy', details.LINES['fuel_energy_short']))
         # A no-stop fuel question must not lose a known non-fuel reason for a
         # stop just because that caveat's recording is missing. Keep it atomic.
-        groups[0] = (topic, words + caveats)
+        groups[0] = (topic, groups[0][1] + caveats)
     if detail in ('short', 'short_explain'):
         if topic == 'catch_ahead':
             # Preserve both a prediction and its remaining race distance.

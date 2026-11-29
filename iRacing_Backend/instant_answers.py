@@ -53,6 +53,9 @@ def catch_sentences(view):
 
 def instant_answer(text, context, live=None):
     """(role, sentences) for a question answered from prepared sentences, else None."""
+    from voice_intent_guards import handling_statement
+    if handling_statement(text):
+        return None
     compact = ''.join((text or '').split())
     snapshot = context.get('snapshot') or {}
     view = context.get('pit_wall') or {}

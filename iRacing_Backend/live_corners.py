@@ -8,6 +8,7 @@ and never produce advice.
 """
 from collections import deque
 import math
+import statistics
 
 BRAKE_ON, THROTTLE_ON, THROTTLE_FULL = .08, .20, .95
 MIN_LOSS_S = .10
@@ -82,7 +83,7 @@ class LiveCornerCoach:
         self.lap = {}
         self.brake_onset = None
         self.review = None
-        # A small per-lap history is read only by explicit speech questions.
+        # A bounded per-lap history serves questions and recurring-loss selection.
         # Keep all comparable deltas: omission from the top-three review does
         # not mean a corner had no loss. No new per-frame work or disk writes.
         self.question_history = deque(maxlen=5)
@@ -252,11 +253,22 @@ class LiveCornerCoach:
                        'best_gain': gains[0] if gains else None,
                        'total_loss_s': round(sum(c['delta_s'] for c in losses), 2)}
         if losses:
-            worst, source = losses[0], passes[losses[0]['id']]
+            # Prefer a persistent loss over a single unusually slow pass. All
+            # three consecutive laps need a clean solo observation of this corner.
+            recent = list(self.question_history)[-3:]
+            recurring = []
+            if len(recent) == 3 and [r['lap'] for r in recent] == list(range(lap_number-2,lap_number+1)):
+                for item in losses:
+                    deltas = [next((c['delta_s'] for c in row['corners'] if c['id']==item['id']),None) for row in recent]
+                    if all(delta is not None and delta >= MIN_LOSS_S for delta in deltas):
+                        recurring.append((statistics.median(deltas),item))
+            worst = max(recurring,key=lambda pair:pair[0])[1] if recurring else losses[0]
+            source = passes[worst['id']]
             reference = best[worst['id']]
             until = reference.get('brake_pct') if reference.get('brake_pct') is not None else source['entry_pct']
             self.focus = {'id': worst['id'], 'number': worst['number'], 'call': worst.get('call'), 'cause': worst['cause'], 'until_pct': until, 'loss_s': worst['delta_s'],
-                          'text': f'{lap_number}랩 ' + describe(worst), 'announced': False}
+                          'text': ('최근 3랩 연속 손실이 관측된 구간입니다. ' if recurring else '') + f'{lap_number}랩 ' + describe(worst),
+                          'recurring_laps': 3 if recurring else 1, 'announced': False}
 
     @staticmethod
     def _eligible(item):

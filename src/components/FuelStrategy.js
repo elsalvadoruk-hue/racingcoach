@@ -13,6 +13,18 @@ const pitTarget = {
   plan_both_early: '연료와 가상 에너지 모두 부족 · 정차 앞당기기', plan_both_save: '연료·가상 에너지 동시 절약으로 예정 유지 가능',
 };
 
+function ResourceEvidence({ evidence, unit, label }) {
+  if (!evidence?.consumption_range?.every(measured) || evidence.consumption_range.length !== 2) return null;
+  const range = values => values.map(value => value.toFixed(2)).join('~');
+  return <div className="text-sm text-muted-foreground">
+    <p>{label} 관측 범위 · 최근 {evidence.observed_laps}랩 · {range(evidence.consumption_range)} {unit}/랩</p>
+    {evidence.verdict === 'BORDERLINE' && <p>소비량 변화에 따라 완주 가능 여부가 달라집니다. 급유·정차 계획을 확인하세요.</p>}
+    {evidence.additional_range?.every(measured) && <p>현재 완주 거리 기준 추가 필요량 {range(evidence.additional_range)} {unit}{label === '연료' ? ' · 설정한 안전 여유 포함' : ''}</p>}
+    {evidence.extra_lap_additional_range?.every(measured) && <p>한 랩 더 달리는 경우 {range(evidence.extra_lap_additional_range)} {unit} 추가 필요 · 기본 급유량에 자동 합산하지 않습니다.</p>}
+    <p>관측 범위이며 이후 소비량을 보장하지 않습니다.{evidence.state === 'PROVISIONAL' ? ' 관측 랩이 적어 잠정 계산입니다.' : ''}</p>
+  </div>;
+}
+
 // Uses the server's estimate and goal, so an unsent settings edit cannot relabel an older estimate.
 export default function FuelStrategy({ view }) {
   if (!view) return null;
@@ -42,6 +54,8 @@ export default function FuelStrategy({ view }) {
       {plan?.track_limit?.observed_line && <p>같은 코너에서 정상 라인보다 주행 거리가 {meters(plan.track_limit.observed_line.one_x_shorter_m)} 짧았던 기록은 1x와 탈출까지 {plan.track_limit.observed_line.one_x_gain_s}초 이득,
         {' '}{meters(plan.track_limit.observed_line.penalty_shorter_m)} 짧았던 기록은 페널티 신호가 있었습니다.</p>}
       <p>{fuelKnown ? `현재 연료 ${view.fuel_l.toFixed(2)} L` : '현재 연료 미확인'} · {useKnown ? `관측 ${count}랩 · ${view.fuel_l_per_lap.toFixed(3)} L/랩` : '소비량 관측 대기'}</p>
+      {fuelKnown && useKnown && <ResourceEvidence evidence={distanceKnown ? view.fuel_evidence : view.fuel_evidence && { ...view.fuel_evidence, additional_range:null, extra_lap_additional_range:null, verdict:'UNKNOWN' }} unit="L" label="연료" />}
+      {view.game === 'lmu' && measured(view.energy_pct) && <ResourceEvidence evidence={distanceKnown ? view.energy_evidence : view.energy_evidence && { ...view.energy_evidence, additional_range:null, extra_lap_additional_range:null, verdict:'UNKNOWN' }} unit="%" label="가상 에너지" />}
       {count > 0 && count < 3 && <p className="text-sm text-muted-foreground">관측 랩이 적어 잠정 계산입니다. 추가 랩에 따라 전략이 달라질 수 있습니다.</p>}
       <p>{distanceKnown ? `예상 남은 거리 ${view.remaining_laps.toFixed(2)}랩` : '완주 거리 미확인'} · {methods[view.finish_method] || '거리 계산 근거 미확인'}</p>
       {measured(view.reserve_laps) && <p>안전 여유 {view.reserve_laps.toFixed(1)}랩{useKnown && measured(view.fuel_reserve_l) ? ` · ${view.fuel_reserve_l.toFixed(2)} L` : ''}{mode === 'finish' ? ' · 완주 절약 목표에는 제외, 급유량에는 포함' : mode === 'reserve' ? ' · 절약 목표와 급유량에 포함' : ' · 급유량에 포함'}</p>}

@@ -204,7 +204,10 @@ def parse_measure(value, kind):
 
 
 def choose_role(text, history=()):
+    from voice_intent_guards import handling_statement, finish_fuel_question
     compact = ''.join(text.split())
+    if handling_statement(text):
+        return 'coach'
     if any(w in compact for w in ('수리', '데미지', '대미지', '손상', '패널티', '경고등', '오일압력', '수온', '유온', '고장', '검은깃발')):
         return 'race'
     if target_position(text) is not None or any(w in compact for w in ('거리차', '따라와', '따라오', '쫓아', '앞차', '뒤차', '뒤에서', '앞에서', '뒤에있는차', '앞에있는차')):
@@ -213,7 +216,7 @@ def choose_role(text, history=()):
         return 'race' if any(w in compact for w in ('왜', '분석', '자세히', '느려', '빨라')) else 'spotter'
     if any(w in compact for w in ('순위', '몇등')) and not any(w in compact for w in ('피트', '전략', '앞차', '뒤차', '간격')):
         return 'spotter'
-    if any(word in compact for word in ('연료', '연비', '절약', '급유', '피트', '전략', '완주가능', '끝까지', '언더컷', '오버컷', '몇리터', '타이어교체')):
+    if finish_fuel_question(text) or any(word in compact for word in ('연료', '연비', '절약', '급유', '피트', '전략', '완주가능', '언더컷', '오버컷', '몇리터', '타이어교체')):
         return 'strategy'
     if any(word in compact for word in ('앞차', '뒤차', '순위', '몇등', '간격', '페이스', '황기', '경기상황', '레이스상황', '남은경기', '레이스얼마', '경기얼마', '다른클래스', '멀티클래스', '트래픽')):
         return 'race'
@@ -250,7 +253,7 @@ class RaceEngineer:
         self.stints = {}
 
     def ingest(self, race, run_id, session_time):
-        if self.run_id != run_id:
+        if self.run_id != run_id or self.race_at is not None and session_time < self.race_at:
             self.reset()
             self.run_id = run_id
         race = race or {}
@@ -429,7 +432,25 @@ class RaceEngineer:
 
     def view(self, snapshot, fuel_use=None, fuel_laps=0, reserve_laps=.5, pit_loss_s=None, fuel_save_mode='finish'):
         race = self.race
-        active = (str(race.get('session_type', '')).lower() == 'race' and race.get('state') in (4, 5)
+        state = race.get('state')
+        sample_time = numeric(snapshot.get('session_time'))
+        fresh = (snapshot.get('run_id', self.run_id) == self.run_id and self.race_at is not None
+                 and sample_time is not None and 0 <= sample_time - self.race_at <= 2)
+        completed, pct = numeric(snapshot.get('lap_completed')), numeric(snapshot.get('distance_pct'))
+        player_progress = (completed + pct if completed is not None and completed >= 0
+                           and pct is not None and 0 <= pct < 1 else None)
+        finish_pending = False
+        # Scoring arrives at 1 Hz; the SDK snapshot can already be in Checkered
+        # while scoring still says Racing. Its positive countdown now belongs to
+        # the finish waiting period, not to additional racing laps.
+        if snapshot.get('session_state') == 5 and state == 4:
+            state = 5
+            finish_pending = not fresh or player_progress is None
+            if not finish_pending and self.final_progress is None:
+                self.final_progress = math.floor(player_progress) + 1
+        elif fresh and snapshot.get('session_state') in (0, 1, 2, 3, 6):
+            state = snapshot['session_state']
+        active = (str(race.get('session_type', '')).lower() == 'race' and state in (4, 5)
                   and not int(snapshot.get('session_flags') or race.get('flags') or 0) & 0x1)
         own = next((c for c in race.get('cars', []) if c['idx'] == race.get('player_idx')), None)
         def pace(car):
@@ -440,6 +461,8 @@ class RaceEngineer:
             lap, pct = numeric(car.get('lap_completed')), numeric(car.get('distance_pct'))
             return lap + pct if lap is not None and lap >= 0 and pct is not None and 0 <= pct <= 1 else None
         own_progress = progress(own) if own else None
+        if state == 5 and fresh and player_progress is not None:
+            own_progress = player_progress
         observed_position = positive(own.get('class_position')) if own else None
         position = confirmed_position(race, snapshot, self.race_at)
         rivals = [c for c in race.get('cars', []) if own and own.get('class_id') is not None
@@ -494,7 +517,7 @@ class RaceEngineer:
         method = None
         fraction = None
         finish = None
-        if active and own_progress is not None:
+        if active and own_progress is not None and not finish_pending:
             total = limit_value(race.get('total_laps'))
             if total:
                 remaining, method = max(0, total - own_progress), 'LAP_LIMIT'
@@ -534,7 +557,7 @@ class RaceEngineer:
                 lapped_remaining = max(0, math.ceil(finish_s / own_pace + own_pct) - own_pct)
                 if lapped_remaining < remaining:
                     remaining, method = lapped_remaining, 'LEADER_FINISH_ESTIMATE'
-            if (race.get('state') != 5 and time_left is not None and 0 <= time_left < 86400 and own_pace and leader_pace
+            if (state != 5 and time_left is not None and 0 <= time_left < 86400 and own_pace and leader_pace
                     and leader_pct is not None and 0 <= leader_pct <= 1 and own_pct is not None):
                 # The leader's first crossing after the clock runs out ends the race; the player
                 # finishes at his own next crossing after that (checked against 29 timed races).
@@ -563,7 +586,7 @@ class RaceEngineer:
                               # A leader who crosses just after zero, or a player who just misses the flag, means a lap more.
                               'may_extend': leader_after < leader_tolerance or (not leader_is_own and own_after < own_tolerance),
                               'may_shorten': leader_before < leader_tolerance or (not leader_is_own and own_before < own_tolerance)}
-            if race.get('state') == 5 and self.final_progress is not None:
+            if state == 5 and self.final_progress is not None:
                 remaining, method = max(0, self.final_progress - own_progress), 'PLAYER_FINAL_LAP'
         # Keep the player's finish crossing before remaining distance is rounded for display.
         # A cached 1 Hz view can then be checked against a newer completed-lap sample.
@@ -624,7 +647,8 @@ class RaceEngineer:
                     rejoin_close = {'idx': car['idx'], 'class_position': positive(car.get('class_position')),
                                     'margin_s': round(margin, 1), 'stint_laps': stint_laps}
         traffic = []
-        if own and own.get('class_id') is not None and own_pace and len(self.paces.get(own['idx'], [])) >= 3:
+        if (own and own.get('on_pit_road') is False and snapshot.get('on_pit_road') is False
+                and own.get('class_id') is not None and own_pace and len(self.paces.get(own['idx'], [])) >= 3):
             for car in race.get('cars', []):
                 pct = numeric(car.get('distance_pct'))
                 if (car.get('class_id') is None or car['class_id'] == own['class_id']
@@ -636,10 +660,15 @@ class RaceEngineer:
                 if gap <= 3 + 1e-9:
                     traffic.append({**describe(car), 'side': 'ahead' if delta >= 0 else 'behind',
                                     'gap_estimate_s': round(gap, 1)})
-        return {'active': active, 'session_type': race.get('session_type'), 'state': race.get('state'),
+        from resource_evidence import consumption_evidence
+        fuel_evidence = consumption_evidence(snapshot.get('fuel_consumption_samples'), fuel, remaining,
+                                             reserve_laps, bool(finish and finish['may_extend']))
+        return {'active': active, 'session_type': race.get('session_type'), 'state': state,
+                'fuel_evidence': fuel_evidence,
+                'finish_state_pending': finish_pending,
                 'flags': race.get('flags'), 'class_position': position, 'observed_class_position': observed_position,
                 'position_source': ('SCORING_PROGRESS_CHECKED' if position else 'UNCONFIRMED') if race.get('game') == 'iracing' else race.get('position_source'),
-                'time_remaining_s': race.get('time_remaining_s'), 'pace_s': own_pace,
+                'time_remaining_s': 0 if state == 5 else race.get('time_remaining_s'), 'pace_s': own_pace,
                 'pace_samples': len(self.paces.get(own['idx'], [])) if own else 0,
                 'ahead': neighbor(-1), 'behind': neighbor(1),
                 'other_class_traffic': sorted(traffic, key=lambda c: c['gap_estimate_s']),
@@ -687,13 +716,20 @@ class RaceEngineer:
         return target
 
     def candidates(self, view, snapshot, context, notes=()):
-        if not view['active']:
+        if (not view['active'] or view.get('finish_state_pending')
+                or snapshot.get('session_state') == 5 and view.get('state') == 4):
             return []
         reports = []
-        def add(key, role, text=None, priority=1, token=None, cooldown=180, short_text=None, speech_key=None, phrase=None, also=()):
+        def add(key, role, text=None, priority=1, token=None, cooldown=180, short_text=None, speech_key=None, phrase=None, also=(), precision=None):
             # The wording only advances after a delivery, so repeated polls select the same clip.
             seed = self.spoken.get(key, 0)
-            if phrase:
+            if precision:
+                from precision_audio import wording
+                approved_role, spoken = wording(precision)
+                assert approved_role == role
+                speech = dict(speech_key=None, spoken_text=spoken, speech_text=spoken, prepared_only=True)
+                text = text or spoken
+            elif phrase:
                 # Further whole sentences ('also') follow in the same call, each from its own clip.
                 sentences = [radio_phrases.build(name, seed, **values)['text'] for name, values in (phrase, *also)]
                 spoken = ' '.join(sentences)
@@ -712,8 +748,11 @@ class RaceEngineer:
                             'token': token or key, 'cooldown': cooldown, 'short_text': short_text, **speech})
         available, fuel_add = view['fuel_laps'], view['fuel_to_add_l']
         short = (view.get('fuel_finish_shortfall_l') or 0) > .1
+        borderline = (view.get('fuel_evidence') or {}).get('verdict') == 'BORDERLINE'
         pct, lap = numeric(snapshot.get('distance_pct')), snapshot.get('lap_number')
         save_percent = self.finish_save_percent(view, snapshot, context.get('fuel_feedback') or ())
+        if borderline:
+            save_percent = None
         if save_percent is not None and (audio_ready := context.get('finish_save_audio_ready')):
             if not audio_ready(save_percent):
                 save_percent = None
@@ -747,12 +786,15 @@ class RaceEngineer:
                     reports[-1]['text'] += f' 급유 설정은 추가 {litres}리터입니다.' + (' 탱크 한도까지 채우는 최대 설정입니다.' if view.get('fuel_next_stop_full') else '')
                     reports[-1]['fuel_plan_token'] = str(litres)
                     reports[-1]['prepared_only'] = True
+            elif borderline:
+                add('fuel_short', 'strategy', priority=2, token='observed_borderline', cooldown=600,
+                    precision='fuel_borderline')
             elif short and view.get('fuel_save_feasible') and (view.get('remaining_laps') or 0) > 2.2:
                 # Close enough to the finish that lifting could replace a stop: worth one call per stint.
                 add('fuel_short', 'strategy', fuel_advice(view, brief=True), 2, cooldown=1800,
                     short_text=f'완주 연료 약 {view["fuel_finish_shortfall_l"]:.1f}리터 부족합니다.',
                     phrase=('fuel_short_by', {'short': math.ceil(view['fuel_finish_shortfall_l'])}))
-            if short and save_percent is None:
+            if short and save_percent is None and not borderline:
                 # A stop is needed: count it down from the measured fuel, then check what will go in.
                 pace = view.get('pace_s')
                 if 3.5 < available <= 5.5 and (not pace or available * pace <= 900):
@@ -807,7 +849,7 @@ class RaceEngineer:
                     short_text=f'같은 클래스 뒤차 페이스가 약 {advantage:.1f}초 빠릅니다.')
             if any(e['idx'] == car['idx'] and 0 <= snapshot['session_time'] - e['at'] <= 20 for e in self.pit_events):
                 add(f'pit_{side}', 'race', f'같은 클래스 {label}의 피트 진입이 감지됐습니다.', 1, token=str(car['idx']))
-        for car in view.get('other_class_traffic', []):
+        for car in view.get('other_class_traffic', []) if snapshot.get('on_pit_road') is False else ():
             label = '앞' if car['side'] == 'ahead' else '뒤'
             text = f'다른 클래스 차량이 {label}에 있습니다. 거리 환산 약 {car["gap_estimate_s"]:.1f}초입니다.'
             add('class_traffic', 'race', text, token=f"{car['idx']}:{car['side']}", cooldown=120,
@@ -903,10 +945,13 @@ class RaceEngineer:
     def _energy_calls(view, add):
         """LMU virtual energy, said like fuel: only from measured laps (live_energy.EnergyWatch)."""
         pct, laps, per_lap = view.get('energy_pct'), view.get('energy_laps'), view.get('energy_pct_per_lap')
+        if numeric(view.get('energy_planning_laps')) is not None:
+            laps, per_lap = view['energy_planning_laps'], view['energy_planning_pct_per_lap']
         if pct is None or laps is None or not per_lap:
             return
         stint, target = view.get('energy_stint', 0), view.get('energy_target_pct_per_lap')
-        short = (view.get('energy_finish_shortfall_pct') or 0) > .1
+        short = (view.get('energy_planning_shortfall_pct',view.get('energy_finish_shortfall_pct')) or 0) > .1
+        evidence = view.get('energy_evidence') or {}
         once = 36000     # once per stint: the token carries the stint
         if laps < 1:
             add('ve_critical', 'strategy', priority=3, token=str(stint), cooldown=once, phrase=('ve_critical', {}))
@@ -919,14 +964,17 @@ class RaceEngineer:
         if pct <= 50 and laps >= 1 and short:
             # Only when energy decides the race: in a sprint with energy to spare it was a riddle.
             add('ve_half', 'strategy', token=str(stint), cooldown=once, phrase=('ve_half', {}))
-        if short and target:
+        if short and evidence.get('verdict') == 'BORDERLINE' and laps >= 1:
+            add('ve_save', 'strategy', priority=2, token=f'borderline:{stint}', cooldown=once,
+                precision='energy_borderline')
+        elif short and target:
             # A cut within what lifting can do saves the stop; more than that needs one.
             if target >= per_lap * .9:
                 add('ve_save', 'strategy', priority=2, cooldown=600, token=str(stint),
                     phrase=('ve_save', {}), also=[('ve_target', {'ve_target': target})])
-            else:
+            elif evidence.get('verdict') != 'BORDERLINE':
                 add('ve_need_stop', 'strategy', priority=2, token=str(stint), cooldown=once, phrase=('ve_need_stop', {}))
-        elif not short and view.get('remaining_laps') is not None:
+        elif not short and view.get('remaining_laps') is not None and not view.get('finish_may_extend'):
             fraction = view.get('race_fraction')
             if fraction is not None and .5 <= fraction < .6:
                 add('ve_finish_ok', 'strategy', cooldown=once, token='finish', phrase=('ve_finish_ok', {}))
@@ -996,9 +1044,18 @@ def fuel_advice(view, brief=False):
     if need is None:
         return '완주 연료 계산에 필요한 종료 조건과 완주랩 소비량을 수집 중입니다.'
     parts = []
+    evidence = view.get('fuel_evidence') or {}
+    if not brief and evidence.get('consumption_range'):
+        low, high = evidence['consumption_range']
+        parts.append(f'최근 관측 {evidence["observed_laps"]}랩의 소비량은 랩당 {low:.2f}~{high:.2f}리터입니다. 이는 관측 범위이며 이후 소비량을 보장하지 않습니다.')
+        if evidence.get('verdict') == 'BORDERLINE':
+            parts.append('관측 소비량에 따라 완주 연료가 부족할 수 있어 급유 계획을 확인해야 합니다.')
     if not brief:
         parts.append(f'마지막 완주 통과까지 예상 거리는 약 {view["remaining_laps"]:.1f}랩입니다.'
                      + (' 시간제 경기는 시간 종료 뒤 마지막 랩까지 포함합니다.' if view['finish_method'] == 'TIMED_ESTIMATE' else ''))
+    if evidence.get('verdict') == 'BORDERLINE':
+        parts.append(f'관측 상한 소비량을 기준으로 안전 여유분을 포함한 추가 급유량은 {need:.1f}리터입니다. 이후 소비량에 따라 달라집니다.')
+        return ' '.join(parts)
     stops = view.get('stops_needed')
     if shortfall is not None and shortfall > .1 and view.get('fuel_save_feasible') is False:
         # Too far to save: say how the rest of the race is fuelled, not a no-stop target.

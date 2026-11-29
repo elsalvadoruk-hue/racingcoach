@@ -170,6 +170,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.driving_learning = DrivingLearningService()
         self.driving_audio_ready = lambda text: False
         self.radio.driving_valid = lambda token, now: self.driving_learning.valid(token,now)
+        self.radio.driving_result_valid = lambda token, now: self.driving_learning.valid_result(token,now)
         self.controls = ControlAdvisor()
         self.corner_controls = CornerControls()
         self.wheelspin = RaceWheelspin()
@@ -255,6 +256,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None):
         with self.lock:
+            self.driving_learning.delivery(identifier, status, dropped_parts)
             self.wheelspin.delivery(identifier, status)
             self.wet_abs.delivery(identifier,status)
             self.corner_controls.bias_delivery(identifier,status)
@@ -335,6 +337,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self._track_fuel(sample)
             self.energy.ingest(sample)
             sample['fuel_l_per_lap'] = max(self.fuel_history) if self.fuel_history else None
+            sample['fuel_consumption_samples'] = list(self.fuel_history)
             if self.pit_wall.race.get('game') == 'iracing':
                 sample['position_confirmed'] = confirmed_position(self.pit_wall.race, sample, self.pit_wall.race_at)
             if sample.get('session_state') == 5:

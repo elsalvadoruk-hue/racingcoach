@@ -133,6 +133,7 @@ class DamageWatch:
         self.result = {
             'lap': lap, 'baseline_laps': len(before),
             'slower_s': slower, 'vmax_loss_kph': vmax_loss, 'loss_per_lap_s': max(slower, from_speed),
+            'loss_estimated_from_speed': from_speed > slower,
             'steer_deg': None if steer is None else steer if steer >= self.STEER_DEG and (
                 entry['steer'] > max(steers) + self.STEER_BEYOND_DEG or entry['steer'] < min(steers) - self.STEER_BEYOND_DEG) else 0.,
         }
@@ -195,10 +196,8 @@ def damage_parts(result):
 class PitStopWatch:
     """What a repair costs, the moment the sim says it: the car is stopped in its stall.
 
-    The repair time only exists once the car stands in its stall. Fuelling starts at once and,
-    in the stops measured so far, tyres and repairs ran alongside it, so the driver's question
-    is whether the repair outlasts the fuel. The fuelling rate is measured from this session's
-    own stops; without one, the fuel time is not given.
+    Fuel time needs a measured flow rate and a known reservation. Tyre/fuel
+    concurrency does not prove repair/fuel concurrency; unknowns stay unknown.
     """
     def __init__(self):
         self.reset()
@@ -231,12 +230,19 @@ class PitStopWatch:
             return None
         self.called = True
         planned, flags = finite(sample.get('pit_sv_fuel')), finite(sample.get('pit_sv_flags'))
-        add = planned if planned is not None and flags is not None and int(flags) & 0x10 else 0.
-        if capacity_l and fuel is not None:
+        add = (max(0., planned) if planned is not None and planned >= 0 else None) if flags is not None and int(flags) & 0x10 else 0. if flags is not None else None
+        # The reservation is the total addition, not fuel still to flow. Never
+        # count fuel already added during this visit a second time.
+        if add is not None and self.fill:
+            add = max(0., add - max(0., self.fill['last'] - self.fill['fuel']))
+        capacity_l = finite(capacity_l)
+        if add is not None and capacity_l and fuel is not None:
             add = min(add, max(0., capacity_l - fuel))
         rate = self.fuel_rate()
         return {'kind': kind, 'repair_s': mandatory if kind == 'mandatory' else optional,
-                'fuel_s': add / rate if rate and add > 1 else None}
+                'fuel_s': 0. if add == 0 else add / rate if add is not None and rate and rate > 0 else None,
+                # Tyre/fuel pit rules do not establish repair/fuel concurrency.
+                'repair_rule': 'UNKNOWN', 'fuel_remaining_l': add}
 
     def _close(self):
         fill, self.fill = self.fill, None
@@ -253,9 +259,31 @@ def repair_verdict(stop, damage, laps_to_go):
     The repair costs the time it keeps the car in the stall beyond the fuelling. Leaving it costs the measured
     loss on every lap still to drive. Being passed on the straights, or holding cars up, is not in this number.
     """
-    if stop['kind'] != 'optional' or not damage or damage.get('loss_per_lap_s') is None or not laps_to_go or laps_to_go <= 0:
+    loss = finite((damage or {}).get('loss_per_lap_s'))
+    laps = finite(laps_to_go)
+    repair, fuel = finite(stop.get('repair_s')), finite(stop.get('fuel_s'))
+    if (stop['kind'] != 'optional' or loss is None or loss < 0 or laps is None or laps <= 0
+            or repair is None or repair < 0 or fuel is None or fuel < 0):
         return None
-    return damage['loss_per_lap_s'] * laps_to_go - max(0., stop['repair_s'] - (stop.get('fuel_s') or 0.))
+    rule = stop.get('repair_rule', 'UNKNOWN')
+    if damage.get('loss_estimated_from_speed'):
+        return None  # A top-speed heuristic cannot support exact seconds saved.
+    if fuel > 0 and rule not in ('CONCURRENT', 'SEQUENTIAL'):
+        return None
+    extra = max(0., repair-fuel) if rule == 'CONCURRENT' else repair
+    return loss * laps - extra
+
+
+def repair_uncertainty(stop, damage=None):
+    if stop.get('kind') != 'optional':
+        return None
+    if finite(stop.get('fuel_s')) is None:
+        return '급유 시간이 확인되지 않아 수리 이득을 계산하지 않습니다.'
+    if stop['fuel_s'] > 0 and stop.get('repair_rule') not in ('CONCURRENT','SEQUENTIAL'):
+        return '수리와 급유의 작업 순서가 확인되지 않아 수리 이득을 계산하지 않습니다.'
+    if (damage or {}).get('loss_estimated_from_speed'):
+        return '최고속 변화만으로 수리 후 시간 이득을 확정하지 않습니다.'
+    return None
 
 
 def repair_parts(stop, damage=None, laps_to_go=None):
@@ -267,7 +295,7 @@ def repair_parts(stop, damage=None, laps_to_go=None):
         if abs(verdict) < REPAIR_EVEN_S:
             return parts + [('repair_even', {})]
         return parts + [('repair_gain' if verdict > 0 else 'repair_cost', {'sec': min(180., max(5., abs(verdict)))})]
-    if stop.get('fuel_s'):
+    if finite(stop.get('fuel_s')) is not None and stop['fuel_s'] > 0:
         parts.append(('repair_fuel_time', {'sec': stop['fuel_s']}))
     if damage:
         # Everything the contact changed. A car that laps as fast but lost top speed is passed on every

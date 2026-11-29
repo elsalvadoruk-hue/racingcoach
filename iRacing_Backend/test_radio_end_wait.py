@@ -72,6 +72,20 @@ class RaceEndTests(unittest.TestCase):
 
 
 class QueueWaitTests(unittest.TestCase):
+    def test_preparation_deadline_and_http_diagnostics_survive_api_and_export(self):
+        diagnostics=dict(requests=1, requested_ms=3., response_ms=2000., status='deadline_expired',
+            limit='event_deadline', deadline_remaining_ms=1997., budget_ms=1997.,
+            server_expires_in_ms=2000., frame_age_ms=2., transport_age_ms=1., http_status=200)
+        expected=self.waiting();expected['preparation']=diagnostics
+        with patch.object(self,'waiting',return_value=expected):
+            self.test_actual_api_store_and_export_preserve_waiting_and_legacy_rows()
+        for change in ({'budget_ms':8001},{'http_status':0},{'transport_age_ms':float('nan')},
+                       {'limit':'device-id'},{'requests':-1}):
+            with self.assertRaises(ValidationError):
+                voice_coach.RadioPreparationDiagnostics(**{**diagnostics,**change})
+        skipped=voice_coach.RadioPreparationDiagnostics(requests=0,status='deadline_expired',budget_ms=10)
+        self.assertIsNone(skipped.requested_ms)
+
     def waiting(self):
         return dict(scope='QUEUE_OBSERVATIONS', observations=2, elapsed_ms=1900.,
                     reasons={'overlap':1,'audio_busy':1}, last_reason='audio_busy',
@@ -111,7 +125,7 @@ class QueueWaitTests(unittest.TestCase):
                   dict(event_id='synthetic:2',run_id='synthetic',key='personal_best',status='completed')]
             client=TestClient(app)
             self.assertEqual(client.post('/api/live-coach/radio-delivery',json={'events':rows}).status_code,200)
-            rows[0]['waiting']['reasons']={'device_id':1}
+            rows[0]['waiting']={**rows[0]['waiting'], 'reasons':{'device_id':1}}
             self.assertEqual(client.post('/api/live-coach/radio-delivery',json={'events':rows}).status_code,422)
             _,data=session_log.export(store,'synthetic','2.5.3')
             _,radio,_=session_log.read(data)

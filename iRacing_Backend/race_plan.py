@@ -79,6 +79,8 @@ def pit_target(pit, distance, energy_history, routes, joint=()):
     fuel, use, reach = (num(pit.get(k)) for k in ('fuel_l','fuel_l_per_lap','fuel_laps'))
     lmu = pit.get('game') == 'lmu'
     energy, ve = num(pit.get('energy_pct')), num(pit.get('energy_laps'))
+    if num(pit.get('energy_planning_laps')) is not None:
+        ve = num(pit['energy_planning_laps'])
     if (distance<=0 or None in (fuel,use,reach) or (pit.get('fuel_observed_laps') or 0)<2
             or lmu and None in (energy,ve)):
         return {}

@@ -14,6 +14,18 @@ from voice_notes import VoiceNoteStore
 
 
 class HealthTests(unittest.TestCase):
+    def test_long_session_keeps_early_disconnect_and_pit_transitions(self):
+        from session_health import MAX_SAMPLES
+        for i in range(400):
+            self.store.record_session_health('long', {}, dict(at=float(i*30),
+                state='WAITING' if i==5 else 'CONNECTED', on_pit_road=10<=i<12))
+        with self.store.connect() as db:
+            h=json.loads(db.execute('SELECT health_json FROM session_health WHERE run_id=?',('long',)).fetchone()[0])
+        times={s['at'] for s in h['samples']}
+        self.assertTrue({0.,150.,180.,300.,360.,11970.} <= times)
+        self.assertEqual(len(times),MAX_SAMPLES)
+        self.assertEqual(h['dropped_samples'],400-MAX_SAMPLES)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

@@ -495,6 +495,17 @@ test('a pit wall completion blocks a prepared generic call before the server fra
   expect(receipts.heard('other run', notice)).toBe(false);
 });
 
+test('a generic approach cannot suppress the actual blue flag for the same car', async () => {
+  const receipts = createClassApproaches(), notice = { cars:[5], side:'behind' };
+  const { result } = renderHook(() => useSpotter('http://test', audio, { classApproaches:receipts }));
+  await enable(result);
+  receipts.remember('run',notice);
+  const event=radioEvent('blue',{priority:2,cached:true,audio_key:'test',class_notice:notice});
+  await act(async () => send(sockets[0],radioFrame([event])));
+  expect(audio.play).toHaveBeenCalled();
+  expect(audio.play.mock.calls.at(-1)[2].valid()).toBe(true);
+});
+
 test('pit wall alone plays the selected race plan and leaves spotter and drill sounds off', async () => {
   const alerts = { race_pack: true };
   const { result, unmount } = renderHook(() => useSpotter('http://test', audio,
@@ -686,7 +697,10 @@ test.each(['preparing_audio', 'render_deferred', 'playback_pending', 'playback_d
   send(sockets[0], radioFrame([]));
   const row = recordDelivery.mock.calls.find(([data,status]) => data.event_id === event.id && status === 'expired');
   expect(row[0].waiting.reasons[reason]).toBeGreaterThan(0);
-  expect(row[0].playback).toBeUndefined();
+  if (reason === 'preparing_audio') {
+    expect(row[0].playback).toMatchObject({ stage: 'preparation', started: false });
+    expect(row[0].waiting.preparation).toMatchObject({ status: 'deadline_expired', limit: 'event_deadline', budget_ms: 2000 });
+  } else expect(row[0].playback).toBeUndefined();
   expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(0);
 });
 
@@ -734,6 +748,41 @@ test.each([{ close: true }, { side: 'ahead', gap_estimate_s: .5 }])('immediate l
   expect(audio.play).not.toHaveBeenCalled();
 });
 
+test('lap render deadline is expiry rather than a slow server and late audio stays silent', async () => {
+  jest.useFakeTimers();
+  let finish;
+  global.fetch = jest.fn(url => url.endsWith('/render') ? new Promise(resolve => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: async () => manifest }));
+  const recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  await enable(result);
+  const event = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
+  send(sockets[0], radioFrame([event]));
+  await act(async () => {});
+  for (let i = 0; i < 8; i += 1) {
+    await act(async () => jest.advanceTimersByTime(250));
+    send(sockets[0], radioFrame([event]));
+  }
+  await act(async () => {});
+  expect(recordDelivery.mock.calls.some(([, status, reason]) => status === 'expired' && reason === 'event_deadline_expired')).toBe(true);
+  expect(recordDelivery.mock.calls.some(([, status]) => status === 'failed')).toBe(false);
+  await act(async () => finish({ ok: true, status: 200, json: async () => ({ event: {}, audio_base64: 'late' }) }));
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(result.current.error).toBeFalsy();
+});
+
+test('near-expired lap skips render without counting a request or reporting server delay', async () => {
+  jest.useFakeTimers();
+  const recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  await enable(result);
+  send(sockets[0], radioFrame([radioEvent('lap_time', { immediate: true, expires_in_ms: 10 })]));
+  await act(async () => {});
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/render'))).toHaveLength(0);
+  expect(recordDelivery.mock.calls.some(([, status, reason]) => status === 'expired' && reason === 'event_deadline_expired')).toBe(true);
+  expect(recordDelivery.mock.calls[0][0].waiting.preparation).toMatchObject({ requests: 0, status: 'deadline_expired' });
+});
+
 test('hung render times out and releases the next dynamic announcement', async () => {
   jest.useFakeTimers();
   let count = 0;
@@ -754,6 +803,8 @@ test('hung render times out and releases the next dynamic announcement', async (
   await act(async () => {});
   expect(audio.play).toHaveBeenCalledWith('next-audio', 'audio/mpeg', expect.any(Object));
   expect(recordDelivery.mock.calls.some(([, status, reason]) => status === 'failed' && reason === 'audio_preparation_timeout')).toBe(true);
+  const failure = recordDelivery.mock.calls.find(([, status]) => status === 'failed');
+  expect(failure[0].waiting.preparation).toMatchObject({ requests: 1, status: 'request_timeout', limit: 'request_timeout', budget_ms: 8000 });
 });
 
 test('session transition cancels a hung render immediately and late completion cannot unlock its successor', async () => {

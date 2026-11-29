@@ -49,6 +49,31 @@ def write_recording(path, started, ended, closed=None):
 
 
 class RecordingAssociationTests(unittest.TestCase):
+    def test_road_size_fallback_keeps_original_event_windows_in_both_streams(self):
+        from hashlib import sha256
+        rows=traffic_rows(6000)
+        header=dict(run_id='road',game='iracing',spotter_profile='ROAD',own_fields=['lap_completed',
+            'distance_pct','speed_mps','brake','throttle','steering_rad','car_left_right','on_pit_road'])
+        timing=[{'t':r['t'],'state':4,'c':r['c']} for r in rows[::10]]
+        paths=[self.folder/'traffic-road.jsonl.gz',self.folder/'timing-road.jsonl.gz']
+        for path,rr in zip(paths,(rows,timing)):write_log(path,header,rr)
+        before=[sha256(p.read_bytes()).hexdigest() for p in paths]
+        run=dict(run_id='road',started_at=0.,session_type='Race',identity={'game':'iracing'},
+                 radio_selection=[dict(event_id='f',run_id='road',key='fuel_critical',status='completed',session_time=750.)])
+        made=extras.nearby_cars(self.folder,self.folder)(run)
+        self.assertTrue(callable(made.fallback))
+        smaller=made.fallback()
+        self.assertEqual(set(smaller.files),{'traffic.packed.xz','timing.packed.xz'})
+        for key,rr in zip(('traffic','timing'),(rows,timing)):
+            h,selected=log_pack.unpack(smaller.files[key+'.packed.xz'])
+            selection=h['export_selection']
+            self.assertEqual(selection['mode'],'event_windows')
+            self.assertEqual(selection['source_rows'],len(rr))
+            self.assertLess(len(selected),len(rr))
+            self.assertTrue(any(abs(x['t']-750)<.01 for x in selected))
+            self.assertEqual(selected,[row for s in selection['segments'] for row in rr[s['start']:s['stop']]])
+        self.assertEqual(before,[sha256(p.read_bytes()).hexdigest() for p in paths])
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
@@ -254,6 +279,27 @@ class SizeRuleTests(SessionLogTests):
     @staticmethod
     def provider(group, size):
         return lambda run: Extra(group, {f'{group}.bin': os.urandom(size)}, {'rows': 1})
+
+    def test_road_export_passes_event_kinds_and_keeps_both_reduced_streams(self):
+        rows=traffic_rows(6000)
+        timing=[{'t':r['t'],'c':r['c']} for r in rows[::10]]
+        self.store.record_radio([dict(event_id=RUN+':fuel',run_id=RUN,key='fuel_critical',
+                                     status='completed',session_time=750.,at=1.)])
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder)
+            for key,source in (('traffic',rows),('timing',timing)):
+                write_log(folder/(key+'-road.jsonl.gz'),{'run_id':RUN},source)
+            _,data=session_log.export(self.store,RUN,'test',limit=80_000,
+                                      extras=[extras.nearby_cars(folder,folder)])
+        self.assertLessEqual(len(data),80_000)
+        meta=session_log.read(data)[0]['extras']['nearby_cars']
+        self.assertTrue(meta['included'])
+        self.assertEqual(meta['coverage'],'event_windows')
+        parts=session_log.read_extras(data)
+        for key,source in (('traffic',rows),('timing',timing)):
+            header,selected=parts[key]
+            self.assertTrue(any(r['t']==750. for r in selected))
+            self.assertEqual(selected,[r for s in header['export_selection']['segments'] for r in source[s['start']:s['stop']]])
 
     def test_everything_fits_and_the_manifest_lists_it(self):
         name, data = session_log.export(self.store, RUN, '2.1.0', extras=[self.provider('drive_summary', 1000),

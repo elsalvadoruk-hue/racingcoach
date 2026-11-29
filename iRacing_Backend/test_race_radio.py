@@ -260,11 +260,12 @@ class RaceRadioTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.events() if e['key']=='race_result']),1)
 
     def test_variant_rotates_after_clear_and_cooldown(self):
-        self.tick(session_flags=0x20); self.wait(1.6)
+        # Blue deliberately has one approved short wording; debris still rotates.
+        self.tick(session_flags=0x40); self.wait(1.6)
         first = self.events()[0]
         self.tick(session_flags=0)
         self.wait(31)
-        self.tick(session_flags=0x20); self.wait(1.6)
+        self.tick(session_flags=0x40); self.wait(1.6)
         second = self.events()[0]
         self.assertNotEqual(first['variant'], second['variant'])
         self.assertNotEqual(first['text'], second['text'])

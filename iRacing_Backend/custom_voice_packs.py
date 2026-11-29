@@ -211,19 +211,21 @@ class CustomVoicePacks:
         from oval_spotter import OPTIONAL_CLIPS
         with self.lock:
             clips={}
-            def prepared_default(text):
+            def prepared_default(text, voice=None):
                 if default is None:return None
-                digest=hashlib.sha256(json.dumps([default.voice(),__import__('radio_audio').spoken_form(text)],ensure_ascii=False).encode()).hexdigest()
+                digest=hashlib.sha256(json.dumps([voice or default.voice(),__import__('radio_audio').spoken_form(text)],ensure_ascii=False).encode()).hexdigest()
                 try:data=(default.directory/(digest+'.mp3')).read_bytes()
                 except OSError:return None
                 if len(data)>=100:return {'text':text,'audio_base64':base64.b64encode(data).decode('ascii')}
             for key,texts in VARIANTS.items():
                 voice=self._reviewed_voice('spotter')
-                choices=self.reviewed.choices('spotter',voice,key) if voice else []
+                # The approved blue wording supersedes older group-level takes.
+                choices=self.reviewed.choices('spotter',voice,key) if voice and key != 'blue' else []
                 if not choices:choices=[{'text':t,'audio_base64':self.audio('spotter',t)} for t in texts if self.has('spotter',t)]
                 if not choices and default:
                     for text in texts:
-                        choice=prepared_default(text)
+                        selected_voice = BUILTIN_PACKS.get(self.selections.get('spotter')) if key == 'blue' else None
+                        choice=prepared_default(text, 'ko-KR-Chirp3-HD-'+selected_voice[1] if selected_voice else None)
                         if choice:choices.append(choice)
                 if not choices:raise MissingCustomAudio('스포터 기본 음성을 먼저 준비하세요. 준비되지 않은 상황: '+key)
                 clips[key]={**choices[0],'variants':choices}

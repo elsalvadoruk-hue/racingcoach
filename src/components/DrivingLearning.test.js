@@ -1,6 +1,18 @@
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import DrivingLearning from './DrivingLearning';
+
+test('automatic coaching shows comparison progress without a task selector', () => {
+  const learning = { state:'CONFIRMED', automatic_focus:{window:'C1',action:'release_earlier'},
+    assessment:{state:'OBSERVING',members:['C1'],compared_passes:1} };
+  const { rerender } = render(<DrivingLearning learning={learning} />);
+  expect(screen.getByText(/주행 중 과제를 선택할 필요가 없습니다/)).toBeVisible();
+  expect(screen.getByRole('status')).toHaveTextContent('1/3회');
+  rerender(<DrivingLearning learning={{...learning,assessment:{...learning.assessment,state:'CONDITIONS_CHANGED'}}} />);
+  expect(screen.getByRole('status')).toHaveTextContent('주행 조건이 달라');
+  rerender(<DrivingLearning learning={learning} connected={false} />);
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
 import { readAlerts, alertGroups, voiceEventAllowed } from '../lib/voiceAlerts';
 
 test('learning and unsupported records explain withholding without inventing a result',()=>{

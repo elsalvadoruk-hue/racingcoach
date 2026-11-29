@@ -166,6 +166,7 @@ class LiveViews:
     def _pit_view(self, snapshot, fuel_use=None, fuel_laps=0, reserve_laps=.5, pit_loss_s=None, fuel_save_mode='finish'):
         """The pit-wall view with what the stops driven so far add: the pit loss when the driver
         entered none, and the tyre plan for the coming stop."""
+        snapshot = {**snapshot, 'fuel_consumption_samples': list(self.fuel_history)}
         view = self.pit_wall.view(snapshot, fuel_use, fuel_laps, reserve_laps, pit_loss_s, fuel_save_mode)
         try:
             facts = self._pit_facts(view, snapshot)

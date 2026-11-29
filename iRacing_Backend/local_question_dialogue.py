@@ -186,7 +186,7 @@ class Dialogue:
                 return result('corner_repeat'), {**meta,'action':'followup'}
         # The defaults are only for genuinely incomplete quantities. Fuel health defaults to finish.
         key = ('remaining' if re.fullmatch(r'(?:지금|현재)?(?:얼마나|얼마|몇개)남았(?:어|지|냐|나요)?', t) else
-               'gap' if re.fullmatch(r'(?:지금)?(?:간격|차이)(?:얼마야|얼마나나|몇초야|알려줘)?', t) else
+               'gap' if re.fullmatch(r'(?:지금)?(?:차(?:와의|와|의)?)?(?:간격|차이)(?:얼마야|얼마나나|몇초야|알려줘|알려주세요)?', t) else
                'lap' if t=='랩타임' else
                'pace' if re.fullmatch(r'(?:지금|현재|이)?페이스로끝까지(?:갈수있어|가능해|되겠어)', t) else None)
         if key and not initial.get('topic'):

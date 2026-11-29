@@ -131,7 +131,7 @@ test('turning it on opens the notice and only agreeing turns it on, with the not
   expect(screen.getByText(/본인의 피트 허용·출발 대열 신호/)).toBeInTheDocument();
   expect(screen.getByText(/2분 이상이면 안내가 없어도/)).toBeInTheDocument();
   expect(screen.getByText(/최대 6구간·1,200행/)).toHaveTextContent('빠진 구간을 표시');
-  expect(screen.getByText(/주변 차 기록을 먼저 빼고/)).toBeInTheDocument();
+  expect(screen.getByText(/로드 경기 주변 차 기록을 사건 전후 원본 구간으로/)).toHaveTextContent('선택·생략 범위를 표시');
   const accept = screen.getByRole('button', { name: '동의하고 켜기' });
   expect(accept).toBeDisabled();
   expect(global.fetch.mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false);

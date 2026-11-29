@@ -110,12 +110,12 @@ class PitStopTests(unittest.TestCase):
         self.assertEqual(self.say(found, slower)[-1], '충돌 뒤 랩당 1.5초 느려져 있습니다.')
 
     def test_an_optional_repair_is_weighed_to_the_finish(self):
-        stop = {'kind': 'optional', 'repair_s': 81., 'fuel_s': None}
+        stop = {'kind': 'optional', 'repair_s': 81., 'fuel_s': 0.}
         # 2026-10-12 at Le Mans: 7 km/h of top speed gone, about 1.9 s a lap, six laps left, 81 s in the stall.
         damage = {'slower_s': 0., 'vmax_loss_kph': 7., 'steer_deg': 0., 'loss_per_lap_s': 1.9}
         self.assertEqual(self.say(stop, damage, 6), ['선택 수리는 81초입니다.', '수리하지 않는 쪽이 약 70초 빠릅니다.'])
         # The same damage with forty laps to go, and the fuel taking most of the repair time anyway.
-        long_stop = {'kind': 'optional', 'repair_s': 81., 'fuel_s': 60.}
+        long_stop = {'kind': 'optional', 'repair_s': 81., 'fuel_s': 60., 'repair_rule': 'CONCURRENT'}
         self.assertEqual(self.say(long_stop, damage, 40), ['선택 수리는 81초입니다.', '수리하는 쪽이 약 55초 빠릅니다.'])
         self.assertEqual(self.say(long_stop, damage, 12)[-1], '수리해도 안 해도 비슷합니다.')
         # Nothing measured on track, or a repair that is not a choice: the times are given as before.
@@ -140,7 +140,7 @@ class PitStopTests(unittest.TestCase):
         watch = PitStopWatch()
         self.stop(watch, 0., 1., 98., 116.)
         splash = self.stop(watch, 3000., 60., 60., 30., repair=40., flags=0xf)          # fuel is not ticked
-        self.assertIsNone(splash['fuel_s'])
+        self.assertEqual(splash['fuel_s'], 0.)
         top_up = self.stop(watch, 6000., 90., 98., 10., repair=40., planned=98.)        # the tank only has room for 8 litres
         self.assertEqual(round(top_up['fuel_s']), 10)
 

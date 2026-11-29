@@ -145,10 +145,18 @@ RadioWaitReason = Literal['radio_disconnected', 'overlap', 'stale_frame', 'proce
 
 class RadioPreparationDiagnostics(BaseModel):
     model_config = {'extra': 'forbid'}
-    requests: int = Field(ge=1, le=255, strict=True)
-    requested_ms: float = Field(ge=0, le=120000, allow_inf_nan=False)
+    requests: int = Field(ge=0, le=255, strict=True)
+    requested_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
     response_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
-    status: Literal['requested', 'ready', 'deferred', 'unavailable', 'error', 'timeout', 'cancelled']
+    status: Literal['requested', 'requested_response', 'ready', 'deferred', 'unavailable', 'error', 'timeout',
+                    'request_timeout', 'deadline_expired', 'cancelled']
+    limit: Literal['event_deadline', 'request_timeout'] | None = None
+    deadline_remaining_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
+    budget_ms: float | None = Field(default=None, ge=0, le=8000, allow_inf_nan=False)
+    server_expires_in_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
+    frame_age_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
+    transport_age_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
+    http_status: int | None = Field(default=None, ge=100, le=599, strict=True)
 
 
 class RadioQueueDiagnostics(BaseModel):
@@ -507,10 +515,15 @@ class VoiceCoach:
         self.live.radio.prepared_seconds=self.prepared_race_seconds
         self.live.setup_audio_ready=lambda text:self.fixed_audio.cached('coach',text)
         self.live.finish_save_audio_ready = self.finish_save_audio_ready
-        self.live.driving_audio_ready=lambda text: (
-            self.custom_packs.has('coach',text) if self.custom_packs.has_selection('coach')
-            else self.fixed_audio.cached('coach',text)
-        )
+        def driving_audio_ready(text):
+            from precision_audio import is_fixed
+            if self.custom_packs.has_selection('coach'):
+                if self.custom_packs.has('coach', text):
+                    return True
+                if not (is_fixed('coach', text) and self.custom_packs.is_builtin(self.custom_packs.selections.get('coach'))):
+                    return False
+            return self.fixed_audio.cached('coach', text)
+        self.live.driving_audio_ready = driving_audio_ready
         self._report_notes = (None, [])
         self.audio_preparation = AudioPreparation(RadioAudioCache(self.speech,self.fixed_audio.directory))
 
@@ -578,6 +591,9 @@ class VoiceCoach:
             if allow_ai and self.ai_client is not None:
                 return self.ai_answer(text, context, note_id)
             return review, 'MEASURED'
+        from voice_intent_guards import handling_statement
+        if handling_statement(text):
+            return self.ai_answer(text, context, note_id) if allow_ai and self.ai_client is not None else (FEELING_SAVED, 'LOCAL')
         if role == 'race':
             snapshot = context.get('snapshot') or {}
             if any(w in ''.join(text.split()) for w in ('데미지', '대미지', '손상')):
@@ -744,7 +760,11 @@ class VoiceCoach:
                     role = 'strategy'
                 if review_question(text):
                     role = 'coach'
+                from voice_intent_guards import handling_statement, VERSION as LEGACY_ROUTING_VERSION
+                if handling_statement(text):
+                    role = 'coach'
                 context = {**context, 'engineer': role, 'analysis_mode': payload.analysis_mode,
+                           'legacy_routing_version': LEGACY_ROUTING_VERSION,
                            'backend_version': getattr(self, 'app_version', None)}
             except Exception as exc:
                 if payload.audio_base64 and not payload.text:
@@ -1193,6 +1213,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         session = {key: identity.get(key) for key in ('game', 'track_name', 'track_path', 'track_config', 'car_name', 'car_path')}
         session['session_type'] = session_type
         events = [{**e.model_dump(), 'feedback_context': context,
+                   **({'waiting': e.waiting.model_dump(exclude_unset=True)} if e.waiting is not None else {}),
                    **({'session': session} if run_id and e.run_id == run_id else {})}
                   for e, context in zip(payload.events, contexts)]
         await asyncio.to_thread(coach.store.record_radio, events)

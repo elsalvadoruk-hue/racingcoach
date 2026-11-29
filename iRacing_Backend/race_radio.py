@@ -67,6 +67,8 @@ STATIC_CALLS.update({f'pit_box_{distance}': (f'피트박스 약 {distance}미터
 STATIC_CALLS.update({f'pit_box_{distance}': (f'{distance}미터.',) for distance in (50, 20, 10)})
 # The second pack of wordings goes after the first, so the first wording of every call stays where it was.
 STATIC_CALLS.update({key: tuple(STATIC_CALLS[key]) + more for key, more in radio_variations.STATIC.items()})
+from precision_audio import wording as precision_wording
+STATIC_CALLS['blue'] = (precision_wording('blue_line')[1],)
 
 
 def num(value):
@@ -144,21 +146,29 @@ class RaceRadio:
         self.history = deque(maxlen=20)
         self.reset()
 
-    def reset(self, *, keep_run=False):
+    def reset(self, *, keep_run=False, keep_flags=False):
         retained = ({key: getattr(self, key) for key in
                      ('run_id', 'briefed', 'briefing_delivered', 'position_said', '_position_delivery_serial', '_deliveries',
                       'result_called', 'result', 'finish_issued', 'class_notices',
+                      'white_completed', 'white_until',
                       'black_event', 'black_completed', 'black_seen_at', 'pit_service_issued',
                       'rain_event', 'rain_heard')}
                     if keep_run and self.run_id else {})
+        if keep_flags and retained:
+            retained.update({key: getattr(self, key) for key in ('blue_since', 'blue_called', '_flag_observation', '_flag_observed_at', 'flag_episodes')})
+            if not retained['blue_called']:
+                retained['blue_since'] = None
         sent = {key: at for key, at in self.sent.items()
                 if key in TIRE_ADVICE or key in ('briefing', 'track_very_wet')} if retained else {}
-        pending = [e for e in self.pending if e['key'] in ('finish', 'black')
-                   or e['group'] in ('pit_service', 'rain_advice')] if retained else []
+        pending = [e for e in self.pending if e['key'] in ('finish', 'black', 'white')
+                   or e['group'] in ('pit_service', 'rain_advice')
+                   or keep_flags and (e.get('condition') or (None,))[0] in ('flag', 'blue')] if retained else []
         self.run_id = None
         self.corner_revision = None
         self.fuel_low_stage = 0
         self.blue_since, self.blue_called = None, False
+        self._flag_observation = self._flag_observed_at = None
+        self.flag_episodes = {}
         self.latest, self.metadata = {}, {}
         self.metadata_at = None
         self.pending = deque(pending, maxlen=48)
@@ -166,6 +176,7 @@ class RaceRadio:
         self.sent = sent
         self.result = None
         self.finish_issued = False
+        self.white_until, self.white_completed = 0, False
         self.black_event = self.black_seen_at = None
         self.black_completed = False
         self.class_notices = {}
@@ -302,6 +313,8 @@ class RaceRadio:
             event['speech_required_s'] = round(speech_seconds(event['spoken_text'] or event['text']) + .5, 3)
         if key in ('position', 'briefing') or (part_categories is not None and category('position') in names):
             self.track_delivery(event, position=num(self.latest.get('class_position')) if key != 'briefing' else None)
+        if key == 'blue':
+            event['speech_required_s'] = round(speech_seconds(event['text']) + .5, 3)
         return event
 
     def class_notice_recent(self, idx, side, t):
@@ -364,6 +377,13 @@ class RaceRadio:
         receipt = self._deliveries.get(identifier)
         if not receipt or receipt['run_id'] != self.run_id or receipt['completed']:
             return None
+        episode = self.flag_episodes.get(receipt['key'])
+        if episode and receipt.get('flag_episode') == episode['token']:
+            if status == 'completed' and not dropped_parts:
+                episode['completed'] = True
+            elif (identifier == episode.get('event_id') and
+                  (status in ('failed','cancelled','expired','interrupted') or dropped_parts)):
+                episode['retry_at'] = (self.last_sample or 0) + 2.
         if receipt.get('reentry') and not dropped_parts:
             self.reentry_approach.delivery(receipt['reentry'], status)
         if (receipt['key'] == 'straight_brief' and not receipt.get('diagnosed')
@@ -390,6 +410,8 @@ class RaceRadio:
         if status != 'completed' or dropped_parts:
             return None
         receipt['completed'] = True
+        if receipt['key'] == 'white':
+            self.white_completed = True
         if receipt.get('class_notice'):
             at = self.latest.get('session_time') if session_time is None else session_time
             self.remember_class_notice(*receipt['class_notice'], at)
@@ -405,6 +427,22 @@ class RaceRadio:
         if receipt['key'] == 'briefing':
             self.briefing_delivered = True
         return receipt
+
+    def _track_flag_episode(self, event, key, now, fresh=False):
+        if not event:
+            return
+        if fresh or key not in self.flag_episodes:
+            self.flag_episodes[key] = dict(token=event['id'], attempts=0, completed=False)
+        episode = self.flag_episodes[key]
+        episode.update(event_id=event['id'], attempts=episode['attempts']+1, retry_at=None)
+        event['flag_episode'] = episode['token']
+        self.track_delivery(event)
+        self._deliveries[event['id']]['flag_episode'] = episode['token']
+
+    def _flag_retry_due(self, key, now):
+        episode = self.flag_episodes.get(key) or {}
+        return (not episode.get('completed') and episode.get('attempts',0) < 3
+                and episode.get('retry_at') is not None and now >= episode['retry_at'])
 
     def wording(self, phrase, **values):
         """The next wording of a spoken sentence; the screen text of the event stays as it is."""
@@ -429,7 +467,8 @@ class RaceRadio:
     def ingest(self, sample, run_id, now, metadata=None):
         if (self.run_id != run_id or self.last_sample is not None and
                 (now - self.last_sample > .5 or sample['session_time'] < self.latest.get('session_time', 0))):
-            self.reset(keep_run=self.run_id == run_id and sample['session_time'] >= self.latest.get('session_time', 0))
+            same_run = self.run_id == run_id and sample['session_time'] >= self.latest.get('session_time', 0)
+            self.reset(keep_run=same_run, keep_flags=same_run and self.last_sample is not None and 0 <= now-self.last_sample <= 2.)
         self.run_id = run_id
         if metadata is not None:
             self.metadata = dict(metadata)
@@ -506,7 +545,10 @@ class RaceRadio:
         for hazard in self.hazard.view(now)[:1]:
             self.emit(hazard['kind'], now, priority=2, ttl=3, condition=('hazard', (hazard['idx'], hazard['kind'])),
                       cooldown=15, group='hazard')
-        flags, old_flags = num(sample.get('session_flags')), num(previous.get('session_flags'))
+        flags = num(sample.get('session_flags'))
+        old_flags = self._flag_observation if self._flag_observed_at is not None and 0 <= now-self._flag_observed_at <= 2. else None
+        if flags is not None:
+            self._flag_observation, self._flag_observed_at = flags, now
         self._blue_flag(sample, now)
         if sample.get('on_pit_road') is True and previous.get('on_pit_road') is not True:
             for event in self.pending:
@@ -532,8 +574,25 @@ class RaceRadio:
                      (0x800, 'ten_laps', 1), (0x1000, 'five_laps', 1),
                      (0x20000000, 'start_ready', 1), (0x40000000, 'start_set', 2)]
             for bit, key, priority in table:
+                if key in ('repair','debris','red'):
+                    if not int(flags) & bit:
+                        if key in self.flag_episodes:
+                            self.flag_episodes.pop(key,None)
+                            self.pending = deque((e for e in self.pending if e['key'] != key),maxlen=48)
+                    elif rising & bit or self._flag_retry_due(key,now):
+                        event = self.emit(key,now,priority=priority,condition=('flag',bit),
+                                          cooldown=0 if key=='debris' or not rising & bit else 10)
+                        self._track_flag_episode(event,key,now,fresh=bool(rising & bit))
+                    continue
+                if key == 'white':
+                    if int(flags) & bit and not self.white_completed and now >= self.white_until:
+                        event = self.emit(key, now, priority=priority, condition=('flag', bit), cooldown=0)
+                        if event:
+                            self.white_until = event['expires_at']
+                            self.track_delivery(event)
+                    continue
                 if key == 'black':
-                    self._black_flag(bool(int(flags) & bit), old_flags, now)
+                    self._black_flag(bool(int(flags) & bit), num(previous.get('session_flags')), now)
                     continue
                 if key == 'finish':
                     session = str(self.metadata.get('session_type') or '').strip().lower()
@@ -836,6 +895,14 @@ class RaceRadio:
                         screen.append(f'이전 {len(self.laps)}개 완주랩의 중앙 기록보다 {abs(delta):.2f}초 {"느립니다" if delta > 0 else "빠릅니다"}.')
                 # Position scoring often catches up just after the line. Keep lap
                 # calls about the completed lap; the settled position has its own call.
+                window = num(s.get('speech_window_s'))
+                compact_lap = not speech_ok(s) or (window is not None and window < speech_seconds(' '.join(parts)) + .5)
+                if compact_lap:
+                    # Existing complete numeric recording, with its normal voice
+                    # selection. Preserve the two-second start deadline and do not
+                    # interrupt a sentence after it starts.
+                    parts = [radio_phrases.build('personal_best_read' if record else 'lap_time_read', 0, lap=last)['text']]
+                    categories, screen = categories[:1], screen[:1]
                 remaining = completed['at'] + LAP_CALL_START_S - now
                 if remaining > 0:
                     self.emit(key, now, ' '.join(screen), ttl=remaining,
@@ -982,17 +1049,34 @@ class RaceRadio:
         return False
 
     def _blue_flag(self, sample, now):
+        if (num(sample.get('session_flags')) is None and self._flag_observed_at is not None
+                and 0 <= now-self._flag_observed_at <= 2. and sample.get('on_pit_road') is False):
+            if not self.blue_called:
+                self.blue_since = None
+            return  # Unknown is not a clear edge; validity still prevents playback.
         if not self._blue_flag_active(sample, now):
             if self.blue_since is not None:
                 # Cleared/unknown flags end this episode permanently. An old
                 # waiting call must not return when a new brief flag appears.
                 self.pending = deque((event for event in self.pending if event['key'] != 'blue'), maxlen=48)
             self.blue_since, self.blue_called = None, False
+            self.flag_episodes.pop('blue',None)
         elif self.blue_since is None:
             self.blue_since = now
-        elif now - self.blue_since >= BLUE_HOLD_S and not self.blue_called:
-            self.blue_called = True
-            self.emit('blue', now, priority=2, condition=('blue', self.blue_since), cooldown=10)
+        elif now - self.blue_since >= BLUE_HOLD_S and (not self.blue_called or self._flag_retry_due('blue',now)):
+            fresh = not self.blue_called
+            event = self.emit('blue', now, priority=2, condition=('blue', self.blue_since), cooldown=10 if fresh else 0)
+            self.blue_called = event is not None or self.blue_called
+            self._track_flag_episode(event,'blue',now,fresh=fresh)
+            # A completed blue warning already asks the driver to check behind.
+            # Share only confirmed contacts with generic class-approach messages;
+            # never suppress side overlap/clear or an unrelated newly arriving car.
+            contacts = tuple(c['idx'] for c in self.traffic.view(now)['nearby']
+                             if c.get('side') == 'behind' and c.get('kind') in ('faster_class','lapping_car'))
+            if event and contacts:
+                # Preserve the episode receipt while adding contact information.
+                self._deliveries[event['id']]['class_notice'] = (contacts,'behind')
+                event['class_notice'] = {'cars':list(contacts),'side':'behind'}
 
     def _qualifying_gap(self, sample, now):
         if (not self.open_qualifying or not self.traffic_enabled
@@ -1025,6 +1109,8 @@ class RaceRadio:
                             for car in self.traffic.view(now)['nearby']))
 
     def valid(self, event, now):
+        if event.get('key') == 'white' and self.white_completed:
+            return False
         if event.get('key') == 'finish' and str(self.metadata.get('session_type') or '').lower() in ('', 'race'):
             return False
         if event.get('key') == 'race_result' and (not self.result
@@ -1041,6 +1127,10 @@ class RaceRadio:
                 or event['run_id'] != self.run_id or not event['not_before'] <= now < event['expires_at']):
             return False
         s = self.latest
+        if event.get('flag_episode'):
+            episode = self.flag_episodes.get(event['key']) or {}
+            if episode.get('token') != event['flag_episode'] or episode.get('completed'):
+                return False
         if event.get('position_value') is not None and self.current_position() != event['position_value']:
             return False
         kind, value = event.get('condition') or (None, None)
@@ -1052,6 +1142,8 @@ class RaceRadio:
             return getattr(self, 'plan_valid', lambda *_: False)(value, now)
         if kind == 'driving_learning':
             return getattr(self,'driving_valid',lambda token,stamp:False)(value,now)
+        if kind == 'driving_result':
+            return getattr(self,'driving_result_valid',lambda token,stamp:False)(value,now)
         if kind == 'wheelspin':
             return getattr(self,'wheelspin_valid',lambda *_:False)(value, now, event['speech_text'])
         if kind == 'wet_abs':

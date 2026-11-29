@@ -102,7 +102,17 @@ class EnergyWatch:
                 shortfall = need - pct
                 target = pct / remaining if remaining > 0 else None
         fuel_laps = _number(race.get('fuel_laps'))
+        from resource_evidence import consumption_evidence
+        evidence = consumption_evidence(self.history, pct, remaining, 0., race.get('finish_may_extend', False))
+        planning_use = max(self.history) if len(self.history) >= MIN_LAPS else None
+        planning_laps = pct/planning_use if planning_use else None
+        planning_shortfall = max(0., remaining*planning_use-pct) if remaining is not None and planning_use else None
+        if planning_shortfall is not None and planning_shortfall > .05 and remaining > 0:
+            target = pct/remaining
         return {'energy_pct': round(pct, 1), 'energy_pct_per_lap': round(per_lap, 2) if per_lap else None,
+                'energy_evidence': evidence,
+                'energy_planning_pct_per_lap': planning_use, 'energy_planning_laps': planning_laps,
+                'energy_planning_shortfall_pct': planning_shortfall,
                 'energy_observed_laps': len(self.history), 'energy_laps': round(laps, 2) if laps is not None else None,
                 'energy_finish_shortfall_pct': round(shortfall, 1) if shortfall is not None else None,
                 'energy_target_pct_per_lap': round(target, 2) if target is not None else None,

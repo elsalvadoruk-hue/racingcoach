@@ -259,7 +259,9 @@ STATIC_MORE = {
     'yellow': ('옐로 플래그. 조심하세요.',),
     'caution': ('풀코스 옐로 나왔습니다. 게임 지시를 따르세요.',),
     'red': ('레드 플래그 나왔습니다. 게임 지시를 확인하세요.',),
-    'blue': ('블루 플래그. 빠른 차에 길 내주세요.',),
+    # Use the already recorded neutral warnings. A blue flag alone does not
+    # establish a safe place to change line or instruct an immediate yield.
+    'blue': (),
     'debris': ('데브리 플래그. 노면에 파편 있습니다.',),
     'white': ('화이트 플래그. 마지막 랩입니다.',),
     'finish': ('체커드 플래그. 수고하셨습니다.',),

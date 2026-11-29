@@ -21,6 +21,28 @@ from session_log import Deferred, Extra, scrub
 MAX_RECORDINGS = 3
 MAX_RECORDING_SECONDS = 7 * 86400
 OVAL_WINDOW_ROWS, OVAL_WINDOWS, OVAL_PACKED_LIMIT = 200, 6, 160_000
+ROAD_PACKED_LIMIT = 160_000
+
+
+def _road_reduction(paths, run_id, radio=()):
+    from log_windows import select_windows
+    sources = {}
+    for key, path in paths.items():
+        header, rows = log_pack.read_lines(path)
+        if header.get('run_id') != run_id:
+            return None
+        if rows:
+            sources[key] = (header, rows)
+    for width in (200, 100, 50, 25, 12, 6, 3, 1):
+        files, info = {}, {}
+        for key, (header, rows) in sources.items():
+            selected, selection = select_windows(header, rows, radio,
+                width if key == 'traffic' else max(1, width//5), max_gap=.5 if key == 'traffic' else 3.)
+            files[key+'.packed.xz'] = log_pack.pack(scrub({**header, 'export_selection':selection}), selected)
+            info[key] = selection
+        if files and sum(map(len, files.values())) <= ROAD_PACKED_LIMIT:
+            return Extra('nearby_cars', files, {'coverage':'event_windows', **info})
+    return None
 
 
 def _oval_reduction(path, run_id, radio=()):
@@ -88,21 +110,26 @@ def nearby_cars(traffic_folder, timing_folder, *, prepare=None):
         if prepare is not None:
             if prepare(run['run_id']) is False:
                 return Extra('nearby_cars', info={'reason': 'write_pending'})
-        files, info, fallback = {}, {}, None
+        files, info, fallback, paths = {}, {}, None, {}
         for key, folder, pattern in (('traffic', traffic_folder, 'traffic-*.jsonl.gz'),
                                      ('timing', timing_folder, 'timing-*.jsonl.gz')):
             path = find_log(folder, pattern, run['run_id'], run['started_at'])
             if path is None:
                 continue
             header, rows = log_pack.read_lines(path)
+            paths[key] = path
             # The logs hold no names; scrub anyway in case a header ever gains a path.
             files[f'{key}.packed.xz'] = log_pack.pack(scrub(header), rows)
             if key == 'traffic' and is_oval(run.get('identity') or {}):
-                fallback = lambda path=path: _oval_reduction(path, run['run_id'], run.get('radio_selection', ()))
+                oval_radio = [{field: event.get(field) for field in ('session_time', 'status')}
+                              for event in run.get('radio_selection', ())]
+                fallback = lambda path=path: _oval_reduction(path, run['run_id'], oval_radio)
             info[key] = {'rows': len(rows), 'seconds': round(rows[-1]['t'] - rows[0]['t'], 1) if len(rows) > 1 else 0.,
                          'raw_bytes': path.stat().st_size}
         if not files:
             return Extra('nearby_cars', info={'reason': 'no_log'})
+        if fallback is None:
+            fallback = lambda: _road_reduction(paths, run['run_id'], run.get('radio_selection', ()))
         return Extra('nearby_cars', files, info, fallback=fallback)
     return provider
 

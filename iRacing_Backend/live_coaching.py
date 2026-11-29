@@ -7,7 +7,8 @@ from live_controls import LAPS_NEEDED
 from live_pit import COLD_TYRE_S
 from live_drill import VOICE_KINDS as DRILL_VOICE
 from radio_audio import CALLS as FIXED_CALLS
-from live_damage import damage_parts, repair_parts
+from live_damage import damage_parts, repair_parts, repair_uncertainty, repair_verdict
+from precision_audio import wording as precision_wording
 logger=logging.getLogger('iRacingLive')
 
 
@@ -141,6 +142,17 @@ class LiveCoaching:
             from driving_phrases import VARIANTS
             if now-getattr(self,'_driving_check_at',-1e9) >= 1:
                 self._driving_check_at = now
+                result = service.result_call(now)
+                if result:
+                    key = result['key']
+                    if self.radio.allows(key) and self.driving_audio_ready(result['text']):
+                        event = self.radio.emit(key, now, result['text'], role='coach', ttl=12, cooldown=0,
+                            group='driving_result', condition=('driving_result', result['token']),
+                            speech_text=result['text'], prepared_only=True)
+                        if event:
+                            event['speech_required_s'] = result['required_s']
+                            service.result_queued(event, result['token'], now)
+                    return True
                 phrases = {action: choices[int(sample.get('lap_number') or 0)%3] for action,choices in VARIANTS.items()}
                 suggestion = service.choose(now,phrases)
                 if suggestion:
@@ -154,8 +166,10 @@ class LiveCoaching:
                         event = next((e for e in self.radio.pending if e['serial']>before and e['key']==key),None)
                         if event:
                             event['prepared_only']=True
-                    service.mark_announced()
-            return bool(self.corners.focus and service.supersedes(self.corners.focus.get('id')))
+                            service.queued(event, suggestion['token'])
+            # Once a confirmed task is selected, wait for its corner instead of
+            # issuing a second, unrelated old-style focus earlier in the lap.
+            return bool(self.corners.focus and service.focus is not None)
         except Exception:
             if not getattr(self,'_driving_failure',False):
                 self._driving_failure = True
@@ -185,7 +199,10 @@ class LiveCoaching:
             # Laps still to drive after this stop decide whether a repair pays back.
             to_go = self.pit_wall.view(sample).get('finish_laps_to_go')
             parts = [self.radio.wording(key, **values) for key, values in repair_parts(stop, self.damage.result, to_go)]
-            self.radio.emit('repair_check', self.clock(), ' '.join(parts), role='race', priority=2, ttl=20, cooldown=0,
+            reason = repair_uncertainty(stop, self.damage.result)
+            if reason or (stop['kind'] == 'optional' and repair_verdict(stop, self.damage.result, to_go) is None):
+                parts.append(precision_wording('repair_uncertain')[1])
+            self.radio.emit('repair_check', self.clock(), ' '.join(parts + ([reason] if reason else [])), role='race', priority=2, ttl=20, cooldown=0,
                             group='repair_check', speech_text=' '.join(parts), speech_parts=parts)
         if race is not None:
             self.rival_sectors.ingest(race.get('cars'), session_time)

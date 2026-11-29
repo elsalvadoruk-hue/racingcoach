@@ -14,6 +14,26 @@ from collections import Counter
 
 logger = logging.getLogger(__name__)
 MAX_RUNS, MAX_SAMPLES = 64, 128
+
+
+def retain_samples(health):
+    """Keep transitions and endpoints before evenly thinning heartbeats."""
+    samples = health['samples']
+    previous = None
+    for sample in samples:
+        if 'retention' not in sample:
+            changed = previous is None or any(sample.get(k) != previous.get(k) for k in
+                ('state','on_track','is_replay','on_pit_road','backend_version','traffic_failed','traffic_dropped_rows'))
+            sample['retention'] = 'transition' if changed else 'heartbeat'
+        previous = sample
+    while len(samples) > MAX_SAMPLES:
+        index = min(range(1, len(samples)-1), key=lambda i: (samples[i].get('retention') == 'transition',
+                    abs(samples[i+1]['at']-samples[i-1]['at'])))
+        del samples[index]
+        health['dropped_samples'] += 1
+    health['retention_policy'] = 'transitions_then_heartbeat_v1'
+
+
 POLL_SECONDS, HEARTBEAT_SECONDS = 2., 30.
 IDENTITY_KEYS = ('game', 'track_name', 'track_path', 'track_config', 'car_name', 'car_path')
 OVAL_IDENTITY_KEYS = ('track_id', 'track_type', 'track_direction', 'track_category',

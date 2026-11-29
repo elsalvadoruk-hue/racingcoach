@@ -54,6 +54,9 @@ ACTION_REPORTS = frozenset(('last_lap', 'pit_soon', 'pit_two', 'pit_fuel_plan', 
 
 
 def report_speech_budget(report):
+    from precision_audio import is_fixed
+    if is_fixed(report.get('engineer'), report.get('spoken_text')):
+        return round(speech_seconds(report['spoken_text']) + .5, 3)
     if report['priority'] >= 3 or report['key'] in ACTION_REPORTS or report.get('finish_save_pct'):
         return None
     return round(speech_seconds(report.get('spoken_text') or report['text']) + .5, 3)

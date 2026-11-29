@@ -303,8 +303,8 @@ def export(store, run_id, app_version, include_questions=False, extras=(), limit
                                    'course_cautions', 'restarts', 'standing_start')}})
     run = {'run_id': run_id, 'started_at': started, 'ended_at': ended, 'identity': identity,
            'session_type': session_type, 'game': identity.get('game'),
-           # Selection needs clocks/status only; no question text crosses this boundary.
-           'radio_selection': [{key: event.get(key) for key in ('session_time', 'status')} for event in radio]}
+            # Selection needs clocks/status/event kinds only; no question text crosses this boundary.
+           'radio_selection': [{key: event.get(key) for key in ('session_time', 'status', 'key')} for event in radio]}
     made = []
     if health is not None:
         document = scrub({**json.loads(health['health_json']), 'identity': json.loads(health['identity_json'])})

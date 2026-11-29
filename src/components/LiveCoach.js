@@ -104,7 +104,7 @@ export function CornerCoach({ coach, connected, controls }) {
           {!!lap?.losses?.length && <ul className="mt-4 flex flex-col gap-2 text-sm text-foreground">{lap.losses.map((corner) => <li key={corner.id} className="rounded-lg border border-border p-3">{cornerLine(corner)}</li>)}</ul>}
           {lap?.best_gain && <p className="mt-3 text-sm text-success">가장 줄인 구간: {cornerLine(lap.best_gain)}</p>}
           {coach.focus && <p role="status" className="mt-3 rounded-lg border border-primary/30 bg-primary/10 p-3 text-sm text-primary">다음 통과 전 안내 예정: {coach.focus.text}</p>}
-          <p className="mt-3 text-xs leading-relaxed text-muted-foreground">구간 번호는 코너 비교 화면의 자동 구간 번호입니다. 음성은 스포터와 “일반 보고 포함”이 켜져 있을 때, 손실이 가장 컸던 구간 하나를 제동 지점 몇 초 전에 한 번만 알립니다. “방금 랩 어때?”, “이전 코너 뭐 잘못했어?”로 물어볼 수도 있습니다.</p>
+          <p className="mt-3 text-xs leading-relaxed text-muted-foreground">구간 번호는 코너 비교 화면의 자동 구간 번호입니다. 음성은 스포터와 “일반 보고 포함”이 켜져 있을 때, 최근 3랩의 반복 손실을 우선해 문제 구간 하나를 자동으로 골라 제동 전에 알립니다. 반복 비교가 부족하면 직전 랩 손실을 사용합니다. 연료 등 조건 차이까지 분리한 원인 판정은 아닙니다. “방금 랩 어때?”, “이전 코너 뭐 잘못했어?”로 물어볼 수도 있습니다.</p>
         </>}
       {connected && <div className="mt-5 border-t border-border pt-4">
         <h3 className="text-sm font-semibold text-foreground">ABS · TC · 브레이크 바이어스</h3>

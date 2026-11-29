@@ -187,6 +187,7 @@ def spoken_form(text):
 
 
 def fixed_catalog_entries():
+    from precision_audio import LINES
     from radio_phrases import ACKS
     from setup_advisor import PHRASES
     from tire_reader.advisor import PHRASES as TIRE_PHRASES
@@ -194,6 +195,7 @@ def fixed_catalog_entries():
     from race_wheelspin import voice_catalog
     from race_braking import voice_catalog as braking_phrases, WET_CHECK
     yield from ((key, CALLS[key][0], text) for key in CALLS for text in texts(key))
+    yield from (('precision_' + key, role, text) for key, (role, text) in LINES.items() if role != 'spotter')
     yield from (('ack', role, text) for role in ('coach', 'race', 'strategy') for text in ACKS)
     yield from ((key, 'coach', text) for key, text in PHRASES.items())
     yield from (('tire_' + key, 'coach', text) for key, text in TIRE_PHRASES.items())

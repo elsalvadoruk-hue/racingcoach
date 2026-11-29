@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-VERSION = 10
+VERSION = 11
 # Alternatives describe intent, not exact sentences. More than one matching
 # intent is deliberately withheld; raw recognition text remains in the log.
 EXAMPLES = {

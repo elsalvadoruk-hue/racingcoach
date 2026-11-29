@@ -411,7 +411,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       && !processing.current.has(event.id) && Date.now() < event.local_expires
       && Date.now() >= (playbackFailures.current.get(event.id)?.retryAt || 0)
       && voiceEventAllowed(event, applied.current.alerts, settings.wallAlerts)
-      && (event.group === 'race_plan' || !settings.classApproaches?.heard(event.run_id, event.class_notice))
+      && (event.key === 'blue' || event.group === 'race_plan' || !settings.classApproaches?.heard(event.run_id, event.class_notice))
       && (!needsClearTraffic(event) || !closeBattle(current))
       // The corner drill's warm-up voice is part of a drill the driver started: always played.
       && (settings.wallAlerts || event.key?.startsWith('drill_') || settings.level === 'all' || !['pace_detail', 'incident_coaching', 'corner_focus', 'straight_brief'].includes(event.key))
@@ -448,7 +448,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           const earlier = reentryStarted.current.cars.get(id);
           return earlier && earlier !== event.id;
         }))))
-      && (event.group === 'race_plan' || !output.current.classApproaches?.heard(event.run_id, event.class_notice))
+      && (event.key === 'blue' || event.group === 'race_plan' || !output.current.classApproaches?.heard(event.run_id, event.class_notice))
       && (event.group !== 'race_plan' || output.current.racePlanEnabled)
       && revision === alertRevision.current && voiceEventAllowed(event, applied.current.alerts, output.current.wallAlerts)
       && state.current.radio.run_id === event.run_id && !occupied(state.current, applied.current.alerts)
@@ -480,20 +480,42 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       } else if (rendered.current.has(event.id)) {
         ({ audio, mime, droppedParts } = rendered.current.get(event.id));
       } else if (!settings.muted && settings.volume > 0) {
+        const remaining = Math.max(0, event.local_expires - Date.now());
+        const deadlineLimited = remaining <= RADIO_RENDER_TIMEOUT_MS;
+        const budget = Math.min(RADIO_RENDER_TIMEOUT_MS, remaining);
+        const preparationDetails = { deadline_remaining_ms: Math.min(120000, remaining), budget_ms: budget,
+          limit: deadlineLimited ? 'event_deadline' : 'request_timeout',
+          server_expires_in_ms: Number.isFinite(event.expires_in_ms) ? Math.max(0, Math.min(120000, event.expires_in_ms)) : null,
+          frame_age_ms: Math.max(0, Math.min(120000, Date.now() - lastFrame.current)),
+          transport_age_ms: event.transport_age_ms ?? null };
+        const expirePreparation = () => {
+          if (mounted.current && ticket === epoch.current && state.current.radio?.run_id === event.run_id && !heard.current.has(event.id)) {
+            logEvent(event, 'expired', 'event_deadline_expired', undefined, preparation());
+            heard.current.add(event.id);
+          }
+        };
+        // A nearly exhausted event cannot benefit from another HTTP request.
+        if (remaining <= 20) {
+          observeRadioPreparation(event.queueWait, 'deadline_expired', Date.now(), preparationDetails);
+          expirePreparation(); return;
+        }
         observeRadioWait(event.queueWait, 'preparing_audio');
-        observeRadioPreparation(event.queueWait, 'requested');
+        observeRadioPreparation(event.queueWait, 'requested', Date.now(), preparationDetails);
         const controller = new AbortController();
         let timer, cancel;
         const cancelled = new Promise(resolve => { cancel = reason => resolve({ cancelled: reason }); });
         flight = { event, cancel: reason => {
-          observeRadioPreparation(event.queueWait, reason === 'timeout' ? 'timeout' : 'cancelled');
+          observeRadioPreparation(event.queueWait, reason === 'request_timeout' ? 'request_timeout'
+            : reason === 'event_deadline' ? 'deadline_expired' : 'cancelled');
           clearTimeout(timer); controller.abort(); cancel(reason);
           if (renderSlot.current === flight) renderSlot.current = null;
         } };
         renderSlot.current = flight;
-        timer = setTimeout(() => flight.cancel('timeout'), Math.max(0, Math.min(RADIO_RENDER_TIMEOUT_MS, event.local_expires - Date.now())));
+        timer = setTimeout(() => flight.cancel(deadlineLimited ? 'event_deadline' : 'request_timeout'), Math.ceil(budget));
         const request = async () => {
           const response = await fetch(`${apiBase}/api/live-coach/spotter/radio/${encodeURIComponent(event.id)}/render`, { method: 'POST', signal: controller.signal });
+          if (!controller.signal.aborted) observeRadioPreparation(event.queueWait, 'requested_response', Date.now(),
+            { http_status: Number.isInteger(response.status) ? response.status : null });
           const result = await response.json();
           if (!controller.signal.aborted) observeRadioPreparation(event.queueWait,
             !response.ok ? 'error' : result.busy ? 'deferred' : !result.event ? 'unavailable' : 'ready');
@@ -503,7 +525,8 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         try { renderedResponse = await Promise.race([request(), cancelled]); }
         finally { clearTimeout(timer); }
         if (renderedResponse.cancelled) {
-          if (renderedResponse.cancelled === 'timeout' && valid()) {
+          if (renderedResponse.cancelled === 'event_deadline') expirePreparation();
+          else if (renderedResponse.cancelled === 'request_timeout' && valid()) {
             logEvent(event, 'failed', 'audio_preparation_timeout', undefined, preparation()); heard.current.add(event.id);
             setError('음성 준비 응답이 지연되어 이번 안내를 건너뛰었습니다. 다음 안내는 다시 시도합니다.');
           }
@@ -737,19 +760,25 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         const nextQueue = new Map((frame.radio?.events || []).map((event) => [event.id, { ...event,
           backend_version: event.backend_version || frame.backend_version || null,
           queueWait: radioQueue.current.get(event.id)?.run_id === event.run_id
-            ? radioQueue.current.get(event.id).queueWait : createRadioWait(event.key, now, event.speech_required_s),
+            ? radioQueue.current.get(event.id).queueWait : createRadioWait(event.key, now, event.speech_required_s, !event.cached),
+          transport_age_ms: typeof frame.sent_at === 'number' ? Math.min(120000, Math.max(0, now - frame.sent_at * 1000 - serverOffset)) : null,
           local_expires: Math.min(radioQueue.current.get(event.id)?.local_expires ?? Infinity,
             now + Math.min(120000, event.expires_in_ms) - (typeof frame.sent_at === 'number' ? Math.max(0, now - frame.sent_at * 1000 - serverOffset) : 0)) }]));
         for (const slot of [rendering, lapRendering]) {
-          if (slot.current && !nextQueue.has(slot.current.event.id)) slot.current.cancel('condition_or_session_changed');
+          if (slot.current && !nextQueue.has(slot.current.event.id)) {
+            const event = radioQueue.current.get(slot.current.event.id) || slot.current.event;
+            slot.current.cancel(now >= event.local_expires ? 'event_deadline' : 'condition_or_session_changed');
+          }
         }
         for (const event of radioQueue.current.values()) {
           if (!output.current.standby && !nextQueue.has(event.id) && !heard.current.has(event.id)) {
             const pending = pendingPlayback.current.get(event.id);
             if (pending) { pending.cancelled = true; pending.controller.abort(); pendingPlayback.current.delete(event.id); }
             const expired = now >= event.local_expires;
+            const preparationExpired = expired && event.queueWait?.preparation?.status === 'deadline_expired';
             if (!pending?.logged) logEvent(event, expired ? 'expired' : 'cancelled',
-              expired ? 'no_playback_window' : 'condition_or_session_changed', undefined, pending?.playback);
+              preparationExpired ? 'event_deadline_expired' : expired ? 'no_playback_window' : 'condition_or_session_changed', undefined, pending?.playback);
+            if (preparationExpired) heard.current.add(event.id);
           }
         }
         radioQueue.current = nextQueue;

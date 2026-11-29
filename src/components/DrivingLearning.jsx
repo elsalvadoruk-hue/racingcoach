@@ -18,6 +18,14 @@ export default function DrivingLearning({ learning, connected = true }) {
       <CardDescription>비슷한 조건의 내 통과를 비교합니다. 코너와 연결 구간의 이득은 합산하지 않습니다.</CardDescription></CardHeader>
     <CardContent className="flex flex-col gap-3">
       {result && <p>저장 구간 {result.observations || 0}회 · 주변 차량까지 확인된 구간 {result.eligible || 0}회</p>}
+      {result?.automatic_focus && <p>반복 이득과 관측 오차를 비교해 안내할 문제 하나를 자동으로 고릅니다. 주행 중 과제를 선택할 필요가 없습니다.</p>}
+      {result?.assessment && <p role="status">{(result.assessment.members || []).join(' → ')} 안내 후 비교 · {result.assessment.compared_passes}/3회 · {{
+        OBSERVING: '비슷한 조건의 다음 통과를 확인 중입니다.',
+        IMPROVED: '같은 입력 범위에서 구간 시간이 줄었고 탈출 속도도 유지됐습니다.',
+        NO_CLEAR_CHANGE: '뚜렷한 개선은 아직 확인되지 않았습니다.',
+        CONDITIONS_CHANGED: '주행 조건이 달라 개선 여부를 판단하지 않았습니다.',
+        INSUFFICIENT_COMPARISONS: '비교 가능한 통과가 부족해 평가를 마쳤습니다.',
+      }[result.assessment.state]} 효과의 원인까지 확정하는 평가는 아닙니다.</p>}
       {items.length ? <ul className="flex flex-col gap-3">{items.map((item,i)=><li key={`${item.group}-${item.window}-${i}`}>
         <div className="flex flex-wrap items-center gap-2"><Badge variant="outline">{item.group}</Badge><strong>{(item.members || []).join(' → ') || '측정 구간'}</strong></div>
         <p>{item.text}</p><p className="text-muted-foreground">{Number.isFinite(item.gain_s) ? `관측 이득 ${item.gain_s.toFixed(2)}초 · ` : ''}{item.pairs}쌍 비교{item.validation_pairs ? ` · 후반 ${item.validation_pairs}쌍 재확인` : ''}

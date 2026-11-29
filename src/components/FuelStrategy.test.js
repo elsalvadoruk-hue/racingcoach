@@ -7,6 +7,23 @@ const view = { fuel_l: 31.903, fuel_l_per_lap: 3.339, fuel_observed_laps: 1, rem
   fuel_finish_shortfall_l: 1.39, fuel_goal_save_pct: 4.2, fuel_save_target_l_per_lap: 3.2,
   fuel_to_add_l: 3.06, stops_needed: 1 };
 
+test('keeps observed fuel range, VE units and extra lap scenario distinct', () => {
+  const evidence = { observed_laps: 3, state: 'OBSERVED', consumption_range: [2, 2.2],
+    verdict: 'BORDERLINE', additional_range: [0, 2.1], extra_lap_additional_range: [2, 4.3] };
+  const { rerender } = render(<FuelStrategy view={{ ...view, game: 'lmu', energy_pct:60, fuel_evidence: evidence,
+    energy_evidence: { ...evidence, consumption_range: [5, 7] } }} />);
+  expect(screen.getByText(/연료 관측 범위.*2.00~2.20 L\/랩/)).toBeVisible();
+  expect(screen.getByText(/가상 에너지 관측 범위.*5.00~7.00 %\/랩/)).toBeVisible();
+  expect(screen.getByText(/한 랩 더.*2.00~4.30 L.*자동 합산하지/)).toBeVisible();
+  expect(screen.getAllByText(/이후 소비량을 보장하지/)).toHaveLength(2);
+  rerender(<FuelStrategy view={{ ...view, remaining_laps:null, fuel_evidence:evidence }} />);
+  expect(screen.queryByText(/현재 완주 거리 기준 추가 필요량/)).not.toBeInTheDocument();
+  rerender(<FuelStrategy view={{ ...view, fuel_l:null, fuel_evidence:evidence }} />);
+  expect(screen.queryByText(/연료 관측 범위/)).not.toBeInTheDocument();
+  rerender(<FuelStrategy view={{ ...view, game: 'iracing', energy_evidence: evidence }} />);
+  expect(screen.queryByText(/가상 에너지 관측 범위/)).not.toBeInTheDocument();
+});
+
 test('compares observed path lengths through the same corner for a 1x and a penalty', () => {
   const observed_line = { one_x_shorter_m: [5, 7], penalty_shorter_m: [14, 14], one_x_gain_s: .23 };
   render(<FuelStrategy view={{ ...view, race_plan: { track_limit: { label: 'T6', observed_line } } }} />);

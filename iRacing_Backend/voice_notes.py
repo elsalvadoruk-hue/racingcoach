@@ -154,7 +154,7 @@ class VoiceNoteStore:
         return found
 
     def record_session_health(self, run_id, identity, event, *, control_trials=None):
-        from session_health import MAX_RUNS, MAX_SAMPLES
+        from session_health import MAX_RUNS, retain_samples
         with self.connect(timeout=.1) as db:
             db.execute('BEGIN IMMEDIATE')
             old = db.execute('SELECT * FROM session_health WHERE run_id=?', (run_id,)).fetchone()
@@ -164,9 +164,8 @@ class VoiceNoteStore:
                 started, ended, health['control_trials'] = control_trials
             else:
                 started = ended = event['at']
-                health['samples'].append(event)
-            health['dropped_samples'] += max(0, len(health['samples']) - MAX_SAMPLES)
-            health['samples'] = health['samples'][-MAX_SAMPLES:]
+                health['samples'].append(dict(event))
+            retain_samples(health)
             identity = {**(json.loads(old['identity_json']) if old else {}), **identity}
             if old:
                 started = min(old['started_at'], started)
