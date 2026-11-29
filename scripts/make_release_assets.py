@@ -203,6 +203,8 @@ def make_voice(version: str, files: dict[str, str], read, out: Path, previous: d
             entries[path] = entry
             chunks[entry[2]] = old_chunks[entry[2]]
         else:
+            if not path.startswith(app_update.VOICE_PREFIXES) or '..' in path.split('/'):
+                raise ValueError(f"앱이 설치할 수 없는 새 음성 경로입니다: {path}")
             fresh.append(path)
     out.mkdir(parents=True, exist_ok=True)
     archive, size, written, members = None, 0, [], []

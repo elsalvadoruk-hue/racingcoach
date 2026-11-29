@@ -227,7 +227,7 @@ class CustomVoicePacks:
                         selected_voice = BUILTIN_PACKS.get(self.selections.get('spotter')) if key == 'blue' else None
                         choice=prepared_default(text, 'ko-KR-Chirp3-HD-'+selected_voice[1] if selected_voice else None)
                         if choice:choices.append(choice)
-                if not choices:raise MissingCustomAudio('스포터 기본 음성을 먼저 준비하세요. 준비되지 않은 상황: '+key)
+                if not choices:raise MissingCustomAudio('스포터 기본 음성이 없습니다. 설정 → 업데이트 → 빠진 음성 받기를 완료한 뒤 스포터를 다시 켜세요. 준비되지 않은 상황: '+key)
                 clips[key]={**choices[0],'variants':choices}
             # Custom packs may supply only the first repair wording. The second
             # slot is used in the pit and must never fall back to "prepare to pit".

@@ -14,6 +14,20 @@ from race_call_audio import CALLS
 
 
 class ReviewedDownloadTests(unittest.TestCase):
+    def test_published_voice_manifest_has_no_unmapped_download_paths(self):
+        sync = VoiceSync(backend_api.voice_folders)
+        _, files = sync.required()
+        self.assertEqual([name for name in files if sync.target(name) is None], [])
+
+    def test_263_blue_clip_targets_the_live_spotter_folder(self):
+        from spotter import SpotterAudio
+        from precision_audio import wording
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', IRACING_SPOTTER_AUDIO_DIR=folder):
+            audio = SpotterAudio(None, lambda: 'ko-KR-Chirp3-HD-Schedar')
+            expected = audio.path(wording('blue_line')[1])
+            sync = VoiceSync(backend_api.voice_folders)
+            self.assertEqual(sync.target('iRacing_Backend/spotter_audio/'+expected.name), expected)
+
     def test_download_destination_matches_the_playback_folder(self):
         expected = backend_api.voice_coach.custom_packs.reviewed.directory
         self.assertEqual(backend_api.voice_folders()['data/reviewed_radio/'], expected)

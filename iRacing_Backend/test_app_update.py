@@ -317,6 +317,38 @@ class VoiceSyncTests(unittest.TestCase):
         wait_until(lambda: sync.status()["job"]["state"] != "RUNNING")
         self.assertEqual((self.spotter / "d.mp3").read_bytes(), b"d")
 
+    def test_263_published_spotter_path_downloads_to_configured_data_folder(self):
+        old = "data/spotter_audio/d.mp3"
+        published = "iRacing_Backend/spotter_audio/d.mp3"
+        self.listing['files'][published] = self.listing['files'].pop(old)
+        manifest = self.root / 'releases/voice-1.4.0.json'
+        files = json.loads(manifest.read_text(encoding='utf-8'))
+        files['files'][published] = files['files'].pop(old)
+        manifest.write_text(json.dumps(files), encoding='utf-8')
+        with zipfile.ZipFile(self.server / 'two.zip', 'w') as archive:
+            archive.writestr('data/radio_audio/pieces/c.ogg', b'cc')
+            archive.writestr(published, b'd')
+        sync = self.sync()
+        sync.rescan(wait=True)
+        self.assertEqual(sync.status()['missing'], 3)
+        sync._run_download()
+        self.assertEqual(sync.status()['job']['state'], 'COMPLETE')
+        self.assertEqual((self.spotter / 'd.mp3').read_bytes(), b'd')
+        self.assertFalse((self.root / published).exists())
+        self.assertEqual(sync.status()['missing'], 0)
+        for path in ('iRacing_Backend/spotter_audio/../outside.mp3',
+                     'iRacing_Backend/other/file.mp3'):
+            self.assertIsNone(sync.target(path))
+
+    def test_cleanup_preserves_clip_when_legacy_path_has_current_alias(self):
+        clip = self.spotter / 'd.mp3'
+        clip.write_bytes(b'd')
+        old = self.root / 'releases/voice-1.3.0.json'
+        old.write_text(json.dumps({'files': {'iRacing_Backend/spotter_audio/d.mp3': 'x'}}), encoding='utf-8')
+        sync = self.sync()
+        self.assertEqual(sync._obsolete({'data/spotter_audio/d.mp3': 'x'}), [])
+        self.assertEqual(sync._obsolete({}), [clip])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,8 @@ APP_ASSET = "racingcoach-app-{version}.zip"
 VOICE_LIST = "voice-chunks-{version}.json"
 VOICE_LATEST = "voice-chunks-latest.json"
 VOICE_FORMAT = "racingcoach-voice-chunks-v1"
+VOICE_PREFIXES = ('data/radio_audio/', 'data/spotter_audio/',
+                  'data/short_radio/', 'data/reviewed_radio/')
 # The backend exits with this when the screen asked to apply a staged update; the launcher restarts.
 RESTART_EXIT = 75
 # Set by the launcher for the backend it supervises: only then is there someone to restart it.
@@ -381,6 +383,12 @@ class VoiceSync:
         self._job = {"state": "IDLE", "done_bytes": 0, "total_bytes": 0, "files_done": 0, "files_total": 0, "message": ""}
 
     def target(self, path: str) -> Path | None:
+        # 2.6.3 published four blue-flag clips with the developer cache prefix.
+        # Keep the immutable archive names, but install into the user's actual
+        # spotter folder (including relocated data), just like older clips.
+        legacy = 'iRacing_Backend/spotter_audio/'
+        if path.startswith(legacy):
+            path = 'data/spotter_audio/' + path[len(legacy):]
         for prefix, folder in self.folders().items():
             if path.startswith(prefix) and ".." not in path.split("/"):
                 return Path(folder) / path[len(prefix):]
@@ -436,9 +444,10 @@ class VoiceSync:
         for _, path in voice_lists(self.root)[:-1]:
             old.update(name for name in _read_list(path) if name not in current)
         found = []
+        current_targets = {self.target(name) for name in current}
         for name in sorted(old):
             target = self.target(name)
-            if target is not None and target.is_file():
+            if target is not None and target not in current_targets and target.is_file():
                 found.append(target)
         return found
 

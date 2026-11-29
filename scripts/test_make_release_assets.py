@@ -55,6 +55,23 @@ class VoicePieceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "a.mp3"):
             make_release_assets.make_voice("1.4.0", files, self.read, self.base / "out", None)
 
+    def test_new_voice_paths_must_match_the_app_download_folders(self):
+        for path in ('iRacing_Backend/spotter_audio/blue.mp3', 'data/unknown/blue.mp3'):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, '음성 경로'):
+                make_release_assets.make_voice('2.6.4', {path: 'x'}, self.read, self.base / 'out', None)
+        self.assertFalse((self.base / 'out').exists())
+
+    def test_already_published_263_entries_are_preserved_without_repacking(self):
+        path = 'iRacing_Backend/spotter_audio/blue.mp3'
+        previous = {'format': make_release_assets.app_update.VOICE_FORMAT,
+                    'files': {path: ['hash', 123, 'published.zip']},
+                    'chunks': {'published.zip': {'sha256': 'chunkhash', 'bytes': 321}}}
+        result = make_release_assets.make_voice('2.6.4', {path: 'hash'}, self.read, self.base / 'out', previous)
+        self.assertEqual(result['new_clips'], 0)
+        listing = json.loads((self.base / 'out/voice-chunks-2.6.4.json').read_bytes())
+        self.assertEqual(listing['files'], previous['files'])
+        self.assertEqual(listing['chunks'], previous['chunks'])
+
 
 class AppAssetTests(unittest.TestCase):
     def test_app_zip_validates_and_includes_the_prebuilt_bridge(self):

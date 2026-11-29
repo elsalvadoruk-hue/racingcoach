@@ -1,6 +1,6 @@
 {
   "name": "iracing-tuner",
-  "version": "2.6.3",
+  "version": "2.6.4",
   "private": true,
   "jest": {
     "moduleNameMapper": {

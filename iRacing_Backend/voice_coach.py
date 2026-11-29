@@ -424,7 +424,8 @@ class AudioPreparation:
             state = ('RUNNING' if self.running() else 'COMPLETE' if ready == len(items)
                      else self.progress['state'] if self.progress['state'] in ('FAILED', 'STOPPED') else 'IDLE')
             return {'state': state, 'total': len(items), 'ready': ready, 'missing': len(items) - ready,
-                    'characters_missing': characters, 'failed': self.progress['failed'], 'message': self.progress['message'],
+                    'characters_missing': characters, 'failed': 0 if state == 'COMPLETE' else self.progress['failed'],
+                    'message': '' if state == 'COMPLETE' else self.progress['message'],
                     # The count covers the engineers and the chosen spotter voice only; the other voices are not in it.
                     'spotter_voice': radio_phrases.spotter_voice()}
 
@@ -474,7 +475,13 @@ class AudioPreparation:
                         logger.warning('Radio audio preparation failed (%s) for %r', type(exc).__name__, item[1])
                         if self.progress['streak'] >= 3 and self.progress['state'] == 'RUNNING':
                             # Credentials, quota or network: stop instead of failing thousands of requests.
-                            self.progress.update(state='FAILED', message=service_error(exc))
+                            message = service_error(exc)
+                            if type(exc).__name__ in ('PermissionDenied', 'Unauthenticated', 'DefaultCredentialsError'):
+                                message = ('Google 직접 합성에 필요한 인증·권한 또는 API 설정을 확인하지 못했습니다. '
+                                           '스포터·피트월의 배포 음성은 Google 연결 없이 사용할 수 있습니다. '
+                                           '설정 → 업데이트 → 빠진 음성 받기를 이용하세요. '
+                                           '직접 합성을 사용할 때만 Google 키·권한과 Text-to-Speech API 설정을 확인하세요.')
+                            self.progress.update(state='FAILED', message=message)
                             self.stop_event.set()
                     break
         with guard:
