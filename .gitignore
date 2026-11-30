@@ -86,6 +86,7 @@
 !/scripts/audit_lmu_pitwall.py
 !/scripts/test_launch_app.py
 !/scripts/make_share_copy.py
+!/scripts/test_share_voice_assets.py
 !/scripts/make_patch.py
 !/scripts/read_coach_log.py
 !/scripts/review_coach_logs.py

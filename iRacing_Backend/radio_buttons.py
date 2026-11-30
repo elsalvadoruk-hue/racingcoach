@@ -242,6 +242,7 @@ class ButtonRadio:
         return VoiceLibrary(self.coach.fixed_audio, self.coach.custom_packs, self.spotter_audio)
 
     def read_clip(self, item, role, text):
+        from public_audio_recovery import replacement
         if item.startswith('clip:') and item != clip_id(role, text):
             packs = self.coach.custom_packs
             with packs.lock:
@@ -256,6 +257,7 @@ class ButtonRadio:
                 if item in fuel_audio.LIMITS and packs and packs.has(role, text):
                     return packs.audio(role, text)
                 return fuel_audio.read(self.coach.fixed_audio.directory, *take)
+        text = replacement(role, text, getattr(self.coach, 'custom_packs', None))
         try:
             return self.coach.fixed_audio.read_prepared(role, text)
         except (OSError, ValueError):
@@ -326,6 +328,7 @@ class ButtonRadio:
 
     def render(self, items, context, *, driving=False):
         parts, spoken, missing = [], [], []
+        missing_data, missing_audio = [], 0
         ids = {i for i in items if i.startswith('clip:')}
         fixed = self.library.resolve(ids) if ids else {}
         style = fuel_audio.style_for(getattr(self.coach, 'custom_packs', None))
@@ -340,6 +343,7 @@ class ButtonRadio:
                     clips.append(self.read_clip(item, role, text))
                 except (OSError, ValueError, KeyError):
                     missing.append(text)
+                    missing_audio += 1
                     # A rejoin position or stint length stands on its own. A label
                     # without the lap time, or a gap without the catch rate, does not.
                     if item not in ('pit_rejoin', 'stint_ahead', 'stint_behind'):
@@ -349,7 +353,16 @@ class ButtonRadio:
             spoken.extend(recording.name if recording else text for role, text in candidates[:len(clips)])
             if not candidates:
                 missing.append(TOPICS[item][1] if item in TOPICS else '선택한 녹음 · 팩 다시 선택 또는 교체')
-        return {'parts': parts, 'spoken': spoken, 'missing': missing}
+                if item in TOPICS:
+                    missing_data.append(item)
+                else:
+                    missing_audio += 1
+        diagnostics = {'items': list(items)[:8], 'missing_data': missing_data[:8], 'missing_audio': min(missing_audio, 100000)}
+        if len(items) > 8:
+            diagnostics['items_omitted'] = len(items) - 8
+        if len(missing_data) > 8:
+            diagnostics['missing_data_omitted'] = len(missing_data) - 8
+        return {'parts': parts, 'spoken': spoken, 'missing': missing, 'button_request': diagnostics}
 
     async def pump(self):
         from radio_button_input import WindowsButtons

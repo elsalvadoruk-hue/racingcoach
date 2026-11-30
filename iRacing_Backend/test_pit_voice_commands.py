@@ -14,6 +14,18 @@ from local_speech import register
 
 
 class PitParserTests(unittest.TestCase):
+    def test_split_digits_cannot_turn_into_a_different_quantity(self):
+        for number in ('1 5', '1,5', '1, 5', '1!5', '１ ５', '1좀5'):
+            with self.subTest(number=number):
+                result = pit.parse(f'피트 급유 {number}리터')
+                self.assertTrue(result is None or result.get('error'))
+                self.assertFalse((result or {}).get('calls'))
+        for number, unit in (('1 80', 'kPa'), ('1,80', 'kPa'), ('26 .5', 'psi'), ('26. 5', 'psi')):
+            with self.subTest(number=number, unit=unit):
+                result = pit.parse(f'피트 공기압 {number}{unit} 설정')
+                self.assertTrue(result is None or result.get('error'))
+                self.assertFalse((result or {}).get('calls'))
+
     def test_natural_command_variants_preserve_exact_service_amount_and_wheels(self):
         variants={
             '피트 연료 15리터 설정':['피트 급유 15리터','히트 연료 15리터 넣어줘','키트 기름 15리터 채워줘','피트 급유 십오 리터','피트 연료 좀 15리터 추가해 주세요'],
@@ -221,6 +233,18 @@ class PitServiceTests(unittest.IsolatedAsyncioTestCase):
     def connected(self):
         self.context.update(game='iracing');self.live.game='iracing'
         self.context['snapshot'].update(on_track=True,is_replay=False,pit_sv_flags=0,pit_sv_fuel=0)
+
+    async def test_split_quantity_is_saved_and_blocked_before_retry_or_sdk(self):
+        self.connected()
+        for index, text in enumerate(('피트 급유 1 5리터', '피트 공기압 26. 5psi 설정')):
+            with patch.object(pit, 'send_sdk') as send, patch.object(self.service, 'classify_audio') as classify:
+                result = await self.service.ask(LocalQuestion(owner='test-owner', capture_id=f'split-{index}',
+                    text=text, allow_pit_commands=True))
+            send.assert_not_called(); classify.assert_not_called()
+            self.assertEqual(result['command_result']['result'], 'command_blocked')
+            self.assertEqual(result['note']['text'], text)
+            self.assertEqual(result['note']['context']['local_question']['sent'], [])
+            self.assertIn('전체 피트 명령', result['warning'])
 
     async def test_missing_tire_action_reads_existing_clarification_without_sending(self):
         self.connected()

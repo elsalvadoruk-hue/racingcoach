@@ -48,18 +48,20 @@ export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, 
         if (playback?.muted || playback?.volume === 0) { report('muted', 'volume_or_mute'); return; }
         const requested = Date.now();
         const result = await buttonRequest(apiBase, '/play', { ticket: event.ticket }, controller.signal);
+        delivery.button_request = result.button_request;
+        delivery.dropped_parts = result.missing.length;
         const deadline = Math.min(until, requested + result.remaining_ms);
         const sameRun = () => valid() && (!latest.current.status?.snapshot?.run_id
           || latest.current.status.snapshot.run_id === result.run);
         if (!sameRun()) { report('cancelled', 'state_changed'); return; }
         if (Date.now() >= deadline) { report('expired', 'start_deadline'); return; }
         if (!result.parts.length) {
-          report('cancelled', 'audio_unavailable');
-          latest.current.onError('지금 읽을 주행 정보나 준비된 음성이 없습니다.');
+          const noData = result.button_request?.missing_data?.length > 0 && result.button_request?.missing_audio === 0;
+          report('cancelled', noData ? 'data_unavailable' : 'audio_unavailable');
+          latest.current.onError(noData ? '이 질문에 답할 현재 주행 정보가 부족합니다.' : '지금 읽을 주행 정보나 준비된 음성이 없습니다.');
           return;
         }
         delivery.text = result.spoken.join(' ').slice(0, 2000);
-        delivery.dropped_parts = result.missing.length;
         const started = await latest.current.audio.play(result.parts, 'audio/mpeg', {
           priority: 1, valid: sameRun, whilePlaying: sameRun, startDeadline: deadline, signal: controller.signal,
           onStatus: report, confirmAudible: true,

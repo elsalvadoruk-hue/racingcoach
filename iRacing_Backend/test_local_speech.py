@@ -272,7 +272,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
             note = result['note']
             self.assertEqual(note['text'], text)
             self.assertEqual(note['context']['local_question']['topic'], topic)
-            self.assertEqual(note['context']['local_question']['classifier_version'], 11)
+            self.assertEqual(note['context']['local_question']['classifier_version'], 12)
             self.assertTrue(result['audio_parts'])
             self.assertNotIn('간격', result['spoken_text'] if topic == 'ahead_lap' else '')
             if topic != 'ahead_lap':
@@ -366,7 +366,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         note=self.store.get('capture-one')
         self.assertEqual(note['text'],text)
         self.assertEqual(note['context']['local_question']['topic'],'ahead_gain')
-        self.assertEqual(note['context']['local_question']['classifier_version'],11)
+        self.assertEqual(note['context']['local_question']['classifier_version'],12)
 
     async def test_incident_limit_comes_from_current_session_metadata(self):
         self.live.radio = SimpleNamespace(metadata={'incident_limit':17})

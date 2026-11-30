@@ -54,9 +54,16 @@ def quantity(text):
 def parse(text):
     if not isinstance(text,str) or len(text)>200:return None
     if '?' in text or '？' in text:return None
-    t=re.sub(r'[\s,!?。]', '', unicodedata.normalize('NFKC',text).lower()).rstrip('.')
+    normalized = unicodedata.normalize('NFKC',text).lower()
+    t=re.sub(r'[\s,!?。]', '', normalized).rstrip('.')
     trigger=re.match(r'^(?:피트스톱|핏스톱|pitstop|피트|히트|키트)',t)
     if not trigger:return None
+    # Formatting cleanup must not join separate quantities into another amount.
+    # Keep ordinary spacing around units and Korean number words, but require
+    # an uninterrupted Arabic quantity before accepting a simulator command.
+    if re.search(r'\d(?:[\s,!。]+|\s*좀\s*)\d|\d\s+\.\s*\d|\d\.\s+\d', normalized):
+        return dict(id='invalid', name='수치 확인 필요',
+                    error='나뉜 숫자는 하나의 수치로 합치지 않습니다. 수치와 단위를 포함한 전체 피트 명령을 다시 말씀해 주세요.')
     t=t[trigger.end():]
     # Only the registered trigger aliases are corrected. Never guess numbers,
     # tire types or the requested action from acoustic similarity.

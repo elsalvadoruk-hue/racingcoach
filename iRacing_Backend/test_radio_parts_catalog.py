@@ -59,7 +59,8 @@ class MultipartCatalogTests(unittest.TestCase):
                         key = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else 'dynamic'
                         inventory.add((path.name, function.name, key))
         self.assertEqual(inventory, expected)
-        self.assertEqual(assignments, {('race_radio.py', 'emit'), ('race_engineer.py', 'candidates'), ('race_engineer.py', 'add')})
+        self.assertEqual(assignments, {('race_radio.py', 'emit'), ('race_engineer.py', 'candidates'),
+                                       ('race_engineer.py', 'add'), ('public_audio_recovery.py', 'recovered_event')})
         catalog = set(radio_phrases.catalog()) | set(fixed_catalog())
         found, records, reports = set(), [], []
         emit, candidates = RaceRadio.emit, RaceEngineer.candidates
@@ -99,6 +100,12 @@ class MultipartCatalogTests(unittest.TestCase):
             fixture.live._track_sectors({'car_id': '1', 'track_id': '2'}, straight_cases.sample(5.), None, 5.)
         self.assertEqual(found, expected)
         self.assertTrue(reports)  # race_engineer.candidates' nested add builder
+        # The recovery transform must retain the same role's prepared catalogue
+        # for every affected wording, including when it is a multipart clause.
+        from public_audio_recovery import RECOVERIES, recovered_event
+        for role, text in RECOVERIES:
+            records.append(recovered_event({'key':'legacy_silent_recovery', 'engineer':role,
+                'speech_text':text, 'spoken_text':text, 'speech_parts':[text]}, None))
         for event in records + reports:
             for index, sentence in enumerate(event.get('speech_parts') or [event['speech_text']]):
                 pair = event['engineer'], sentence

@@ -107,20 +107,20 @@ def canonical_hash(value: Any) -> str:
 def safe_int(value: Any) -> Optional[int]:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def parse_number(value: Any) -> Optional[float]:
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return float(value)
     if isinstance(value, str):
         match = re.search(r"[-+]?\d+(?:\.\d+)?", value)
-        if match:
-            try:
-                return float(match.group(0))
-            except ValueError:
-                return None
+        value = match.group(0) if match else None
+    if isinstance(value, (int, float, str)):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) else None
+        except (ValueError, OverflowError):
+            return None
     return None
 
 
@@ -232,6 +232,9 @@ def json_safe(value: Any) -> Any:
         return [json_safe(item) for item in value]
     if isinstance(value, np.ndarray):
         return [json_safe(item) for item in value.tolist()]
+    if isinstance(value, np.floating):
+        number = float(value)
+        return number if math.isfinite(number) else None
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, float):

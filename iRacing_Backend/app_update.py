@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 import time
 from typing import Callable
@@ -383,6 +384,9 @@ class VoiceSync:
         self._job = {"state": "IDLE", "done_bytes": 0, "total_bytes": 0, "files_done": 0, "files_total": 0, "message": ""}
 
     def target(self, path: str) -> Path | None:
+        if (not isinstance(path, str) or '\\' in path or ':' in path
+                or any(part in ('', '.', '..') for part in path.split('/'))):
+            return None
         # 2.6.3 published four blue-flag clips with the developer cache prefix.
         # Keep the immutable archive names, but install into the user's actual
         # spotter folder (including relocated data), just like older clips.
@@ -423,18 +427,26 @@ class VoiceSync:
         remote = self._remote(None)
         return remote["version"], {path: entry[0] for path, entry in remote["files"].items()}
 
-    def _missing(self, files: dict[str, str], sizes: dict[str, int]) -> list[str]:
+    def _missing(self, files: dict[str, str], sizes: dict[str, int], *, verify_content=False) -> list[str]:
         missing = []
-        for path in files:
+        for index, path in enumerate(files):
+            if verify_content:
+                if self._stop.is_set():
+                    raise InterruptedError('Voice verification stopped')
+                if index % 512 == 0:
+                    self._set(message=f'기존 음성 무결성 확인 중 ({index:,}/{len(files):,})')
             target = self.target(path)
             if target is None:
-                continue
+                raise ValueError(f'앱이 설치할 수 없는 음성 경로입니다: {path}')
             try:
-                size = target.stat().st_size
+                info = target.stat()
+                absent = (not stat.S_ISREG(info.st_mode) or (path in sizes and sizes[path] != info.st_size))
+                if not absent and verify_content:
+                    absent = digest(target) != files[path]
             except OSError:
                 missing.append(path)
                 continue
-            if path in sizes and sizes[path] != size:
+            if absent:
                 missing.append(path)
         return missing
 
@@ -503,7 +515,9 @@ class VoiceSync:
             version, files = self.required()
             remote = self._remote(version)
             sizes = {path: entry[1] for path, entry in remote["files"].items()}
-            missing = self._missing(files, sizes)
+            # Only an explicit download verifies existing content. Status polling
+            # keeps its cheap size scan and never hashes the whole voice library.
+            missing = self._missing(files, sizes, verify_content=True)
             pieces: dict[str, list[str]] = {}
             unavailable = 0
             for path in missing:
@@ -524,6 +538,8 @@ class VoiceSync:
                 try:
                     with zipfile.ZipFile(archive) as source:
                         for path in paths:
+                            if self._stop.is_set():
+                                raise InterruptedError('Voice installation stopped')
                             data = source.read(path)
                             if hashlib.sha256(data).hexdigest() != files[path]:
                                 raise ValueError(f"음성 파일이 손상되었습니다: {path}")
@@ -536,8 +552,8 @@ class VoiceSync:
                                 self._job["files_done"] += 1
                 finally:
                     archive.unlink(missing_ok=True)
-            message = "음성을 모두 받았습니다." if not unavailable else f"음성을 받았습니다. 서버에 없는 음성 {unavailable:,}개는 처음 쓰일 때 합성합니다."
-            self._finish("COMPLETE", message)
+            message = "음성을 모두 받았습니다." if not unavailable else f"받을 수 있는 음성을 받았습니다. 서버에 없는 음성 {unavailable:,}개는 준비되지 않았습니다."
+            self._finish("FAILED" if unavailable else "COMPLETE", message)
         except InterruptedError:
             self._finish("STOPPED", "멈췄습니다. 받은 음성은 그대로 씁니다.")
         except urllib.error.HTTPError as failure:

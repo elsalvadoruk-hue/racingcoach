@@ -233,6 +233,9 @@ class RadioAudioCache:
 
     def cached(self, role, text):
         if self.custom_packs is not None and self.custom_packs.has(role,text):return True
+        from public_audio_recovery import replacement
+        if replacement(role, text) != text:
+            return False
         from pit_command_audio import prepared_file as pit_file
         path = pit_file(self.directory, role, text)
         if path is not None: return path.is_file()
@@ -259,6 +262,9 @@ class RadioAudioCache:
         """Read an existing whole-sentence clip; never repair or synthesize it."""
         if self.custom_packs is not None and self.custom_packs.has(role,text):
             return self.custom_packs.audio(role,text)
+        from public_audio_recovery import replacement
+        if replacement(role, text) != text:
+            raise ValueError('이 기존 공개 녹음은 무음입니다. 준비된 대체 표현을 사용해 주세요.')
         from pit_command_audio import prepared_file as pit_file
         path = pit_file(self.directory, role, text)
         if path is not None:
@@ -296,6 +302,9 @@ class RadioAudioCache:
         if number_splice.spliceable(text):
             # Joined from cut pieces; returned as a whole data URL since it is a WAV, not an MP3.
             return self.pieces().sentence(role, text)
+        from public_audio_recovery import replacement
+        if replacement(role, text) != text:
+            raise ValueError('이 기존 공개 녹음은 무음입니다. 준비된 대체 표현을 사용해 주세요.')
         path = self.path(role, text)
         with self.lock:
             if path.name in self.memory:

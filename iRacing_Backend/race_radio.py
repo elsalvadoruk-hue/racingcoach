@@ -854,8 +854,15 @@ class RaceRadio:
                 self.emit(key, now, priority=2, condition=('service', status), cooldown=5)
         tow, old_tow = num(s.get('tow_time_s')), num(p.get('tow_time_s'))
         if tow is not None and tow > 0 and old_tow is not None and old_tow <= 0:
+            # The countdown changes while queued, and short/long tows fall
+            # outside the prepared numeric catalog. Use the existing neutral
+            # recording; never synthesize a stale countdown during a drive.
             self.emit('tow', now, f'견인 중입니다. 표시된 남은 시간은 약 {tow:.0f}초입니다.', condition=('tow', None),
-                      speech_text=self.wording('tow_time', sec=tow))
+                      speech_text=speech_fields('tow')['spoken_text'], prepared_only=True)
+        if tow is not None and tow > 0:
+            for event in self.pending:
+                if event['key'] == 'tow':
+                    event['text'] = f'견인 중입니다. 표시된 남은 시간은 약 {tow:.0f}초입니다.'
 
     def _laps(self, s, p, now):
         lap, old_lap = num(s.get('lap_completed')), num(p.get('lap_completed'))

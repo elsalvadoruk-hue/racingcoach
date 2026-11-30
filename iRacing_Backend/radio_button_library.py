@@ -191,6 +191,7 @@ class VoiceLibrary:
         self.stamp = None
 
     def resolve(self, ids):
+        from public_audio_recovery import replacement
         with self.lock:
             self._update_packs()
             result = {}
@@ -198,6 +199,12 @@ class VoiceLibrary:
                 item = self.packed.get(key) or fuel_recordings().get(key) or strategy_recordings().get(key) or defaults().get(key)
                 if item is None:
                     continue
+                if key not in self.packed:
+                    wording = replacement(item.role, item.source, self.packs)
+                    if wording != item.source:
+                        # Keep the saved identity/source; display the words that
+                        # read_clip will actually play from the public cache.
+                        item = item._replace(name=wording)
                 if key not in self.packed and (item.role, item.source) in BY_WORDING:
                     path = prepared_file(item.role, item.source, self.packs, self.audio.directory)
                     if path:
@@ -207,6 +214,7 @@ class VoiceLibrary:
 
     def _installed(self):
         from race_engineer import role_voice
+        from public_audio_recovery import replacement
         from pit_command_audio import catalog as pit_catalog, path_for as pit_path
         self._update_packs()
         radio = self.audio.directory
@@ -256,6 +264,8 @@ class VoiceLibrary:
         for key, item in defaults().items():
             role, source = item.role, item.source
             if (role, source) in replaced:
+                continue
+            if replacement(role, source) != source:
                 continue
             if item.group == '피트 명령 복창':
                 if pit_path(radio, source).name in pit_files:

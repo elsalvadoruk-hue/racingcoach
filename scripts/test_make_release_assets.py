@@ -74,6 +74,46 @@ class VoicePieceTests(unittest.TestCase):
 
 
 class AppAssetTests(unittest.TestCase):
+    def test_missing_local_modules_and_package_initializers_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            backend = root / 'iRacing_Backend'
+            package = backend / 'recovery'
+            package.mkdir(parents=True)
+            (backend / 'main.py').write_text('import json\nfrom recovery import clip\n', encoding='utf8')
+            (package / '__init__.py').write_text('', encoding='utf8')
+            (package / 'clip.py').write_text('from .helper import text\n', encoding='utf8')
+            (package / 'helper.py').write_text('text = "prepared"\n', encoding='utf8')
+            names = ['iRacing_Backend/main.py', 'iRacing_Backend/recovery/clip.py']
+            with self.assertRaisesRegex(ValueError, '__init__.py.*helper.py'):
+                make_release_assets.check_local_python_dependencies(root, names)
+            names += ['iRacing_Backend/recovery/__init__.py', 'iRacing_Backend/recovery/helper.py']
+            make_release_assets.check_local_python_dependencies(root, names)
+
+    def test_untracked_import_stops_even_dirty_build_without_replacing_existing_zip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'iRacing_Backend').mkdir()
+            main = root / 'iRacing_Backend/backend_api.py'
+            main.write_text('APP_VERSION = "1.5.0"\n', encoding='utf8')
+            (root / 'package.json').write_text('{"version":"1.5.0"}', encoding='utf8')
+            (root / 'build').mkdir()
+            (root / 'build/index.html').write_text('<html>', encoding='utf8')
+            run = lambda *args: subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+            run('init', '-q'); run('add', 'iRacing_Backend/backend_api.py', 'package.json')
+            with patch('launch_app.build_is_current', return_value=True):
+                target = make_release_assets.make_app(root, root / 'out', allow_dirty=True)
+                original = target.read_bytes()
+                main.write_text('APP_VERSION = "1.5.0"\nimport recovery\n', encoding='utf8')
+                (root / 'iRacing_Backend/recovery.py').write_text('TEXT = "ready"\n', encoding='utf8')
+                with self.assertRaisesRegex(ValueError, 'recovery.py'):
+                    make_release_assets.make_app(root, root / 'out', allow_dirty=True)
+                self.assertEqual(target.read_bytes(), original)
+                run('add', 'iRacing_Backend/recovery.py')
+                target = make_release_assets.make_app(root, root / 'out', allow_dirty=True)
+                with zipfile.ZipFile(target) as archive:
+                    self.assertIn('racingcoach-1.5.0/iRacing_Backend/recovery.py', archive.namelist())
+
     def test_app_zip_validates_and_includes_the_prebuilt_bridge(self):
         import lmu_shared_memory
         with tempfile.TemporaryDirectory() as temp:

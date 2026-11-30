@@ -427,7 +427,8 @@ class RadioCallTests(unittest.TestCase):
         self.assertEqual(self.events()['personal_best']['speech_text'], '세션 베스트입니다. 1분 29초 5입니다.')
         self.tick(tow_time_s=0.)
         self.tick(tow_time_s=45.)
-        self.assertEqual(self.events()['tow']['speech_text'], '견인 중입니다. 45초 남았습니다.')
+        self.assertEqual(self.events()['tow']['speech_text'], '견인 중입니다. 남은 시간을 화면에서 확인하세요.')
+        self.assertIn('45초', self.events()['tow']['text'])
 
     def test_three_consistent_laps_are_praised_once(self):
         self.tick()

@@ -15,6 +15,33 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, text, capture, token=''):
         return await self.service.ask(LocalQuestion(owner='test-owner',capture_id=capture,text=text,dialogue_id=token))
 
+    async def test_understood_subject_and_pace_boundaries_preserve_raw_text_without_audio_or_commands(self):
+        from unittest.mock import Mock
+        for index, text in enumerate(('앞차한테 잡히겠어?', '앞차가 나보다 몇 초 빨라?',
+                                      '앞차 간격 안 궁금해')):
+            with self.subTest(text=text), patch('pit_voice_commands.execute') as execute:
+                previous = await self.ask('얼마나 남았어', f'boundary-before-{index}')
+                token = previous['dialogue']['id']
+                recognize = Mock(return_value={'text':text,'asr_ms':100})
+                self.runtime.recognize = recognize
+                capture = f'boundary-{index}'
+                response = await self.service.ask(LocalQuestion(owner='test-owner',capture_id=capture,
+                    audio_base64=fixtures.wav(),dialogue_id=token))
+                stored = self.store.get(capture)
+                detail = stored['context']['local_question']
+                self.assertEqual(stored['text'],text)
+                self.assertEqual(detail['normalized_text'],text)
+                self.assertEqual(detail['classifier_version'],12)
+                self.assertEqual(detail['result'],'unsupported')
+                self.assertIsNone(detail['topic'])
+                self.assertTrue(detail['correction_note'])
+                self.assertEqual(detail['spoken_text'],'')
+                self.assertFalse(response['audio_parts'])
+                self.assertIsNone(response['dialogue'])
+                self.assertTrue(response['warning'])
+                self.assertEqual(recognize.call_count,1)
+                execute.assert_not_called()
+
     async def test_car_gap_transcript_keeps_raw_text_and_requires_target_confirmation(self):
         for index, text in enumerate(('차 간격 알려 줘.', '차와 간격 알려 줘.')):
             with self.subTest(text=text), patch('pit_voice_commands.execute') as execute:
@@ -25,7 +52,7 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first['spoken_text'],'앞차 간격이요?')
                 stored=self.store.get(capture)
                 self.assertEqual(stored['text'],text)
-                self.assertEqual(stored['context']['local_question']['classifier_version'],11)
+                self.assertEqual(stored['context']['local_question']['classifier_version'],12)
                 self.assertIsNone(stored['context']['local_question']['topic'])
                 reply=await self.ask('아니 뒤차 간격',capture+'-answer',first['dialogue']['id'])
                 self.assertEqual(reply['note']['context']['local_question']['topic'],'behind')

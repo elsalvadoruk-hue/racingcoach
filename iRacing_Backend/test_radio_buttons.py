@@ -5,7 +5,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, PropertyMock
 
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -24,6 +24,25 @@ class ButtonSettingsTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.coach = SimpleNamespace(store=SimpleNamespace(path=Path(folder.name) / 'store.db'))
         self.service = ButtonRadio(self.coach)
+
+    def test_missing_data_and_missing_recordings_have_distinct_diagnostics(self):
+        self.coach.fixed_audio = SimpleNamespace(read_prepared=lambda *_: None)
+        empty = self.service.render(['ahead_lap'], {}, driving=True)
+        self.assertEqual(empty['button_request'], {'items':['ahead_lap'], 'missing_data':['ahead_lap'], 'missing_audio':0})
+        with patch.object(self.service, 'read_clip', side_effect=FileNotFoundError):
+            missing = self.service.render(['ahead_lap'], EXAMPLE, driving=True)
+        self.assertEqual(missing['button_request'], {'items':['ahead_lap'], 'missing_data':[], 'missing_audio':1})
+        self.assertFalse(empty['spoken']); self.assertFalse(missing['spoken'])
+        many = self.service.render(['ahead_lap'] * 20, {}, driving=True)
+        self.assertEqual(len(many['missing']), 20)
+        self.assertEqual(len(many['button_request']['items']), 8)
+        self.assertEqual(many['button_request']['items_omitted'], 12)
+        self.assertEqual(many['button_request']['missing_data_omitted'], 12)
+        with patch.object(type(self.service), 'library', new_callable=PropertyMock) as library:
+            library.return_value.resolve.return_value = {}
+            vanished = self.service.render(['clip:' + '0'*64], {}, driving=True)
+        self.assertEqual(vanished['button_request']['missing_data'], [])
+        self.assertEqual(vanished['button_request']['missing_audio'], 1)
 
     def test_retired_questions_are_removed_from_legacy_rows_without_losing_keys(self):
         old = [{**row('mixed'), 'items': ['tc', 'ahead', 'fuel_laps', 'bias', 'behind']},

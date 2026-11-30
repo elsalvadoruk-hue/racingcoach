@@ -77,7 +77,8 @@ def selected_race_event(event, packs):
     short = event.get('race_short_text') if event else None
     if short and packs is not None and packs.is_builtin(packs.selections.get(event['engineer'])):
         return {**event, 'speech_text': short, 'spoken_text': short}
-    return event
+    from public_audio_recovery import recovered_event
+    return recovered_event(event, packs)
 
 
 RACE_AUDIO_DIR = 'race-radio'

@@ -222,6 +222,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
+        self.timing_log.resume()
         self.driving_learning.resume()
         self.formation_archive.closing = False
         self.thread = threading.Thread(target=self._loop, name='iracing-live-reader', daemon=True)
@@ -236,6 +237,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.formation_archive.close()
         with self.lock:
             self._flush_timing()
+        self.timing_log.close()
 
     def _flush_timing(self):
         try:
@@ -248,11 +250,13 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         with self.lock:
             if run_id is None or self.timing_log.run_id == run_id:
                 self.timing_log.flush()
+        return self.timing_log.flush_wait(run_id=run_id)
 
     def flush_session_logs(self, run_id=None):
         """Export-only barrier; the SDK and timing graphs never wait on traffic I/O."""
-        self.flush_race_timing(run_id)
-        return self.traffic_log.flush_wait()
+        timing_ready = self.flush_race_timing(run_id)
+        traffic_ready = self.traffic_log.flush_wait()
+        return timing_ready and traffic_ready
 
     def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None):
         with self.lock:

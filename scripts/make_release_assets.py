@@ -15,6 +15,7 @@ Nothing is uploaded; the gh commands to upload are printed at the end.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -43,6 +44,56 @@ def git_files(root: Path) -> list[str]:
     return sorted(name for name in listed.decode("utf-8").split("\0") if name and (root / name).is_file())
 
 
+def check_local_python_dependencies(root: Path, names: list[str]) -> None:
+    """Reject imports whose local source exists but would be omitted from the ZIP.
+
+    Do not auto-include untracked files: they may be private. This checks static
+    Python imports; third-party dependencies and dynamic resource names still
+    require the installation and artifact checks.
+    """
+    included = set(names)
+    missing = set()
+
+    def require_module(stem):
+        candidates = [stem.with_suffix('.py'), stem / '__init__.py']
+        for candidate in candidates:
+            if candidate.is_file() and candidate.is_relative_to(root):
+                relative = candidate.relative_to(root).as_posix()
+                if relative not in included:
+                    missing.add(relative)
+        return stem.is_dir() or stem.with_suffix('.py').is_file()
+
+    for name in names:
+        if not name.endswith('.py'):
+            continue
+        source = root / name
+        tree = ast.parse(source.read_text('utf-8-sig'), filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imports = [node.module or '']
+            else:
+                continue
+            level = getattr(node, 'level', 0)
+            bases = [source.parent.parents[level - 1] if level > 1 else source.parent] if level else [
+                source.parent, root / 'iRacing_Backend', root / 'scripts', root]
+            for module in imports:
+                parts = module.split('.') if module else []
+                for base in bases:
+                    stem = base.joinpath(*parts)
+                    if not stem.is_relative_to(root) or not require_module(stem):
+                        continue
+                    for index in range(1, len(parts)):
+                        require_module(base.joinpath(*parts[:index]))
+                    if isinstance(node, ast.ImportFrom) and stem.is_dir():
+                        for alias in node.names:
+                            require_module(stem / alias.name)
+                    break
+    if missing:
+        raise ValueError('ZIP에서 빠지는 로컬 Python 의존성을 먼저 Git에 추가하세요: ' + ', '.join(sorted(missing)))
+
+
 def make_app(root: Path, out: Path, allow_dirty: bool = False) -> Path:
     from launch_app import build_is_current
     version = app_update.version_in(root)
@@ -58,6 +109,7 @@ def make_app(root: Path, out: Path, allow_dirty: bool = False) -> Path:
     from make_share_copy import bundled_bridge_files, is_race_audio, tire_reader_files
     bridges = bundled_bridge_files(root) + tire_reader_files(root)
     committed = git_files(root)
+    check_local_python_dependencies(root, committed)
     missing = sorted(set(bridges) - set(committed))
     if missing:
         raise ValueError("LMU 사전 빌드·타이어 오버레이 파일을 먼저 Git에 추가하세요: " + ", ".join(missing))

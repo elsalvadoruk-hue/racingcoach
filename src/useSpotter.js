@@ -375,7 +375,12 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     if (settings.standby) return;
     const workloadFor = (e) => e.brief ? (state.current.radio?.brief_quiet ?? state.current.radio?.quiet) : state.current.radio?.quiet;
     // The server applies the driver's hold (no start while braking/steering or shortly before it).
-    const fits = (e) => informationFits(state.current.radio, e.speech_required_s);
+    const fits = (e) => {
+      const prepared = rendered.current.get(e.id)?.speechRequiredS;
+      const required = Number.isFinite(prepared)
+        ? Math.max(prepared, Number.isFinite(e.speech_required_s) ? e.speech_required_s : 0) : e.speech_required_s;
+      return informationFits(state.current.radio, required);
+    };
     const quietFor = (e) => e.immediate || (workloadFor(e) && fits(e));
     // Reuse each queue entry's bounded summary across fresh frames. No additional
     // state updates, timers, delivery rows or requests are made for observations.
@@ -542,7 +547,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         // Only retained whole sentences count toward the multipart playback rate.
         audio = result.audio_parts?.length ? result.audio_parts : result.audio_base64; mime = result.audio_mime || 'audio/mpeg';
         droppedParts = result.dropped_parts;
-        let spokenText = result.spoken_text;
+        let spokenText = result.spoken_text ?? result.event.spoken_text ?? result.event.speech_text;
         if (['mandatory_repair', 'optional_repair'].includes(result.audio_fallback_key)) {
           const clip = clips.current?.[result.audio_fallback_key];
           if (!clip?.audio_base64) {
@@ -552,7 +557,8 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           audio = [clip.audio_base64, ...(result.audio_parts || [])];
           spokenText = [clip.text, result.spoken_text].filter(Boolean).join(' ');
         }
-        if (audio) rendered.current.set(event.id, { audio, mime, droppedParts, spokenText });
+        if (audio) rendered.current.set(event.id, { audio, mime, droppedParts, spokenText,
+          speechRequiredS: result.event.speech_required_s });
       }
       if (!valid()) return;
       if (event.priority < 2 && (output.current.busy || !quietFor(event))) {

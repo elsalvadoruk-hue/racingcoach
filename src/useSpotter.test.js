@@ -480,6 +480,30 @@ test('a routine rank waits for enough road and rechecks at audio start', async (
   expect(options.valid()).toBe(false);
 });
 
+test('a recovered recording uses its longer budget after rendering and logs the actual words', async () => {
+  const recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  await enable(result);
+  const rank = radioEvent('position', { speech_required_s: 2, spoken_text: 'Original phrase.' });
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({
+    event: { ...rank, speech_required_s: 5, spoken_text: 'Recovered phrase.' }, audio_base64: 'recovered',
+  }) }));
+  const sendWithLead = async lead => {
+    const next = radioFrame([rank]);
+    next.radio.workload_in_s = lead; next.radio.speech_hold_s = 1;
+    await act(async () => send(sockets[0], next));
+  };
+  await sendWithLead(4);
+  expect(audio.play).not.toHaveBeenCalled();
+  await sendWithLead(8);
+  await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+  expect(recordDelivery).toHaveBeenCalledWith(expect.objectContaining({ text: 'Recovered phrase.' }), 'started', '');
+  expect(result.current.view.last_spoken_text).toBe('Recovered phrase.');
+  await sendWithLead(4);
+  expect(audio.play.mock.calls[0][2].valid()).toBe(false);
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/render'))).toHaveLength(1);
+});
+
 test('a pit wall completion blocks a prepared generic call before the server frame arrives', async () => {
   const receipts = createClassApproaches();
   const { result } = renderHook(() => useSpotter('http://test', audio, { classApproaches: receipts }));

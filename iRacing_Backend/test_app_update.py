@@ -300,6 +300,37 @@ class VoiceSyncTests(unittest.TestCase):
         self.assertEqual(sync.status()["job"]["state"], "FAILED")
         self.assertFalse((self.radio / "pieces" / "c.ogg").exists())
 
+    def test_explicit_download_repairs_same_size_corruption_without_touching_private_audio(self):
+        clip = self.radio/'a.mp3'
+        clip.write_bytes(b'XXX')
+        sync = self.sync()
+        with patch.object(app_update, 'digest', side_effect=AssertionError('Routine scans must stay cheap')):
+            sync.rescan(wait=True)
+        sync._run_download()
+        self.assertEqual(sync.status()['job']['state'], 'COMPLETE')
+        self.assertEqual(clip.read_bytes(), b'aaa')
+        self.assertEqual((self.radio/'made-here.mp3').read_bytes(), b"synthesized with the user's key")
+        self.assertEqual(sync.status()['job']['files_done'], 4)
+
+    def test_stop_after_archive_download_prevents_installing_its_members(self):
+        sync = self.sync()
+        def stop_after_get(*args, **kwargs):
+            self.get(*args, **kwargs)
+            sync.stop()
+        sync._get = stop_after_get
+        sync._run_download()
+        self.assertEqual(sync.status()['job']['state'], 'STOPPED')
+        self.assertFalse((self.radio/'b.mp3').exists())
+        self.assertEqual((self.radio/'a.mp3').read_bytes(), b'aaa')
+
+    def test_required_but_unpublished_audio_does_not_report_complete_or_promise_synthesis(self):
+        del self.listing['files']['data/radio_audio/pieces/c.ogg']
+        sync = self.sync()
+        sync._run_download()
+        self.assertEqual(sync.status()['job']['state'], 'FAILED')
+        self.assertIn('서버에 없는 음성 1개', sync.status()['job']['message'])
+        self.assertNotIn('합성', sync.status()['job']['message'])
+
     def test_a_copy_without_voice_lists_asks_for_the_newest_one(self):
         shutil.rmtree(self.root / "releases")
         sync = self.sync()
@@ -348,6 +379,26 @@ class VoiceSyncTests(unittest.TestCase):
         sync = self.sync()
         self.assertEqual(sync._obsolete({'data/spotter_audio/d.mp3': 'x'}), [])
         self.assertEqual(sync._obsolete({}), [clip])
+
+    def test_unmapped_audio_is_reported_as_an_error_instead_of_complete(self):
+        manifest = self.root/'releases/voice-1.4.0.json'
+        listing = json.loads(manifest.read_text(encoding='utf8'))
+        listing['files']['data/unhandled-audio/required.ogg'] = '0'*64
+        manifest.write_text(json.dumps(listing), encoding='utf8')
+        sync = self.sync()
+        sync.rescan(wait=True)
+        self.assertIsNone(sync.status()['version'])
+        self.assertIn('설치할 수 없는 음성 경로',sync.status()['error'])
+        sync._run_download()
+        self.assertEqual(sync.status()['job']['state'],'FAILED')
+
+    def test_voice_targets_reject_absolute_or_ambiguous_suffixes(self):
+        sync = self.sync()
+        for name in ('data/radio_audio//outside.mp3', 'data/radio_audio/C:/outside.mp3',
+                     'data/radio_audio/../outside.mp3', 'data/radio_audio/./clip.mp3',
+                     'data/radio_audio/..\\outside.mp3'):
+            with self.subTest(name=name):
+                self.assertIsNone(sync.target(name))
 
 
 if __name__ == "__main__":

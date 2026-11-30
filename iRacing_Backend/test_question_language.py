@@ -60,6 +60,42 @@ CASES = {
 
 
 class QuestionLanguageTests(unittest.TestCase):
+    def test_passive_subject_pace_and_negative_request_never_become_gap_or_chase(self):
+        from local_speech_enhancement import eligible, select
+        cases = {
+            '앞차 잡을 수 있어': ['앞차한테 잡히겠어?', '앞차에게 내가 잡히겠어?',
+                              '앞에서 달리는 차한테 잡히겠어요?', '앞차한테 추월당하겠어?',
+                              '앞차가 날 따라오고 있어?', '앞차가 나한테 붙겠어?'],
+            '앞차 간격 알려줘': ['앞차가 나보다 몇 초 빨라?', '앞차보다 내가 몇 초 느려?',
+                            '내가 앞차보다 몇 초 빨라?', '앞차가 저보다 느려?',
+                            '앞차가 나보다 랩당 몇 초 빨라?', '앞차 간격 안 궁금해',
+                            '앞차 간격 듣고 싶지 않아'],
+            '앞차보다 어디서 느려': ['앞차가 어디서 나보다 빨라?', '앞차가 나보다 어디서 느려?'],
+            '뒤차보다 어디서 빨라': ['뒤차가 어디서 나보다 빨라?', '뒤차가 나보다 어디서 느려?'],
+        }
+        for candidate, questions in cases.items():
+            for text in questions:
+                for game in ('iracing', 'lmu'):
+                    with self.subTest(text=text, game=game):
+                        result = classify(text, game)
+                        self.assertIsNone(result['topic'])
+                        self.assertTrue(result['correction_note'])
+                        self.assertFalse(eligible(text, game))
+                        self.assertIsNone(select(text, candidate, game))
+
+    def test_supported_direction_and_quantities_survive_passive_boundary_guard(self):
+        for text, topic in [('뒤차한테 잡히겠어?', 'defend_time'),
+                            ('앞차 따라잡겠어?', 'catch_ahead'),
+                            ('앞차한테 붙으려면 몇 랩 걸려?', 'catch_ahead'),
+                            ('뒤차가 몇 초씩 좁혀?', 'closing_behind'),
+                            ('앞차보다 어느 코너에서 내가 느려?', 'ahead_loss'),
+                            ('내가 앞차보다 어디서 빨라?', 'ahead_gain'),
+                            ('앞차 최근 랩타임 몇 초야?', 'ahead_lap'),
+                            ('앞차랑 몇 초 차이야?', 'ahead'),
+                            ('연료 더 안 넣고 버틸 수 있어?', 'fuel_finish')]:
+            with self.subTest(text=text):
+                self.assertEqual(classify(text)['topic'], topic)
+
     def test_colloquial_questions_retain_the_requested_quantity(self):
         for topic, phrases in CASES.items():
             for text in phrases:

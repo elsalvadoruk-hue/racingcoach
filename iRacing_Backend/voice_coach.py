@@ -170,6 +170,14 @@ class RadioQueueDiagnostics(BaseModel):
     last_reason: RadioWaitReason
 
 
+class ButtonRequestDiagnostics(BaseModel):
+    items: list[Annotated[str, Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:@.-]+$')]] = Field(default_factory=list, max_length=8)
+    missing_data: list[Annotated[str, Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:@.-]+$')]] = Field(default_factory=list, max_length=8)
+    missing_audio: int = Field(default=0, ge=0, le=100000, strict=True)
+    items_omitted: int = Field(default=0, ge=0, strict=True)
+    missing_data_omitted: int = Field(default=0, ge=0, strict=True)
+
+
 class RadioDeliveryEvent(BaseModel):
     event_id: str = Field(min_length=1, max_length=160)
     run_id: str = Field(default='', max_length=80)
@@ -186,6 +194,7 @@ class RadioDeliveryEvent(BaseModel):
     diagnostics_dropped: int = Field(default=0, ge=0, strict=True)
     playback: RadioPlaybackDiagnostics | None = None
     waiting: RadioQueueDiagnostics | None = None
+    button_request: ButtonRequestDiagnostics | None = None
     frontend_version: str | None = Field(default=None, max_length=64, pattern=r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
     backend_version: str | None = Field(default=None, max_length=64, pattern=r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
 
@@ -402,7 +411,10 @@ class AudioPreparation:
 
     def items(self):
         if self._items is None:
-            self._items = list(dict.fromkeys(radio_phrases.catalog() + fixed_catalog()))
+            from public_audio_recovery import replacement
+            packs = getattr(self.cache, 'custom_packs', None)
+            self._items = list(dict.fromkeys((role, replacement(role, text, packs))
+                for role, text in radio_phrases.catalog() + fixed_catalog()))
         return self._items
 
     def running(self):
@@ -867,6 +879,7 @@ class VoiceCoach:
         return False
 
     def prepared_report_ready(self, item):
+        item = selected_race_event(item, getattr(self, 'custom_packs', None))
         if not item.get('prepared_only') or self.audio_on_disk(item, optional_parts=False):
             return True
         specs = item.get('speech_specs') or []
