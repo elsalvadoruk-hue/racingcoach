@@ -1,5 +1,6 @@
 """Integration with real temporary note storage; recognition and SDK are mocked."""
 import unittest
+from local_question_intents import VERSION
 from unittest.mock import patch
 
 from local_speech import LocalQuestion, DialogueEvent, SpeechDelivery
@@ -15,7 +16,102 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, text, capture, token=''):
         return await self.service.ask(LocalQuestion(owner='test-owner',capture_id=capture,text=text,dialogue_id=token))
 
-    async def test_understood_subject_and_pace_boundaries_preserve_raw_text_without_audio_or_commands(self):
+    async def test_corrected_laps_deliver_measurement_and_preserve_original(self):
+        self.context['snapshot']['session_laps_remaining'] = 4
+        self.runtime.recognize = lambda *args: {'text':'몇냄 남았어.', 'asr_ms':90}
+        with patch('pit_voice_commands.execute') as execute:
+            reply = await self.service.ask(LocalQuestion(owner='test-owner', capture_id='lap-mapping',
+                                                        audio_base64=fixtures.wav()))
+        stored = self.store.get('lap-mapping')
+        detail = stored['context']['local_question']
+        self.assertEqual(stored['text'], '몇냄 남았어.')
+        self.assertEqual(detail['normalized_text'], '몇 랩 남았어.')
+        self.assertEqual(detail['classifier_version'], VERSION)
+        self.assertEqual(detail['topic'], 'laps')
+        self.assertEqual(detail['result'], 'prepared')
+        self.assertIn('4', reply['spoken_text'])
+        self.assertEqual(stored['reply'], reply['spoken_text'])
+        self.assertTrue(reply['audio_parts'])
+        self.assertEqual(reply['dialogue']['state'], 'followup')
+        execute.assert_not_called()
+
+    async def test_lap_mapping_can_correct_a_pending_time_question(self):
+        from local_question_intents import normalize
+        first = await self.ask('얼마나 남았어', 'before-lap-correction')
+        raw = '아니 몇냄 남았어'
+        self.runtime.recognize = lambda *args: {'text':raw, 'asr_ms':90}
+        with patch('pit_voice_commands.execute') as execute:
+            reply = await self.service.ask(LocalQuestion(owner='test-owner', capture_id='lap-correction',
+                audio_base64=fixtures.wav(), dialogue_id=first['dialogue']['id']))
+        stored = self.store.get('lap-correction')
+        detail = stored['context']['local_question']
+        self.assertEqual(stored['text'], raw)
+        self.assertEqual(detail['topic'], 'laps')
+        self.assertEqual(detail['dialogue']['action'], 'corrected')
+        self.assertFalse(detail['dialogue']['confirmed'])
+        self.assertEqual(normalize(detail['dialogue']['resolved_text']), '몇랩남았어')
+        self.assertEqual(detail['spoken_text'], reply['spoken_text'])
+        self.assertTrue(reply['audio_parts'])
+        self.assertFalse(self.store.get('before-lap-correction')['context']['local_question']['dialogue_outcome']['confirmed'])
+        execute.assert_not_called()
+
+    async def test_recorded_rank_and_fuel_mappings_return_current_measurements(self):
+        self.context['snapshot'].update(position_confirmed=9, fuel_l=17)
+        for index, (raw, canonical, topic, number) in enumerate([
+            ('몇디야.', '몇 등이야.', 'position', '9'),
+            ('랩은 연료.', '남은 연료.', 'fuel', '17'),
+        ]):
+            with self.subTest(text=raw), patch('pit_voice_commands.execute') as execute:
+                self.runtime.recognize = lambda *args: {'text':raw, 'asr_ms':90}
+                capture = f'other-mapping-{index}'
+                reply = await self.service.ask(LocalQuestion(owner='test-owner', capture_id=capture,
+                                                            audio_base64=fixtures.wav()))
+                saved = self.store.get(capture)
+                detail = saved['context']['local_question']
+                self.assertEqual(saved['text'], raw)
+                self.assertEqual(detail['normalized_text'], canonical)
+                self.assertEqual(detail['topic'], topic)
+                self.assertEqual(detail['classifier_version'], VERSION)
+                self.assertTrue(detail['corrections'][0]['reason'])
+                self.assertEqual(saved['reply'], reply['spoken_text'])
+                self.assertIn(number, reply['spoken_text'])
+                self.assertTrue(reply['audio_parts'])
+                execute.assert_not_called()
+
+    async def test_null_last_lap_returns_answer_and_followup_over_http(self):
+        self.context['corner_coach'] = {'last_lap': None}
+        app, router = FastAPI(), APIRouter()
+        service = local_speech.register(router, self.coach, self.buttons)
+        service._runtime = self.runtime
+        app.include_router(router)
+        with patch('pit_voice_commands.execute') as execute, TestClient(app) as client:
+            response = client.post('/local-speech/utterances', json={
+                'owner': 'test-owner', 'capture_id': 'null-lap', 'text': '현재 연료.'})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body['audio_parts'])
+        self.assertIn('연료', body['spoken_text'])
+        self.assertEqual(body['dialogue']['state'], 'followup')
+        self.assertEqual(self.store.get('null-lap')['text'], '현재 연료.')
+        execute.assert_not_called()
+
+    async def test_new_fuel_link_preserves_raw_and_saved_answer_without_commands(self):
+        self.runtime.recognize = lambda *args: {'text':'남은 열료 얼마지?', 'asr_ms':100}
+        with patch('pit_voice_commands.execute') as execute:
+            reply = await self.service.ask(LocalQuestion(owner='test-owner', capture_id='fuel-typo',
+                                                        audio_base64=fixtures.wav()))
+        stored = self.store.get('fuel-typo')
+        detail = stored['context']['local_question']
+        self.assertEqual(stored['text'], '남은 열료 얼마지?')
+        self.assertEqual(detail['normalized_text'], '남은 연료 얼마지?')
+        self.assertEqual(detail['classifier_version'], VERSION)
+        self.assertEqual(detail['correction_status'], 'corrected')
+        self.assertEqual(detail['topic'], 'fuel')
+        self.assertEqual(detail['spoken_text'], reply['spoken_text'])
+        self.assertTrue(reply['audio_parts'])
+        execute.assert_not_called()
+
+    async def test_understood_subject_and_pace_boundaries_preserve_raw_text_without_numbers_or_commands(self):
         from unittest.mock import Mock
         for index, text in enumerate(('앞차한테 잡히겠어?', '앞차가 나보다 몇 초 빨라?',
                                       '앞차 간격 안 궁금해')):
@@ -31,19 +127,21 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
                 detail = stored['context']['local_question']
                 self.assertEqual(stored['text'],text)
                 self.assertEqual(detail['normalized_text'],text)
-                self.assertEqual(detail['classifier_version'],12)
+                self.assertEqual(detail['classifier_version'],VERSION)
                 self.assertEqual(detail['result'],'unsupported')
                 self.assertIsNone(detail['topic'])
                 self.assertTrue(detail['correction_note'])
-                self.assertEqual(detail['spoken_text'],'')
-                self.assertFalse(response['audio_parts'])
+                prompt = '' if '안 궁금해' in text else '원하는 정보를 다시 말씀해 주세요.'
+                self.assertEqual(detail['spoken_text'], prompt)
+                self.assertEqual(bool(response['audio_parts']), bool(prompt))
+                self.assertEqual(stored['reply_source'], 'LOCAL')
                 self.assertIsNone(response['dialogue'])
                 self.assertTrue(response['warning'])
                 self.assertEqual(recognize.call_count,1)
                 execute.assert_not_called()
 
     async def test_car_gap_transcript_keeps_raw_text_and_requires_target_confirmation(self):
-        for index, text in enumerate(('차 간격 알려 줘.', '차와 간격 알려 줘.')):
+        for index, text in enumerate(('차 간격 알려 줘.', '차와 간격 알려 줘.', '차 안 기가 알려줘.')):
             with self.subTest(text=text), patch('pit_voice_commands.execute') as execute:
                 capture=f'gap-{index}'
                 self.runtime.recognize=lambda *args: {'text':text, 'asr_ms':100}
@@ -52,8 +150,13 @@ class DialogueServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first['spoken_text'],'앞차 간격이요?')
                 stored=self.store.get(capture)
                 self.assertEqual(stored['text'],text)
-                self.assertEqual(stored['context']['local_question']['classifier_version'],12)
+                self.assertEqual(stored['context']['local_question']['classifier_version'],VERSION)
                 self.assertIsNone(stored['context']['local_question']['topic'])
+                if text == '차 안 기가 알려줘.':
+                    detail = stored['context']['local_question']
+                    self.assertEqual(detail['normalized_text'], '차 간격 알려줘.')
+                    self.assertEqual(detail['correction_status'], 'corrected')
+                    self.assertTrue(detail['corrections'])
                 reply=await self.ask('아니 뒤차 간격',capture+'-answer',first['dialogue']['id'])
                 self.assertEqual(reply['note']['context']['local_question']['topic'],'behind')
                 self.assertFalse(reply['note']['context']['local_question']['dialogue']['confirmed'])

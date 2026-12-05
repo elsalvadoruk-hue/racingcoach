@@ -17,12 +17,15 @@ import { encodeWav, VoiceRecorder, RESUMABLE, MAX_RESUMES, DEFAULT_RATE, MULTIPA
 import useAudioOutput from '../useAudioOutput';
 import { useButtonRadio } from '../useButtonRadio';
 import useLocalRadio from '../useLocalRadio';
+import { createSlipQuestionPlayback } from '../lib/slipQuestionPlayback';
+import useSlipSafety from '../useSlipSafety';
 import { localSpeechRequest } from '../useLocalSpeech';
 import useSpeechShortcut from '../useSpeechShortcut';
 import LocalSpeechDialog from './LocalSpeechDialog';
 import SpeechShortcutField from './SpeechShortcutField';
 import { QUESTION_RESULTS } from './LocalSpeechSettings';
 import { EFFECT_LEVELS, POP_MODES } from '../radioEffect';
+import {playMicrophoneReady} from '../microphoneCue';
 import PitWall, { ENGINEERS, PIT_WALL_KEY, readPitPreferences } from './PitWall';
 import { voiceEventAllowed } from '../lib/voiceAlerts';
 import useSpotter from '../useSpotter';
@@ -135,10 +138,15 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   const [wallPreferences, setWallPreferences, appliedWall] = useGameSettings(readWall, storeWall);
   const [wallView, setWallView] = useState(null);
   const audioOutput = useAudioOutput();
+  const microphoneOutput=useRef(audioOutput);microphoneOutput.current=audioOutput;
+  const cloudReadyCue=useRef(null);
+  const microphoneReady=useCallback(valid=>playMicrophoneReady(microphoneOutput.current.applied || microphoneOutput.current,
+    {valid:()=>valid() && !microphoneOutput.current.standby && !microphoneOutput.current.isPriorityBlocked?.()}),[]);
   const localResult = useRef();
   const localRadio = useLocalRadio({ apiBase, game: activeGame, standby: audioOutput.standby,
     inputDevice: appliedInput, status, cloudBusy: phase !== 'idle',
-    stopAudio: audioOutput.stopNormal || audioOutput.stop, onResult: (...args) => localResult.current?.(...args) });
+    stopAudio: audioOutput.stopNormal || audioOutput.stop, onReady:microphoneReady,
+    onResult: (...args) => localResult.current?.(...args) });
   const localRadioRef = useRef(localRadio); localRadioRef.current = localRadio;
   const standbyRef = useRef(false); standbyRef.current = Boolean(audioOutput.standby);
   const recordDelivery = useRadioDiagnostics(apiBase);
@@ -164,6 +172,12 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     level: appliedWall.level, wallAlerts: appliedWall.alerts, recordDelivery, classApproaches });
   useEffect(() => { if (spotter.enabled) setWallEnabled(true); }, [spotter.enabled]);
   const autoResumeMessage = useVoiceAutoResume({game:activeGame,input:appliedInput,audio:audioOutput,spotter,localRadio,wallEnabled,setWallEnabled});
+  useSlipSafety({apiBase,enabled:status?.slip_safety?.available === true,game:activeGame,
+    runId:status?.snapshot?.run_id,connected:status?.connected,
+    cloudPhase:phase,localPhase:localRadio.phase,dialoguePending:!!localRadio.dialogue,
+    localPreparing:localRadio.headerBusy,standby:audioOutput.standby,
+    audioBusy:audioOutput.audioBusy,isPriorityBlocked:audioOutput.isPriorityBlocked,
+    isPlaying,spotterPreparing:spotter.preparing});
   const turn = useRef(null), stopRequested = useRef(false), timeout = useRef(null);
   const mounted = useRef(true), options = useRef({ mode, speak }), saved = useRef(onSaved);
   options.current = { mode, speak }; saved.current = onSaved;
@@ -182,15 +196,22 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   driving.current = spotter.enabled && spotter.view?.radio?.connected ? spotter.view.radio : status?.snapshot;
   const drivingConnected = useRef(true);
   drivingConnected.current = !!(spotter.enabled && spotter.view?.radio?.connected) || status?.connected !== false;
+  const slipPlaybackState = useRef(null);
+  slipPlaybackState.current = { connected: status?.connected === true, snapshot: status?.snapshot,
+    scope: status?.slip_question_scope, packet: status?.slip_question, radio: spotter.enabled ? spotter.view?.radio : null };
   localResult.current = async (response, stillEnabled, timing) => {
     if (!mounted.current) return;
     setNotes(current => [response.note, ...current.filter(n => n.id !== response.note.id)].slice(0, 200));
     saved.current?.(response.note);
-    const valid = () => stillEnabled() && !standbyRef.current && drivingConnected.current && driving.current?.run_id === response.note.context?.snapshot?.run_id;
+    const baseValid = () => mounted.current && stillEnabled() && !standbyRef.current && drivingConnected.current && driving.current?.run_id === response.note.context?.snapshot?.run_id;
+    const isSlip = response.note.context?.local_question?.topic === 'slip_recent';
+    let slipGuard = null;
+    const valid = () => baseValid() && (!isSlip || slipGuard?.valid() === true);
+    const whilePlaying = () => baseValid() && (!isSlip || slipGuard?.whilePlaying() === true);
     const parts = response.audio_parts;
     let startedAt=null,terminal=false,promptOffered=false;
     const promptReady=()=>{
-      if(response.dialogue && !promptOffered && valid()){
+      if(response.dialogue && !promptOffered && whilePlaying()){
         promptOffered=true;timing?.onPromptReady?.();
       }
     };
@@ -207,18 +228,22 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         ...(startedAt!==null && event!=='started'?{playback_ms:Math.max(0,Math.round(now-startedAt))}:{})};
       localSpeechRequest(apiBase,'/delivery',data).catch(()=>{});
     };
-    if (parts?.length && (response.command_result || response.note.context?.local_question?.topic === 'race_focus' || response.note.context?.local_question?.playback_check)) {
+    if (parts?.length && (isSlip || response.command_result || response.note.context?.local_question?.topic === 'race_focus' || response.note.context?.local_question?.playback_check)) {
       try {
         const check = await localSpeechRequest(apiBase, '/readback-check', {
           owner: localRadio.engine.owner, capture_id: response.note.id,
         });
         if (!check.valid) {reportPlayback('cancelled','state_changed');return false;}
+        if (isSlip) {
+          slipGuard = createSlipQuestionPlayback(check.slip_target, () => slipPlaybackState.current);
+          if (!await slipGuard.waitUntilReady(baseValid)) {reportPlayback('cancelled','state_changed');return false;}
+        }
       } catch {reportPlayback('not_played','validation_failed');return false;}
     }
-    if (!valid()) {reportPlayback('cancelled','state_changed');return false;}
+    if (!(parts?.length ? valid() : baseValid())) {reportPlayback('cancelled','state_changed');return false;}
     if (!parts?.length) {reportPlayback('not_played',response.warning?'no_playable_answer':'text_only');return true;}
     const played=await play(parts.length === 1 ? parts[0] : parts, 'audio/mpeg', {
-      priority: 4, channel: 'pitwall', valid, whilePlaying: valid, startDeadline: Date.now() + 5000,
+      priority: 4, channel: 'pitwall', valid, whilePlaying, startDeadline: isSlip ? slipGuard.startDeadline : Date.now() + 5000,
       onStatus: (state, reason, playback) => {
         recordDelivery({ ...deliveryEvent(response.note, response.spoken_text), ...(playback ? { playback } : {}) }, state, reason);
         if(state==='started'||state==='completed'||state==='failed')reportPlayback(state,reason);
@@ -231,7 +256,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       reportPlayback('not_played','playback_not_started');
       promptReady();
     }
-    return valid();
+    return whilePlaying();
   };
   const request = useCallback(async (path, body) => {
     const response = await fetch(`${apiBase}/api/live-coach${path}`, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -285,6 +310,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     finally { turn.current = null; changePhase('idle'); }
   }, [request, speakAnswer]);
   const finish = useCallback(async () => {
+    cloudReadyCue.current?.pause();cloudReadyCue.current=null;
     if (state.current.phase === 'starting') { stopRequested.current = true; return; }
     if (state.current.phase !== 'recording') return;
     clearTimeout(timeout.current);
@@ -307,7 +333,11 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       // Freeze position at the configured shortcut edge, independently of STT delay.
       const [capture] = await Promise.all([
         request(`/captures${serial ? `?hotkey_serial=${serial}` : ''}`, {}),
-        microphone.start(),
+        microphone.start().then(()=>{
+          const valid=()=>mounted.current && state.current.armed && ticket===microphoneEpoch.current
+            && recorder.current===microphone && !stopRequested.current && ['starting','recording'].includes(state.current.phase);
+          if(valid())cloudReadyCue.current=microphoneReady(valid);
+        }),
       ]);
       if (!mounted.current || !state.current.armed || ticket !== microphoneEpoch.current || recorder.current !== microphone) { microphone.close(); return; }
       turn.current = capture;
@@ -317,7 +347,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     } catch (failure) {
       if (ticket === microphoneEpoch.current && mounted.current) { microphone.recording = false; setError(errorMessage(failure)); changePhase('idle'); }
     }
-  }, [request, finish, stopSpeaking]);
+  }, [request, finish, stopSpeaking, microphoneReady]);
   const startRef = useRef(start), finishRef = useRef(finish);
   startRef.current = start; finishRef.current = finish;
   const cloudShortcut = useSpeechShortcut(apiBase, 'cloud', armed && !audioOutput.standby,
@@ -326,7 +356,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   useEffect(() => {
     mounted.current = true;
     const currentState = state.current;
-    return () => { mounted.current = false; microphoneEpoch.current += 1; currentState.armed = false; clearTimeout(timeout.current); recorder.current?.close(); stopSpeaking(); };
+    return () => { mounted.current = false; microphoneEpoch.current += 1; currentState.armed = false; clearTimeout(timeout.current);cloudReadyCue.current?.pause(); recorder.current?.close(); stopSpeaking(); };
   }, [stopSpeaking]);
   useEffect(() => { if (visible || armed) refreshOutputs(); }, [visible, armed, refreshOutputs]);
   useEffect(() => {
@@ -399,7 +429,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
             const current = driving.current;
             if (!current) return true;
             if (wallOptions.current.hold_enabled === false) return true;
-            if (!informationFits(current, response.report.speech_required_s)) return false;
+            if (!informationFits(current, response.report.speech_required_s, response.report.brief === true)) return false;
             if (current.quiet != null) return response.report.brief ? (current.brief_quiet ?? current.quiet) : current.quiet;
             return current.on_pit_road === true || (current.speed_mps != null && current.speed_mps < 2)
               || (current.brake != null && current.brake < .05 && current.steering_rad != null

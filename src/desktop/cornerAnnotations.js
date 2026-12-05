@@ -1,4 +1,5 @@
 import { controlWindow } from './controlEvents.js';
+import { slipPresentation } from '../lib/slipPresentation.js';
 
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const wrap = value => ((value + .5) % 1 + 1) % 1 - .5;
@@ -98,6 +99,14 @@ export function cornerAnnotations(corner, rows, trackLength, controls = {}) {
       value: `${Math.abs(b - a).toFixed(3)}초 ${b > a ? '손실' : '이득'}`,
       text: `${Math.round(from * trackLength).toLocaleString()}–${Math.round(to * trackLength).toLocaleString()}m에서 생긴 차이`,
       hint: '구간 시작 이전의 누적 차이를 뺀 값입니다. 이 범위의 페달과 속도 변화를 먼저 비교하세요.' });
+  }
+  const slip = slipPresentation(target.slip);
+  if (measured && slip && ['above', 'below', 'review'].includes(slip.state) && finite(corner.apex_pct)) {
+    const difference = slip.peak - (slip.comparison === 'above' ? slip.high : slip.low);
+    add({ key: 'slip_peak', label: '코너 슬립 관측', channel: 'rearSlip', at: corner.apex_pct, refAt: null,
+      difference, score: .75, value: slip.label,
+      text: `뒤 슬립 추정 ${slip.peak.toFixed(1)}° / 내 빠른 통과 ${slip.low.toFixed(1)}–${slip.high.toFixed(1)}°${slip.delta === null ? '' : ` · 결과 구간 ${slip.delta > 0 ? '+' : ''}${slip.delta.toFixed(3)}초`}`,
+      hint: '코너 정점으로 이동합니다. 유지 피크와 개인 관측 범위의 비교이며, 각도만으로 조작이나 그립 여유를 판단하지 않습니다.' });
   }
   const ranked = notes.sort((a, b) => b.score - a.score);
   const limits = { brake: 2, throttle: 2, speed: 1, delta: 1, steering: 1, gear: 1 };

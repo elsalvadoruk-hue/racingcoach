@@ -42,9 +42,11 @@ SCRIPTS = ("launch_app.py", "install_ui.py", "serve_ui.py", "prepare_radio_audio
            "review_short_radio.py", "short-radio-review.html", "open_short_radio_review.bat",
            # The web settings tab and the driving overlay run this window process.
            "tire_overlay.py", "overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
-           "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py")
+           "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py",
+           "overlay_slip_replay.py", "replay_slip_pipeline.py", "replay_slip_feedback.py",
+           "capture_slip_source.py", "check_slip_capture.py", "import_slip_passes.py", "review_slip_pair.py")
 REQUIRED_OVERLAY_SCRIPTS = ("overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
-                            "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py")
+                            "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py")
 DATA_FILES = ("corner-definitions.json", "pit-knowledge.json")
 TEXT_SUFFIXES = {".py", ".js", ".json", ".md", ".txt", ".bat", ".ps1", ".html", ".css", ".map", ".svg", ".yml", ".yaml", ".cfg", ".ini"}
 

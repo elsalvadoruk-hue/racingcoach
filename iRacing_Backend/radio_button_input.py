@@ -1,5 +1,5 @@
-"""Windows controller buttons via Raw Input. Keyboard polling is limited to the
-user's assigned shortcuts while a simulator is in the foreground."""
+"""Windows controller buttons via Raw Input. Keyboard polling reads only assigned
+shortcuts; callers choose the foreground policy for radio and speech separately."""
 import ctypes as c
 from ctypes import wintypes as w
 import hashlib

@@ -6,6 +6,8 @@ import unicodedata
 
 from instant_answers import number
 
+VERSION = 3
+
 
 COMMAND_EXAMPLES = [
     '피트 연료 20리터 설정', '피트 급유 15리터', '피트 완주 연료 설정', '피트 급유 취소',
@@ -52,6 +54,42 @@ def quantity(text):
 
 
 def parse(text):
+    command = _parse(text)
+    if (command is not None and command['id'] in ('fuel_set', 'clear_fuel')
+            and re.search(r'주\s*유', unicodedata.normalize('NFKC', text))):
+        canonical = ('피트 급유 취소' if command['id'] == 'clear_fuel'
+                     else f"피트 급유 {int(command['fuel'])}리터")
+        command.update(normalized_text=canonical, correction_status='normalized',
+                       corrections=[{'from':text, 'to':canonical, 'kind':'synonym',
+                                     'reason':'주유·급유 동의어와 어순 통일, 원래 수량·리터 단위·취소 동작 유지'}])
+    if command is not None or not isinstance(text, str) or len(text) > 200 or '?' in text or '？' in text:
+        return command
+    t = re.sub(r'[\s,!?。]', '', unicodedata.normalize('NFKC', text).lower()).rstrip('.')
+    trigger = r'(?:피트스톱|핏스톱|pitstop|피트|히트|키트)'
+    corrected, reason = '', ''
+    if re.fullmatch(trigger + r'(?:타이어|다이어)교체(?:체)?취소' + END, t):
+        corrected = '피트 타이어 교체 취소'
+        reason = '기록된 타이어 명사·중복 음절 보정, 완전한 취소 동작 유지'
+    else:
+        fuel = re.fullmatch(trigger + r'급([0-9]{1,3})리터' + END, t)
+        if fuel:
+            corrected = f'피트 급유 {fuel[1]}리터'
+            reason = '급유의 누락 음절 보정, 원래 숫자와 리터 단위 유지'
+    if corrected:
+        command = _parse(corrected)
+        if command is not None:
+            command.update(normalized_text=corrected, correction_status='corrected',
+                           corrections=[{'from':text, 'to':corrected, 'kind':'context', 'reason':reason}])
+    return command
+
+
+def recognition_fields(command, text):
+    return {'normalized_text':command.get('normalized_text', text),
+            'correction_status':command.get('correction_status', 'none'),
+            'corrections':command.get('corrections', []), 'command_parser_version':VERSION}
+
+
+def _parse(text):
     if not isinstance(text,str) or len(text)>200:return None
     if '?' in text or '？' in text:return None
     normalized = unicodedata.normalize('NFKC',text).lower()
@@ -88,7 +126,7 @@ def parse(text):
     windshield=r'(?:윈드실드|윈드스크린|앞유리|티어오프)'
     repair=r'(?:빠른수리|패스트리페어|퀵리페어|수리)'
     fixed=[(r'(?:설정|옵션|서비스)?(?:전체|전부|모두|다)(?:취소|해제|초기화|빼)', 'clear', '모든 피트 서비스 취소',[(0,0)],0x7f,0),
-           (r'(?:급유|연료|기름)'+cancel, 'clear_fuel','급유 취소',[(11,0)],0x10,0),
+           (r'(?:급유|주유|연료|기름)'+cancel, 'clear_fuel','급유 취소',[(11,0)],0x10,0),
            (r'(?:레인(?:에서)?|웻|웨트|슬릭|일반|드라이)?타이어(?:교체)?'+cancel, 'clear_tires','타이어 교체 취소',[(7,0)],0xf,0),
            (windshield+r'(?:교체|청소|닦아|닦기|켜|켜기)', 'windshield','윈드실드 교체',[(1,0)],0x20,0x20),
            (windshield+cancel, 'clear_windshield','윈드실드 교체 취소',[(9,0)],0x20,0),
@@ -98,7 +136,9 @@ def parse(text):
         if match(pattern):return dict(id=key,name=label,calls=calls,mask=mask,wanted=wanted)
     if match(r'(?:완주(?:용)?(?:연료|급유)|(?:끝까지|완주까지)(?:갈)?(?:연료|급유)|(?:연료|급유)(?:완주까지|끝까지))(?:설정|맞춰|넣어|채워)?'):
         return dict(id='fuel_finish_set',name='완주 급유량 설정')
-    m=match(r'(?:연료|급유|기름)([0-9.일이삼사오육칠팔구십백점영공한두세네다섯여섯일곱여덟아홉열스무]+)(?:리터|l)(?:로|만|를)?(?:설정|넣어|맞춰|추가|채워|충전|주유)?')
+    amount = r'([0-9.일이삼사오육칠팔구십백점영공한두세네다섯여섯일곱여덟아홉열스무]+)'
+    m = (match(r'(?:연료|급유|주유|기름)' + amount + r'(?:리터|l)(?:로|만|를)?(?:설정|넣어|맞춰|추가|채워|충전|주유)?')
+         or match(amount + r'(?:리터|l)(?:만|를)?주유'))
     if m:
         value=quantity(m[1])
         if value is None or value!=int(value) or not 1<=value<=150:

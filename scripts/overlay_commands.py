@@ -45,6 +45,9 @@ class OverlayCommands:
                  "mode": self.display_mode, "visible": self.hud_visible,
                  "card": ({key: self.live_view['card'].get(key) for key in ('id', 'kind', 'value')}
                           if self.hud_visible and self.live_view.get('card') and not self.live_view.get('practice') else None)}
+        renderer = self.__dict__.get('slip_renderer')
+        if renderer is not None:
+            state['slip'] = renderer.status()
         if request_id is not None or state != self.last_published:
             print(json.dumps({"state": state, "id": request_id, "error": error}, ensure_ascii=True), flush=True)
             self.last_published = state
@@ -68,6 +71,12 @@ class OverlayCommands:
                 elif action == 'studio':
                     self.studio_config = values['config']
                     self.studio_session = values['session']
+                    renderer = self.__dict__.get('slip_renderer')
+                    if renderer is not None:
+                        # A saved-off kind takes effect before the next sample.
+                        active = renderer.active
+                        if active and (values['config'].get('slip') or {}).get(active['kind']) is not True:
+                            renderer.clear()
                     self.draw()
                 elif action == "settings":
                     if self.settings_fixed.get():

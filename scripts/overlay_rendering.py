@@ -162,7 +162,9 @@ class OverlayRendering:
         session = self.live_view.get('session') or {}
         status = self.live_view.get('reference_status') or {}
         comparison = self.live_view.get('comparison')
-        card = self.live_view.get('card') if not practice else None
+        card = self.live_view.get('card')
+        if practice and not (card and card.get('color')=='warning'):
+            card=None
         sample = self.live_view.get('snapshot') or {}
 
         def measured(key, scale, unit, maximum=None):
@@ -229,14 +231,18 @@ class OverlayRendering:
         """Temporarily replace only the existing footer; keep the graph intact."""
         recommendation=self.live_view.get('control_recommendation') if self.display_mode=='live' else None
         urgent = card and card.get('color') == 'warning'
+        raw_caption=self.live_view.get('speech_caption') if self.display_mode=='live' else None
+        caption=OverlayRendering.active_speech_caption(self,raw_caption) if isinstance(raw_caption,dict) else None
+        if caption is None and self.__dict__.get('_speech_caption_key') is not None:
+            OverlayRendering.active_speech_caption(self)
+        if not urgent and caption is not None and self.draw_speech_caption(caption):
+            return
         if recommendation and not urgent:
             self.draw_control_recommendation(recommendation)
             return
         if not card:
             if self.notice_ticket is not None:
-                self.canvas.delete('footer-notice')
-                self.background_canvas.delete('footer-notice')
-                self.notice_ticket = None
+                OverlayRendering.clear_footer_notice(self)
             return
         color = card.get('color', 'text')
         background = ('notice_warning' if color == 'warning' else
@@ -257,6 +263,94 @@ class OverlayRendering:
             size -= 1
         self.text(195, 146, self.fit_text(text, 366, size, True), size=size,
                   color=color, bold=True, anchor='s', tags=('footer-notice',))
+
+    def clear_footer_notice(self, *, expire_caption=False):
+        self.canvas.delete('footer-notice')
+        self.background_canvas.delete('footer-notice')
+        self.notice_ticket=None
+        if expire_caption:
+            key=self.__dict__.get('_speech_caption_key')
+            if key is not None:
+                now=monotonic()
+                self._speech_caption_until=now
+                self.__dict__.setdefault('_speech_caption_deadlines',{})[key]=now
+
+    def active_speech_caption(self, caption=None):
+        """Receipt time belongs to the native HUD, independently of body caches."""
+        if caption is None:
+            caption=self.live_view.get('speech_caption') if self.display_mode=='live' else None
+        if not isinstance(caption,dict):
+            key=self.__dict__.get('_speech_caption_key')
+            if key is not None:
+                now=monotonic()
+                self._speech_caption_until=now
+                self.__dict__.setdefault('_speech_caption_deadlines',{})[key]=now
+            return None
+        text=caption.get('text')
+        remaining=caption.get('remaining_ms')
+        identifier=caption.get('id')
+        if (not isinstance(text,str) or not text or type(identifier) is not int or identifier<=0
+                or type(remaining) not in (int,float) or not isfinite(remaining) or remaining<=0):
+            return None
+        key=self.live_view.get('run_id'),caption.get('id')
+        now=monotonic()
+        deadlines=self.__dict__.setdefault('_speech_caption_deadlines',{})
+        if self.__dict__.get('_speech_caption_key')!=key:
+            previous=self.__dict__.get('_speech_caption_key')
+            if previous is not None:
+                deadlines[previous]=min(deadlines.get(previous,now),now)
+            self._speech_caption_key=key
+            if key not in deadlines:
+                deadlines[key]=now+min(2500,remaining)/1000
+                if len(deadlines)>64:deadlines.pop(next(iter(deadlines)))
+        self._speech_caption_until=deadlines[key]=min(deadlines[key],now+min(2500,remaining)/1000)
+        if now>=self._speech_caption_until:
+            return None
+        return caption
+
+    def draw_speech_caption(self, caption):
+        if OverlayRendering.active_speech_caption(self,caption) is None:
+            return False
+        key=self._speech_caption_key
+        for name in ('reference','detail'):
+            if name in self.live_labels:self.canvas.itemconfigure(self.live_labels[name],text='')
+        text='인식: '+caption['text']
+        ticket=('speech',key,text,self.scale_x,self.scale_y)
+        self.canvas.itemconfigure('footer-notice',state='normal')
+        self.background_canvas.itemconfigure('footer-notice',state='normal')
+        if ticket==self.notice_ticket:return True
+        self.notice_ticket=ticket
+        self.canvas.delete('footer-notice')
+        self.background_canvas.delete('footer-notice')
+        self.rect(6,131,378,18,'#123039',radius=3,tags=('footer-notice',))
+        size=12
+        while size>10 and self.font(size,True).measure(text)>self.x(366):size-=1
+        self.text(195,146,self.fit_text(text,366,size,True),size=size,
+                  color='text',bold=True,anchor='s',tags=('footer-notice',))
+        return True
+
+    def refresh_footer(self):
+        """Advance transient text even when the graph/result/body has no new frame."""
+        if self.display_mode!='live' or not self.hud_visible:
+            self.clear_footer_notice(expire_caption=True)
+            return
+        caption=self.active_speech_caption()
+        renderer=self.__dict__.get('slip_renderer')
+        if self.celebration_started is not None or getattr(renderer,'card_active',False) is True:
+            self.clear_footer_notice()
+            return
+        if self.live_view.get('race_result'):
+            # The finish canvas intentionally replaces ordinary driving cards.
+            # A recognition receipt can still be checked without reopening them.
+            card=self.live_view.get('card')
+            if card and card.get('color')=='warning':self.draw_footer_notice(card)
+            elif caption is not None:self.draw_speech_caption(caption)
+            elif self.notice_ticket is not None:self.clear_footer_notice()
+        elif coaching(self):
+            draw_coaching(self)
+        elif (caption is not None or self.notice_ticket is not None
+                or self.live_view.get('card') or self.live_view.get('control_recommendation')):
+            self.update_live_labels()
 
     def draw_control_recommendation(self, item):
         from math import sin, pi

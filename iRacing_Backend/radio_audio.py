@@ -187,7 +187,9 @@ def spoken_form(text):
 
 
 def fixed_catalog_entries():
+    from local_question_audio import UNAVAILABLE
     from precision_audio import LINES
+    from slip_audio import LINES as SLIP_LINES
     from radio_phrases import ACKS
     from setup_advisor import PHRASES
     from tire_reader.advisor import PHRASES as TIRE_PHRASES
@@ -196,6 +198,8 @@ def fixed_catalog_entries():
     from race_braking import voice_catalog as braking_phrases, WET_CHECK
     yield from ((key, CALLS[key][0], text) for key in CALLS for text in texts(key))
     yield from (('precision_' + key, role, text) for key, (role, text) in LINES.items() if role != 'spotter')
+    yield from ((key, role, text) for key, (role, text) in SLIP_LINES.items())
+    yield ('question_unavailable', *UNAVAILABLE)
     yield from (('ack', role, text) for role in ('coach', 'race', 'strategy') for text in ACKS)
     yield from ((key, 'coach', text) for key, text in PHRASES.items())
     yield from (('tire_' + key, 'coach', text) for key, text in TIRE_PHRASES.items())
@@ -232,6 +236,12 @@ class RadioAudioCache:
         return self._pieces
 
     def cached(self, role, text):
+        from local_question_audio import UNAVAILABLE, require_unavailable_selection
+        if (role, text) == UNAVAILABLE:
+            try:
+                require_unavailable_selection(self.custom_packs)
+            except FileNotFoundError:
+                return False
         if self.custom_packs is not None and self.custom_packs.has(role,text):return True
         from public_audio_recovery import replacement
         if replacement(role, text) != text:
@@ -260,6 +270,12 @@ class RadioAudioCache:
 
     def read_prepared(self, role, text):
         """Read an existing whole-sentence clip; never repair or synthesize it."""
+        from slip_audio import is_fixed, require_selected
+        if is_fixed(role, text):
+            require_selected(self.custom_packs, role, text)
+        from local_question_audio import UNAVAILABLE, require_unavailable_selection
+        if (role, text) == UNAVAILABLE:
+            require_unavailable_selection(self.custom_packs)
         if self.custom_packs is not None and self.custom_packs.has(role,text):
             return self.custom_packs.audio(role,text)
         from public_audio_recovery import replacement
@@ -289,6 +305,10 @@ class RadioAudioCache:
 
     def phrase(self, role, text):
         """One whole call as a single clip, synthesized once per voice and wording."""
+        from slip_audio import is_fixed
+        from local_question_audio import UNAVAILABLE
+        if is_fixed(role, text) or (role, text) == UNAVAILABLE:
+            return self.read_prepared(role, text)
         from pit_command_audio import prepared_file as pit_file
         if pit_file(self.directory, role, text) is not None:
             return self.read_prepared(role, text)

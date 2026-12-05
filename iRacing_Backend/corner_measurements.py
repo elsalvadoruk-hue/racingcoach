@@ -4,6 +4,8 @@ import math
 from typing import Any, Optional
 import numpy as np
 from corner_events import corner_events
+from slip_analysis import corner_summary
+from slip_auxiliary import auxiliary_summary
 
 def round_or_none(value: Optional[float], digits: int = 3) -> Optional[float]:
     if value is None or not math.isfinite(value):
@@ -118,6 +120,13 @@ class CornerMeasurements:
         zones = self._brake_and_drive_zones(grid, channel, brake, throttle, speed, time_axis, brake_start, brake_release, full_throttle)
 
         native = {}
+        slip = self._slip_lap_for(grid) if hasattr(self, '_slip_lap_for') else None
+        slip_metrics = {'slip': corner_summary(slip, *(float(grid['distance_pct'][i]) for i in
+                                                    (entry, apex, exit_idx)), raw=raw, events=events)} if slip is not None else {}
+        auxiliary = self._auxiliary_lap_for(grid) if hasattr(self, '_auxiliary_lap_for') else None
+        auxiliary_metrics = auxiliary_summary(auxiliary, *(float(grid['distance_pct'][i]) for i in
+                                              (entry, apex, exit_idx)), slip_trace=slip,
+                                              slip_summary=slip_metrics.get('slip'))
         event_names = ('brake_start', 'brake_release', 'throttle_first', 'full_throttle', 'min_speed')
         if events is not None:
             native = {key + '_pct': events[key]['pct'] if events[key] else None for key in event_names}
@@ -156,6 +165,8 @@ class CornerMeasurements:
             "min_speed_pct": float(grid['distance_pct'][entry + np.nanargmin(speed[corner_slice])])
             if np.any(np.isfinite(speed[corner_slice])) else None,
             **native,
+            **slip_metrics,
+            "slip_auxiliary": auxiliary_metrics,
         }
 
     SPEED_STEP_KPH = 5.0          # speed-to-time readings for "how long from one speed to another"

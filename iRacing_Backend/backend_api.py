@@ -112,10 +112,12 @@ from analysis_models import (
     AIPlannerSelectionSchema,
 )
 from telemetry_repository import (
+    TelemetryFileChanged,
     TelemetryRepository as _TelemetryRepository,
     ExternalReferenceRepository as _ExternalReferenceRepository,
 )
 from garage61_reader import Garage61ReferenceReader as _Garage61ReferenceReader
+from lmu_telemetry import LmuTelemetryFormatError,LmuTelemetryUnavailable
 from ibt_reader import (
     IBTFormatError,
     IBT_FILE_WAIT_MESSAGE,
@@ -301,7 +303,7 @@ try:
     MEMORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 except OSError as exc:
     logger.warning("Could not create the data folder: %s", exc)
-APP_VERSION = "2.6.5"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
+APP_VERSION = "2.7.0"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
 
 
 def _configured_external_reference_dir() -> Path:
@@ -1345,12 +1347,16 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
             shared = vars(telemetry).setdefault("_analysis_cache", {})
         except TypeError:
             shared = {}
-        cache = shared.setdefault(self.grid_points, {"grids": {}, "metrics": {}, "ids": {}})
-        self._grid_cache: dict[int, dict[str, np.ndarray[Any, Any]]] = cache["grids"]
+        from slip_auxiliary import VERSION as AUXILIARY_VERSION
+        from slip_curves import VERSION as CURVE_VERSION
+        cache = shared.setdefault(('recorded_segment_v2', 'slip_kinematic_v1', AUXILIARY_VERSION, CURVE_VERSION, self.grid_points), {"grids": {}, "metrics": {}, "ids": {}})
+        self._grid_cache: dict[tuple, dict[str, np.ndarray[Any, Any]]] = cache["grids"]
         self._metric_cache: dict[tuple[Any, ...], dict[str, Any]] = cache["metrics"]
         self._grid_ids: dict[int, tuple[Any, tuple[Any, ...]]] = cache["ids"]
-        self._raw_lap_cache = shared.setdefault('raw_laps', {})
-        self._handling_cache = shared.setdefault('handling', {})
+        self._raw_lap_cache = shared.setdefault('raw_lap_segments_v2', {})
+        self._handling_cache = shared.setdefault('handling_segments_v2', {})
+        self._slip_trace_cache = shared.setdefault('slip_native_segments_v2', {})
+        self._slip_reference_cache = cache.setdefault('slip_reference_v1', {})
 
 
     def _name_corners(self, corners: list[dict[str, Any]], definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1370,6 +1376,9 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         data_quality = self._data_quality(request.session_mode)
         analysis_progress.stage('laps', laps=len(self.valid_laps))
         target, reference, lap_selection = self._select_laps(request.target_lap, request.reference_lap)
+        lap_selection={**lap_selection,
+                       'target_sample_range':[target.start_idx,target.end_idx] if target else None,
+                       'reference_sample_range':[reference.start_idx,reference.end_idx] if reference else None}
         lap_table = self._lap_table(lap_selection)
 
         comparison: Optional[dict[str, Any]] = None
@@ -1399,8 +1408,9 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
             analysis_progress.stage('repetition')
             repetition = self._repetition_analysis(corner_defs, request.session_mode)
             visualizations = self._visualizations(target_grid, reference_grid, corners)
-            for lap in sorted((lap for lap in self.telemetry.laps if lap.lap_number in self._clean_context()["lap_windows"]),
-                              key=lambda lap: sum(window["distance_m"] for window in self._clean_context()["lap_windows"][lap.lap_number]), reverse=True)[:6]:
+            from analysis_lap_identity import clean_windows_for
+            for lap in sorted((lap for lap in self.telemetry.laps if not lap.valid and clean_windows_for(lap,self._clean_context())),
+                              key=lambda lap: sum(window['distance_m'] for window in clean_windows_for(lap,self._clean_context())), reverse=True)[:6]:
                 measured = self._corner_analysis(self._coaching_grid(lap), None, corner_defs)
                 for corner in measured:
                     if corner.get("measurement_usable"):
@@ -1744,99 +1754,8 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         # driver cannot renumber or move all segments. Invalid laps never register.
         canonical = min(self.valid_laps, key=lambda lap: lap.lap_time_s or math.inf) if getattr(self, "valid_laps", []) else None
         source = self._lap_grid(canonical) if canonical is not None else grid
-        speed = source.get("speed_kph")
-        if speed is None:
-            return []
-        source_n = len(speed)
-        spacing = self.track_length_m / max(1, source_n - 1)
-        metres = lambda value: max(1, int(round(value / spacing)))
-        coverage = np.asarray(source.get("_coverage", np.isfinite(speed)), dtype=bool)
-        coverage &= np.asarray(source.get("_analysis_coverage", np.ones(source_n, dtype=bool)), dtype=bool)
-        speed_smooth = smooth(speed, max(3, metres(12) | 1))
-        brake = source.get("Brake", np.zeros(source_n))
-        throttle = source.get("Throttle", np.ones(source_n))
-        steering = np.abs(source.get("SteeringWheelAngle", np.zeros(source_n)))
-        candidates: list[dict[str, Any]] = []
-        lat, lon = source.get("Lat"), source.get("Lon")
-        geometry = None
-        if lat is not None and lon is not None:
-            valid_geo = coverage & np.isfinite(lat) & np.isfinite(lon) & (np.abs(lat) > 1e-7) & (np.abs(lon) > 1e-7)
-            if np.mean(valid_geo) > 0.90:
-                # GPS heading change per metre includes flat-out high-speed turns.
-                x = np.radians(lon) * 6371000.0 * math.cos(math.radians(float(np.nanmedian(lat))))
-                y = np.radians(lat) * 6371000.0
-                x, y = smooth(x, max(3, metres(18) | 1)), smooth(y, max(3, metres(18) | 1))
-                dx, dy = np.gradient(x), np.gradient(y)
-                heading = np.arctan2(dy, dx)
-                turns = np.abs(np.arctan2(np.sin(np.diff(heading)), np.cos(np.diff(heading))))
-                geometry = smooth(np.r_[turns, turns[-1]] / np.maximum(np.hypot(dx, dy), spacing * .25), max(3, metres(18) | 1))
-                curved = valid_geo & np.isfinite(geometry) & (geometry > 0.0018)
-                for entry, exit_idx in contiguous_groups(np.flatnonzero(curved), max_gap=metres(20), min_len=metres(25)):
-                    # Split a complex into separated curvature peaks instead of
-                    # flattening hundreds of metres into one low-speed minimum.
-                    peaks = [index for index in range(entry + 1, exit_idx) if geometry[index] >= geometry[index - 1] and geometry[index] > geometry[index + 1]]
-                    chosen = []
-                    for index in sorted(peaks, key=lambda i: geometry[i], reverse=True):
-                        if all(abs(index - existing) >= metres(70) for existing in chosen):
-                            chosen.append(index)
-                    if not chosen:
-                        chosen = [entry + int(np.nanargmax(geometry[entry:exit_idx + 1]))]
-                    chosen.sort()
-                    for index, apex in enumerate(chosen):
-                        left = entry if index == 0 else (chosen[index - 1] + apex) // 2
-                        right = exit_idx if index == len(chosen) - 1 else (apex + chosen[index + 1]) // 2
-                        candidates.append({"entry": max(0, left - metres(45)), "apex": apex, "exit": min(source_n - 1, right + metres(60)), "source": "GPS_CURVATURE"})
-
-        brake_groups = contiguous_groups(np.flatnonzero((brake > .08) & coverage), max_gap=metres(12), min_len=max(2, metres(8)))
-        for entry, brake_end in brake_groups:
-            stop = min(source_n - 1, brake_end + metres(120))
-            segment = speed_smooth[entry:stop + 1]
-            if not np.any(np.isfinite(segment)):
-                continue
-            apex = entry + int(np.nanargmin(segment))
-            matching = next((item for item in candidates if item["entry"] <= apex <= item["exit"] or abs(item["apex"] - apex) < metres(55)), None)
-            if matching is not None:
-                matching["entry"] = min(matching["entry"], entry)
-                continue
-            exit_idx = min(source_n - 1, apex + metres(140))
-            recovery = np.flatnonzero((throttle[apex:exit_idx + 1] > .95) & (steering[apex:exit_idx + 1] < .08))
-            if len(recovery):
-                exit_idx = max(apex + metres(25), apex + int(recovery[0]))
-            candidates.append({"entry": entry, "apex": apex, "exit": exit_idx, "source": "BRAKING_METERS"})
-
-        if geometry is None:
-            loaded = (steering > .07) | (np.abs(source.get("LatAccel", np.zeros(source_n))) > 6.0)
-            for entry, exit_idx in contiguous_groups(np.flatnonzero(loaded & coverage), max_gap=metres(15), min_len=metres(30)):
-                if any(item["entry"] <= (entry + exit_idx) // 2 <= item["exit"] for item in candidates):
-                    continue
-                candidates.append({"entry": entry, "apex": entry + int(np.nanargmin(speed_smooth[entry:exit_idx + 1])), "exit": exit_idx, "source": "LOAD_METERS"})
-        candidates.sort(key=lambda item: item["apex"])
-        finalized = []
-        for item in candidates:
-            if finalized and item["apex"] - finalized[-1]["apex"] < metres(35):
-                finalized[-1]["exit"] = max(finalized[-1]["exit"], item["exit"])
-                continue
-            finalized.append(item)
-        for previous, current in zip(finalized[:-1], finalized[1:]):
-            if previous["exit"] >= current["entry"]:
-                boundary = (previous["apex"] + current["apex"]) // 2
-                previous["exit"] = min(previous["exit"], boundary)
-                current["entry"] = max(current["entry"], boundary + 1)
-        normalized = []
-        edge = metres(10)
-        for item in finalized:
-            entry, apex, exit_idx = item["entry"], item["apex"], min(source_n - 1, item["exit"])
-            # The grid end points at the start/finish line are never observed. Trim
-            # a corner that reaches them instead of silently dropping it.
-            if entry <= edge:
-                covered = np.flatnonzero(coverage[entry:edge + 1])
-                entry += int(covered[0]) if len(covered) else 0
-            if exit_idx >= source_n - 1 - edge:
-                covered = np.flatnonzero(coverage[source_n - 1 - edge:exit_idx + 1])
-                exit_idx = source_n - 1 - edge + int(covered[-1]) if len(covered) else exit_idx
-            if entry >= apex or exit_idx <= apex or not np.all(coverage[entry:exit_idx + 1]):
-                continue
-            normalized.append({"id": f"C{len(normalized) + 1}", "source": item["source"], **{f"{key}_pct": float(source["distance_pct"][index]) for key, index in (("entry", entry), ("apex", apex), ("exit", exit_idx))}})
+        from slip_corner_detection import detect_corners
+        normalized = detect_corners(source, self.track_length_m)
         if canonical is not None and normalized:
             with _CORNER_DEFINITIONS_LOCK:
                 _CORNER_DEFINITIONS.setdefault(identity, normalized)
@@ -2327,7 +2246,8 @@ def comparison_detail_payload(telemetry: ParsedTelemetry, payload: ComparisonDet
     if payload.reference_mode == 'LOCAL' and reference_telemetry is not None:
         from workspace_personal_reference import validate_personal_reference
         reference_analyzer = TelemetryAnalyzer(reference_telemetry)
-        local_reference = next((lap for lap in reference_telemetry.laps if lap.lap_number == payload.reference_lap), None)
+        local_reference = next((lap for lap in reference_telemetry.laps
+                                if lap.lap_number == payload.reference_lap and lap.valid and lap.complete), None)
         validate_personal_reference(telemetry, target, reference_telemetry, local_reference)
         reference_grid = _on_distance_axis(reference_analyzer._lap_grid(local_reference), target_grid['distance_pct'])
     elif payload.reference_mode == 'LOCAL' and payload.reference_lap == target.lap_number and target.valid:
@@ -2389,6 +2309,8 @@ def comparison_detail_payload(telemetry: ParsedTelemetry, payload: ComparisonDet
     }
     return json_safe({"trace": rows, "track_path": path, "reference_track_path": reference_path,
                       "reference_line_source": line_source, "quality": quality, "reference_label": reference_label,
+                      **({'slip_sources': {'target': target_grid.get('_slip'), 'reference': reference_grid.get('_slip') if reference_grid is not None else None}}
+                         if '_slip' in target_grid or (reference_grid is not None and '_slip' in reference_grid) else {}),
                       "start_pct": payload.start_pct, "end_pct": payload.end_pct,
                       "target_lap": target.lap_number, "reference_lap": local_reference.lap_number if reference_grid is not None and payload.reference_mode == "LOCAL" else None})
 
@@ -2404,6 +2326,8 @@ OVERLAY_CHANNELS = (
     ("rpm", "RPM", "RPM", "rpm", 1.0, 0),
     ("lat_g", "LatAccel", "횡G (왼쪽 코너 +)", "g", 1.0 / 9.80665, 2),
     ("long_g", "LongAccel", "종G (가속 +)", "g", 1.0 / 9.80665, 2),
+    ("rear_slip_deg", "SlipRearBody", "뒤 슬립 추정 (왼쪽 +)", "°", 1.0, 1),
+    ("body_beta_deg", "SlipBodyBeta", "차체 옆미끄럼각 (왼쪽 +)", "°", 1.0, 1),
 )
 
 
@@ -2430,7 +2354,7 @@ def _on_distance_axis(grid: dict[str, Any], distance: np.ndarray) -> dict[str, n
     weight = np.clip((distance - source[left]) / span, 0.0, 1.0)
     moved: dict[str, np.ndarray] = {"distance_pct": distance}
     # Preserve recording identity for geographic comparisons after resampling.
-    for key in ("_game", "_source_file"):
+    for key in ("_game", "_source_file", "_slip"):
         if key in grid:
             moved[key] = grid[key]
     for key, values in grid.items():
@@ -2514,6 +2438,10 @@ def lap_overlay_payload(telemetry: ParsedTelemetry, payload: LapOverlayRequest) 
     start = int(np.searchsorted(distance, payload.start_pct, side="left"))
     end = min(len(distance) - 1, int(np.searchsorted(distance, payload.end_pct, side="right")))
     indices = visualization_indices(base["grid"], None, payload.points, start, end)
+    # A non-base lap may be the only source of slip, or have its own hole.
+    if any('SlipBodyBeta' in entry['grid'] or 'SlipRearBody' in entry['grid'] for entry in entries):
+        indices = np.unique(np.concatenate([indices] + [visualization_indices(entry['grid'], None, payload.points, start, end)
+                                                        for entry in entries if '_slip' in entry['grid']]))
     base_time = np.asarray(base["grid"]["time_s"], dtype=float)
 
     def column(values: Optional[np.ndarray], scale: float, digits: int) -> Optional[list[Optional[float]]]:
@@ -2545,7 +2473,8 @@ def lap_overlay_payload(telemetry: ParsedTelemetry, payload: LapOverlayRequest) 
         "base_lap": base["lap"] if base["source"] == "OWN" else None,
         "base_key": base["key"],
         "laps": [{key: entry.get(key) for key in ("key", "lap", "source", "file", "label", "valid", "car_name")}
-                 | {"lap_time_s": round_or_none(entry["lap_time_s"], 3)} for entry in entries],
+                 | {"lap_time_s": round_or_none(entry["lap_time_s"], 3)}
+                 | ({'slip_source': entry['grid']['_slip']} if '_slip' in entry['grid'] else {}) for entry in entries],
         "distance_pct": [round(float(distance[index]), 6) for index in indices],
         "track_length_m": round_or_none(analyzer.track_length_m, 1),
         "channels": channels,
@@ -3737,6 +3666,7 @@ live_telemetry = LiveTelemetry(sdk_factory=default_game_sdk if os.name == 'nt' e
                                result_observer=_driver_result_capture.submit)
 from driving_learning import DrivingHistory
 live_telemetry.driving_learning.history = DrivingHistory(os.getenv('IRACING_DRIVING_HISTORY_PATH') or MEMORY_DB_PATH.parent / 'driving-learning.json')
+live_telemetry.driving_learning.slip_shadow.path = MEMORY_DB_PATH.parent / 'slip-live-shadow.json'
 from race_ibt_costs import IbtCornerCosts
 live_telemetry.race_ibt_costs = IbtCornerCosts(app_settings.data_dir() / 'race-ibt-costs.json')
 # Pit facts learned from driven stops live beside the database (seeded by scripts/learn_pit_history.py).
@@ -3868,6 +3798,24 @@ voice_coach = VoiceCoach(live_telemetry, voice_note_store, ai_client, GEMINI_VOI
 from overlay_reference import OverlayReference, GridReference
 
 
+def _saved_lap_segment(telemetry, number, sample_range=None, *, valid_only=False):
+    """Resolve saved sample ownership; older reports may omit the sample span."""
+    candidates = [lap for lap in telemetry.laps if lap.lap_number == number
+                  and (not valid_only or (lap.valid and lap.complete))]
+    if sample_range is not None:
+        if (not isinstance(sample_range, (list, tuple)) or len(sample_range) != 2
+                or any(type(value) is not int for value in sample_range)
+                or not 0 <= sample_range[0] <= sample_range[1]):
+            return None
+        candidates = [lap for lap in candidates
+                      if [lap.start_idx, lap.end_idx] == list(sample_range)]
+    elif not valid_only:
+        completed = [lap for lap in candidates if lap.valid and lap.complete]
+        if completed:
+            candidates = completed
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def load_task_overlay_reference(selection):
     """Recreate the exact analysis reference, on the overlay worker only."""
     from practice import identity as practice_identity
@@ -3877,12 +3825,13 @@ def load_task_overlay_reference(selection):
         raise ValueError('과제 기준 파일의 차량·트랙이 다릅니다.')
     analyzer = TelemetryAnalyzer(telemetry)
     if selection.get('source') == 'PERSONAL':
-        lap = next((lap for lap in analyzer.valid_laps if lap.lap_number == selection.get('lap')), None)
+        lap = _saved_lap_segment(telemetry, selection.get('lap'),
+                                selection.get('reference_sample_range'), valid_only=True)
         if lap is None:
             raise ValueError('과제의 내 기준 랩을 찾지 못했습니다.')
         return GridReference(analyzer._lap_grid(lap), lap.lap_time_s)
     files = selection.get('files') or []
-    target = next((lap for lap in telemetry.laps if lap.lap_number == selection.get('target_lap')), None)
+    target = _saved_lap_segment(telemetry, selection.get('target_lap'), selection.get('target_sample_range'))
     if not files or target is None:
         raise ValueError('과제의 Garage61 기준 정보가 없습니다.')
     external = analyzer._external_reference_analysis(target, files)
@@ -3920,6 +3869,7 @@ overlay_controller = OverlayController(reference=OverlayReference(
     personal_loader=PersonalOverlayLoader(overlay_personal_paths, lambda path: repository.load(path),
                                          lambda path: repository.load(path).metadata if Path(path).suffix.lower() == '.duckdb'
                                          else quick_file_visibility(path, cache=False), TelemetryAnalyzer)))
+voice_coach.recognition_listener = overlay_controller.speech_captions.offer
 
 
 def session_log_extras(defer: bool = False):
@@ -4197,10 +4147,12 @@ async def load_analysis(request: AnalyzeRequest, *, update_current_analysis: boo
         return result
     except HTTPException:
         raise
+    except TelemetryFileChanged:
+        raise
     except PermissionError as exc:
         raise TelemetryFileBusy(path) from exc
-    except IBTFormatError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (IBTFormatError,LmuTelemetryFormatError,LmuTelemetryUnavailable):
+        raise
     except Exception as exc:
         logger.exception("Telemetry analysis failed")
         raise HTTPException(status_code=500, detail=f"텔레메트리 분석 실패: {exc}") from exc
@@ -4299,9 +4251,10 @@ def drill_fuel(result: dict[str, Any], filename: str, warm_laps: int = 2) -> Opt
     if target_lap is None or not used or path is None:
         return None
     telemetry = repository.load(path)
-    lap = next((item for item in telemetry.laps if item.lap_number == target_lap), None)
+    lap = _saved_lap_segment(telemetry, target_lap,
+                            (result.get('lap_selection') or {}).get('target_sample_range'), valid_only=True)
     fuel = telemetry.channels.get("FuelLevel")
-    if lap is None or fuel is None:
+    if lap is None or fuel is None or not 0 <= lap.start_idx <= lap.end_idx < len(fuel):
         return None
     start = float(fuel[lap.start_idx])
     if not math.isfinite(start) or start <= 0:

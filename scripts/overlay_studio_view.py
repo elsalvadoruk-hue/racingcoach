@@ -63,11 +63,16 @@ def draw_coaching(hud):
     selected = slots[0] if slots else None
     quiet = live and session == 'race' and config.get('quiet') and dashboard.get('quiet')
     card = hud.live_view.get('card') if live else None
+    raw_caption=hud.live_view.get('speech_caption') if live else None
+    caption_present=isinstance(raw_caption,dict) and hud.active_speech_caption(raw_caption) is not None
+    footer_present=bool(card or hud.live_view.get('control_recommendation') or caption_present) if live else False
     ticket = (session, selected, quiet, config.get('size'), config.get('detail'),
               json.dumps([items.get(key) for key in [selected, *slots[1:3]]], sort_keys=True),
               json.dumps(card, sort_keys=True), json.dumps(presentation.get('reference') if presentation else None, sort_keys=True),
-              (presentation or {}).get('state'), (presentation or {}).get('group_count'), hud.scale_x, hud.scale_y)
+              (presentation or {}).get('state'), (presentation or {}).get('group_count'),
+              footer_present,caption_present,hud.scale_x,hud.scale_y)
     if getattr(hud, 'coaching_ticket', None) == ticket:
+        hud.draw_footer_notice(card)
         return
     hud.coaching_ticket = ticket
     hud.canvas.delete('coach')
@@ -133,12 +138,12 @@ def draw_coaching(hud):
         source = 'Garage61 기준 랩' if reference.get('source') == 'GARAGE61' else '내 빠른 기준 랩'
         text(236, 48, source, 146, 11, 'muted', True)
         text(236, 65, f'{int(duration//60)}:{duration%60:06.3f}', 146, 23, 'accent', True, numeric=True)
-    if config.get('detail') != 'simple' and not (large and (card or hud.live_view.get('control_recommendation'))):
+    if config.get('detail') != 'simple' and not (large and footer_present):
         detail = item.get('detail') or ''
         if config.get('detail') == 'detailed' and item.get('stats'):
             detail = ' · '.join(' '.join(map(str, stat)) for stat in item['stats'])+' · '+detail
         text(8, 123 if large else 111, detail, 374, 11, 'muted')
-    if not quiet and not large and not card and not hud.live_view.get('control_recommendation'):
+    if not quiet and not large and not footer_present:
         for index, key in enumerate(slots[1:3]):
             item = items.get(key) or {'title': '표시 안 함' if key is None else '관측 자료 준비 중', 'metric': '—'}
             x = 8+index*190
@@ -149,9 +154,14 @@ def draw_coaching(hud):
 
 def draw_formation(hud, presentation, config):
     """A fixed grid header and lossless short pages, using actual native font metrics."""
+    card=hud.live_view.get('card') if hud.display_mode=='live' else None
+    raw_caption=hud.live_view.get('speech_caption') if hud.display_mode=='live' else None
+    caption_present=isinstance(raw_caption,dict) and hud.active_speech_caption(raw_caption) is not None
+    footer_present=bool(card or hud.live_view.get('control_recommendation') or caption_present)
     ticket = ('formation', json.dumps(presentation, sort_keys=True, ensure_ascii=False),
-              config.get('size'), hud.scale_x, hud.scale_y)
+              config.get('size'),footer_present,caption_present,hud.scale_x,hud.scale_y)
     if getattr(hud, 'coaching_ticket', None) == ticket:
+        hud.draw_footer_notice(card)
         return
     hud.coaching_ticket = ticket
     hud.canvas.delete('coach')
@@ -173,8 +183,9 @@ def draw_formation(hud, presentation, config):
     if not item:
         line('포메이션 · 현재 자료 확인 중', 32, 16, bold=True)
         line('출발 순위는 공식 입력이 확인되면 표시합니다.', 66)
-        line(grid.get('detail'), 125, 10, 'muted')
+        if not footer_present:line(grid.get('detail'), 125, 10, 'muted')
         hud.live_labels = {}
+        hud.draw_footer_notice(card)
         return
     line(item.get('group', '출발 준비') + ' · ' + item.get('title', '') + ' ' + item.get('page', ''), 27, 12, 'muted', True)
     text = str(item.get('text') or '')
@@ -200,8 +211,9 @@ def draw_formation(hud, presentation, config):
         hud.canvas.create_text(hud.x(8), hud.y(49) + index * font.metrics('linespace'), text=row,
                                font=font, fill=COLORS['text'], anchor='nw', tags=('coach',))
     line(item.get('detail'), 118, 10, 'muted')
-    line(grid.get('detail'), 135, 10, 'muted')
+    if not footer_present:line(grid.get('detail'), 135, 10, 'muted')
     hud.live_labels = {}
+    hud.draw_footer_notice(card)
 
 
 def sample_graph(goal, position, options):

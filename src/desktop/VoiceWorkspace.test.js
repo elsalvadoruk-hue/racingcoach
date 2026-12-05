@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { VoiceWorkspace } from './VoiceWorkspace';
 
 jest.mock('../components/SpotterPanel', () => () => <div>actual-spotter-panel</div>);
@@ -10,6 +10,16 @@ function runtime(available) {
   return { controls: { armed: false, speak: true, mode: 'measured', volume: 80 }, speech: { available, verified: false }, change: jest.fn(),
     host: { phase: 'idle', status: { connected: false }, spotter: {}, audioOutput: {}, wallPreferences: {} } };
 }
+
+test('failed playback stays visible and the recovery action uses the existing output test',()=>{
+ const fixture=runtime(false);
+ fixture.host.audioOutput.recoveryRequired=true;
+ fixture.host.testOutput=jest.fn();
+ render(<VoiceWorkspace runtime={fixture}/>);
+ expect(screen.getByRole('alert',{name:'음성 재생 복구 필요'})).toHaveTextContent('음성 재생이 정상적으로 시작되지 않았습니다');
+ fireEvent.click(screen.getByRole('button',{name:'출력 복구·테스트'}));
+ expect(fixture.host.testOutput).toHaveBeenCalledTimes(1);
+});
 
 test('without speech API the voice page hides microphone and AI modes while preserving the actual radio controls', () => {
   render(<VoiceWorkspace runtime={runtime(false)} />);
@@ -23,4 +33,22 @@ test('configured voice exposes the real microphone and push-to-talk controls wit
   expect(screen.getByRole('button', { name: '마이크 준비' })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: '녹음 시작' })).toBeDisabled();
   expect(screen.getByRole('radio', { name: 'AI 원인 분석' })).toBeInTheDocument();
+});
+
+test('radio-page mapping button sits between speech recognition and radio settings and works while speech is off',async()=>{
+ const fixture=runtime(false);
+ fixture.host.localRadio={enabled:false,phase:'idle',setSettingsOpen:jest.fn(),prepare:jest.fn()};
+ global.fetch=jest.fn(async url=>({ok:true,json:async()=>url.includes('/mappings/history')
+  ?{notes:[],stats:{unresolved:0,resolved_by_mapping:0,revision:0},next_cursor:null}:{revision:0,mappings:[]}}));
+ const view=render(<VoiceWorkspace runtime={fixture}/>);
+ const speech=screen.getByRole('button',{name:'음성 인식',exact:true});
+ const mapping=screen.getByRole('button',{name:'단어 매핑',exact:true});
+ expect(speech.nextElementSibling).toBe(mapping);
+ expect(mapping.nextElementSibling).toBe(screen.getByRole('button',{name:'무전 버튼 설정',exact:true}));
+ fireEvent.click(mapping);
+ expect(await screen.findByRole('dialog',{name:'단어 매핑'})).toBeInTheDocument();
+ await waitFor(()=>expect(screen.getByText('등록한 매핑 0개')).toBeInTheDocument());
+ expect(fixture.host.localRadio.prepare).not.toHaveBeenCalled();
+ expect(fixture.host.localRadio.setSettingsOpen).not.toHaveBeenCalled();
+ view.unmount();delete global.fetch;
 });

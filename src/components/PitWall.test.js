@@ -140,7 +140,7 @@ test('questions default to measured answers and only explicit AI selection reque
   let expectedCount = 0;
   for (const [mode, label, reply] of [['measured', '측정값 답변', true], ['ai', 'AI 원인 분석', true], ['measured', '메모만 기록', false]]) {
     fireEvent.click(screen.getByRole('button', { name: label, exact: true }));
-    fireEvent.change(screen.getByLabelText('텍스트로 질문하거나 느낌 남기기'), { target: { value: '방금 코너 어땠어?' } });
+    fireEvent.change(screen.getByRole('textbox', { name: '텍스트로 질문하거나 느낌 남기기', exact: true }), { target: { value: '방금 코너 어땠어?' } });
     fireEvent.click(screen.getByRole('button', { name: '기록 보내기' }));
     expectedCount += 1;
     await waitFor(() => expect(fetched.filter((r) => r.url.endsWith('/utterances'))).toHaveLength(expectedCount));

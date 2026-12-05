@@ -335,6 +335,14 @@ export default function useAudioOutput() {
       return false;
     }
     stop('preempted'); setMessage('');
+    if (outputTest && recovery.current.needed) {
+      // A user gesture can reopen the output context. Retain the chosen device,
+      // speed and volume; a resolved play() promise alone cannot confirm recovery.
+      radioEffect.recover();
+      health.current.plainUntil = Infinity;
+      health.current.blobUntil = Infinity;
+      setFailureMessage('출력 연결을 다시 준비했습니다. 테스트 소리의 재생 진행을 확인해 주세요.');
+    }
     setTestMessage(outputTest ? '테스트 소리의 재생 진행을 확인하고 있습니다.' : '');
     const plain = Date.now() < health.current.plainUntil;
     const useBlob = Date.now() < health.current.blobUntil;
@@ -424,7 +432,10 @@ export default function useAudioOutput() {
         ? '음성 재생을 시작하지 못했습니다. 다음 안내에서 다시 시도합니다.'
         : '음성 재생 시작이 연속 실패했습니다. 임시로 효과 없이 다시 시도합니다. 계속 조용하면 “테스트 소리”를 누르거나 앱을 다시 실행하세요.');
       if (health.current.failures >= 2 && Date.now() - health.current.recoveredAt >= 30000) {
-        health.current.recoveredAt = Date.now(); health.current.plainUntil = Date.now() + 30000;
+        health.current.recoveredAt = Date.now();
+        // Do not oscillate back to the failed route after thirty seconds when
+        // every intervening call was still silent. Real media progress ends it.
+        health.current.plainUntil = Infinity; health.current.blobUntil = Infinity;
         // finish/stop first: an old player must not close a new owner's route.
         return true;
       }
@@ -471,14 +482,16 @@ export default function useAudioOutput() {
       return true;
     };
     const progress = part => {
-      if (part === current) { health.current.failures = 0; setFailureMessage(''); }
       partStarted = true;
       if (part === current) { began = true; clearTimeout(deadlineTimer); }
       lastProgress = Date.now(); lastPosition = Number(part.currentTime) || 0;
     };
     const confirmedProgress = () => {
-      if (!recovery.current.needed || (outputTest && !(current.currentTime > .01 || lastPosition > .01))) return;
+      if (!recovery.current.needed || !(activePart.currentTime > .01 || lastPosition > .01)) return;
       recovery.current.needed = false; recovery.current.generation += 1;
+      health.current.failures = 0;
+      health.current.plainUntil = 0; health.current.blobUntil = 0;
+      setFailureMessage('');
       recovery.current.serial += 1;
       // Keep a finished comparison with its original attempt ID so the next
       // status can persist it even when native playback has just recovered.
@@ -584,7 +597,7 @@ export default function useAudioOutput() {
       part.onloadedmetadata = () => { part._metadataReceived = true; metadataReady?.(); };
       part.onloadeddata = () => { part._dataReceived = true; };
       part.oncanplay = () => { part._canPlay = true; };
-      part.onended = () => follow(part);
+      part.onended = () => { if (active(part)) confirmedProgress(); follow(part); };
       part.onerror = () => {
         // Failing after it was heard is the output going away under it (a device taken or reset), not the clip:
         // the call is said again from the start once the radio is free.
@@ -672,7 +685,8 @@ export default function useAudioOutput() {
       if (recover && !player.current) radioEffect.recover();
     }
   }, [supported, stop]);
-  return { playbackConfirmed, applied: { ...appliedPlayback, outputId: appliedOutput }, outputId, devices, supported, standby: !host,
+  return { playbackConfirmed, recoveryRequired: host && recovery.current.needed,
+    applied: { ...appliedPlayback, outputId: appliedOutput }, outputId, devices, supported, standby: !host,
     message: host ? testMessage || failureMessage || message : STANDBY_MESSAGE, testMessage: host ? testMessage : '', refresh, refreshing, changeOutput, play, preparePitEntry, stop, stopNormal,
     setPriorityGate, cancelPriority, isPriorityBlocked, audioBusy, canStartLap, isPlaying, recoveryGeneration,
     volume: playback.volume, muted: playback.muted, changeVolume, toggleMute, rate: playback.rate, changeRate,

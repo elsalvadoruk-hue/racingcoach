@@ -31,6 +31,11 @@ def speech_seconds(text):
 HOLD_DEFAULT_S = 1.
 
 
+def workload_ahead(sample, brief=False):
+    # Old producers lack the brief field; an explicit None means not learned.
+    return sample.get('brief_workload_in_s', sample.get('workload_in_s')) if brief else sample.get('workload_in_s')
+
+
 def speech_ok(sample, brief=False):
     """May a call START now? The driver's hold: not while braking or steering, and not
     within his chosen seconds before it. A call that has started is never cut for this.
@@ -41,7 +46,7 @@ def speech_ok(sample, brief=False):
         return True
     if not quiet_window(sample, brief):
         return False
-    ahead = sample.get('workload_in_s')
+    ahead = workload_ahead(sample, brief)
     return type(ahead) not in (int, float) or ahead > lead
 
 
@@ -62,9 +67,9 @@ def report_speech_budget(report):
     return round(speech_seconds(report.get('spoken_text') or report['text']) + .5, 3)
 
 
-def information_fits(sample, required):
+def information_fits(sample, required, brief=False):
     """Reserve the whole sentence when the driver has a learned braking point ahead."""
-    lead = sample.get('workload_in_s')
+    lead = workload_ahead(sample, brief)
     hold = sample.get('speech_hold_s')
     return (required is None or sample.get('on_pit_road') is True
             or type(lead) not in (float, int) or not math.isfinite(lead)
@@ -117,41 +122,43 @@ class TrackSpeechWindows:
                 self.clean = False
             if lap == p['lap_number'] and 0 < dt <= .5 and 0 < delta < .05:
                 self.rates.append(delta / dt)
-                low = (quiet_window(p) and quiet_window(sample)
-                       and p.get('car_left_right') not in (2, 3, 4, 5, 6)
-                       and sample.get('car_left_right') not in (2, 3, 4, 5, 6))
+                clear = (p.get('car_left_right') not in (2, 3, 4, 5, 6)
+                         and sample.get('car_left_right') not in (2, 3, 4, 5, 6))
+                low = clear and quiet_window(p) and quiet_window(sample)
+                brief_low = clear and quiet_window(p, brief=True) and quiet_window(sample, brief=True)
                 first, last = int(p['distance_pct'] * self.BINS), int(pct * self.BINS)
                 for cell in range(first, min(last, self.BINS - 1) + 1):
                     fraction = max(0., min(pct, (cell + 1) / self.BINS) - max(p['distance_pct'], cell / self.BINS)) / delta
-                    total, quiet = self.cells.get(cell, (0., 0.))
-                    self.cells[cell] = (total + dt * fraction, quiet + dt * fraction * low)
+                    total, quiet, brief_quiet = self.cells.get(cell, (0., 0., 0.))
+                    self.cells[cell] = (total + dt * fraction, quiet + dt * fraction * low,
+                                        brief_quiet + dt * fraction * brief_low)
         self.previous = dict(sample)
 
     def view(self, sample):
         # 'corner_in_s': seconds to the next braking or turning, whoever is beside us (the spotter's
         # "계속 왼쪽" is worth saying just before it). The other two also count a car alongside as busy.
-        result = {'speech_window_s': None, 'workload_in_s': None, 'corner_in_s': None, 'speech_learned_laps': len(self.laps)}
+        result = {'speech_window_s': None, 'workload_in_s': None, 'brief_workload_in_s': None,
+                  'corner_in_s': None, 'speech_learned_laps': len(self.laps)}
         if sample.get('on_pit_road') is True or (type(sample.get('speed_mps')) in (float, int) and sample['speed_mps'] < 2):
             return result
         pct = sample.get('distance_pct')
         if len(self.laps) < 2 or type(pct) not in (float, int) or not 0 <= pct < 1:
             return result
-        if not quiet_window(sample):
-            return {**result, 'speech_window_s': 0., 'workload_in_s': 0., 'corner_in_s': 0.}
-        seconds = self._quiet_ahead(pct)
+        seconds = self._quiet_ahead(pct) if quiet_window(sample) else 0.
+        brief_seconds = self._quiet_ahead(pct, brief=True) if quiet_window(sample, brief=True) else 0.
         if sample.get('car_left_right') in (2, 3, 4, 5, 6):
-            return {**result, 'speech_window_s': 0., 'workload_in_s': 0., 'corner_in_s': round(seconds, 2)}
+            return {**result, 'speech_window_s': 0., 'workload_in_s': 0., 'brief_workload_in_s': 0., 'corner_in_s': round(seconds, 2)}
         # 'speech_window_s' keeps its safety margin for the display; the hold uses the plain estimate.
         return {**result, 'speech_window_s': round(max(0., seconds * .8 - 1.), 2), 'workload_in_s': round(seconds, 2),
-                'corner_in_s': round(seconds, 2)}
+                'brief_workload_in_s': round(brief_seconds, 2), 'corner_in_s': round(seconds, 2)}
 
-    def _quiet_ahead(self, pct):
+    def _quiet_ahead(self, pct, brief=False):
         """Seconds of learned low-workload road ahead of this point, at most 30."""
         first, seconds, distance = int(pct * self.BINS), 0., 0.
         for offset in range(self.BINS):
             cell = (first + offset) % self.BINS
             observations = [lap.get(cell) for lap in self.laps]
-            if any(v is None or v[0] <= 0 or v[1] / v[0] < .95 for v in observations):
+            if any(v is None or v[0] <= 0 or v[2 if brief and len(v) > 2 else 1] / v[0] < .95 for v in observations):
                 break
             duration = min(v[0] for v in observations)
             if offset == 0:

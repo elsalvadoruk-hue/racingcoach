@@ -37,6 +37,8 @@ def bundle(task, result=None):
     return {'version': 1, 'plans': plans, 'reference': {
         'source': 'GARAGE61' if garage else 'PERSONAL', 'file': task.get('source_file'),
         'target_lap': comparison.get('target_lap'), 'lap': comparison.get('reference_lap'),
+        'target_sample_range': deepcopy((result.get('lap_selection') or {}).get('target_sample_range')),
+        'reference_sample_range': deepcopy((result.get('lap_selection') or {}).get('reference_sample_range')),
         'files': external.get('selected_files') or [],
         'label': (aggregate.get('reference_label') or 'Garage61 과제 기준') if garage else (
             f"내 기준 랩 {comparison['reference_lap']}" if comparison.get('reference_lap') is not None else '내 기준 랩'),

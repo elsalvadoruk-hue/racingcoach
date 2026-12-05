@@ -94,6 +94,7 @@ function ConsentContents({ auto }) {
         <div><dt className="font-semibold">타이어 측정 기록</dt><dd>타이어 표시 또는 음성을 켜고 수집한 해당 주행의 압력·온도·색 판정·기온/노면 온도·인식 실패 진단·판단 범위·랩/스틴트 요약을 포함합니다. 제공되는 냉간 설정값은 출처와 실제 장착 미확인을 구분합니다. 화면 이미지·인식 문자열은 보내지 않습니다. 크기 한도에 따라 실제 앞/뒤 구간으로 줄이거나 제외하고 누락량을 표시합니다.</dd></div>
         <div><dt className="font-semibold">남는 용량에 함께 보내는 것 · 코너 거동 측정값</dt><dd>주변 차 기록이 없는 파일에는 같은 코너의 여러 유효 랩(최소 4개, 최대 8개)에서 기록된 시각·랩 위치·속도·핸들·브레이크·스로틀·회전율·횡가속도·종가속도·ABS 개입을 일부 넣습니다. 표시가 없는 구간도 포함하며, 기록 간격과 결측을 보존합니다. 기본 기록과 측정값 요약을 유지하고 전체 압축 파일이 1.4MB 이하일 때만 추가합니다. 공간이 부족하면 코너 묶음을 생략합니다.</dd></div>
         <div><dt className="font-semibold">로컬 음성 인식 개선 기록 · 사용 시 필수</dt><dd>인식률 개선을 위해 한동안 로컬 음성 인식 기록을 받습니다. 새 동의 후 로컬 음성 인식으로 말한 문장, 보정 내용과 근거, 연결한 질문과 답변, 모델·처리 시간·실패 이유·피트 명령 결과를 보냅니다. 인식 테스트와 차량 미연결 질문도 포함합니다. 최대 100건씩 별도 파일로, 기록 후 1분 이상 지난 항목을 앱 실행 중 보냅니다. 음성과 장치 이름·ID는 제외합니다. 자동 전송을 끄면 로컬 음성 인식도 중지합니다.</dd></div>
+        <div><dt className="font-semibold">함께 보내는 것 · 개인 단어 매핑</dt><dd>등록한 틀린 표현·올바른 표현·확인 문장·적용 게임을 보냅니다. 기존 등록분도 포함하고, 등록·수정 뒤 다음 실제 주행을 마친 다음 기존 종료 대기 시간에 맞춰 한 번 보냅니다. 삭제는 다음 전송의 최신 목록에 반영합니다. 안내가 없던 주행도 실제 주행이 확인되면 매핑을 보낼 수 있습니다. 많은 매핑은 나눠 보내며 전송 실패 시 보낸 것으로 처리하지 않습니다.</dd></div>
         <div><dt className="font-semibold">보내지 않는 것</dt><dd>내 이름과 다른 드라이버 이름(“Driver 번호”로 바뀜), 레이팅, 세션 번호, Google 마이크 질문과 답변, 녹음 원음과 답변 음성, 장치 이름·ID, 주행 파일(IBT·DuckDB) 원본, 셋업 파일 이름, Google 키, Garage61 토큰, PC의 폴더 경로.</dd></div>
         <div><dt className="font-semibold">언제</dt><dd>이 설정을 켠 뒤 시작한 주행만, 마지막 기록 뒤 10분 이상 지나고 현재 세션이 아닐 때 주행 하나당 한 번 보냅니다. 앱을 바로 닫았다면 다음 실행 때 확인합니다. 내 주행 측정값은 계산에 시간이 걸려 차에서 내린 뒤에 만들어 보냅니다. 2분 미만이나 안내 10건 미만은 보내지 않지만, 실제 주행이 확인된 포장 오벌은 2분 이상이면 안내가 없어도 보냅니다.</dd></div>
         <div><dt className="font-semibold">어디로, 어떻게</dt><dd>암호화된 연결(HTTPS)로 Google Apps Script를 거쳐 앱 제작자의 Google Drive에 저장됩니다. Google의 국내외 데이터센터에 보관될 수 있고, Google이 저장할 때 암호화합니다.</dd></div>
@@ -131,6 +132,8 @@ export default function SessionLogAutoSend({ apiBase, visible = true }) {
     {state.enabled && <p role="status" className="mt-2 text-sm text-foreground">
       켜짐 · {when(state.consented_at)}부터의 주행을 보냅니다 · 보낸 주행 {state.sent}개</p>}
     {state.speech?.records > 0 && <p role="status">로컬 음성 인식 기록 {state.speech.records}건 전송 · {when(state.speech.sent_at)}</p>}
+    {state.mappings?.sent_at && <p role="status">개인 단어 매핑 로그 전송 · {when(state.mappings.sent_at)}</p>}
+    {state.mappings?.error && <p role="alert">단어 매핑 로그: {state.mappings.error}{state.mappings.failures>=3?' · 연결을 확인한 뒤 로그 보내기를 껐다 켜면 다시 시도합니다.':' · 잠시 후 다시 시도합니다.'}</p>}
     {state.speech?.error && <p role="alert">음성 인식 로그: {state.speech.error}{state.speech.failures>=3?' · 3회 실패했습니다. 연결을 확인한 뒤 로그 보내기를 껐다 켜면 다시 시도합니다.':' · 잠시 후 다시 시도합니다.'}</p>}
     {state.enabled && state.recent?.length > 0 && <ul className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
       {state.recent.slice(0, 5).map(run => <li key={run.run_id}>

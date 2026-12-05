@@ -10,6 +10,57 @@ logger=logging.getLogger('iRacingLive')
 
 
 class LiveViews:
+    def _slip_safety_context(self, run_id, game, *, now=None):
+        """Combine frontend observation with current server queues under live.lock."""
+        now = self.clock() if now is None else now
+        result = self.slip_safety.context(run_id, game, now=now)
+        reasons = list(result.get('unknown_reasons', ()))
+        try:
+            radio = self.radio
+            if radio.run_id != run_id or radio.last_sample is None or not 0 <= now-radio.last_sample < .5:
+                raise ValueError('radio observation unavailable')
+            pending = tuple(radio.pending)
+            if len(pending) > 64:
+                raise ValueError('radio queue observation limit')
+            valid_pending = [event for event in pending if radio.valid(event, now)]
+            radio_idle = not valid_pending
+            # A driving cue must not cancel itself while waiting for its
+            # prepared clip. Keep this separate from HUD's no-radio veto.
+            condition = valid_pending[0].get('condition') if len(valid_pending) == 1 else None
+            for kind,key in (('driving_learning','sole_driving_token'),
+                             ('driving_result','sole_driving_result_token')):
+                result[key] = (condition[1] if isinstance(condition,(tuple,list))
+                    and len(condition) == 2 and condition[0] == kind
+                    and isinstance(condition[1],str) and 0 < len(condition[1]) <= 96 else None)
+            if not radio_idle: reasons.append('SERVER_RADIO_PENDING')
+        except Exception:
+            radio_idle = False
+            result['sole_driving_token'] = None
+            result['sole_driving_result_token'] = None
+            reasons.append('SERVER_RADIO_UNKNOWN')
+        try:
+            server = self.slip_server_idle(run_id, game)
+            if not isinstance(server, dict): raise ValueError('server observation unavailable')
+        except Exception:
+            server = {}
+        for key in ('no_question','no_radio','no_urgent'):
+            observed = server.get(key)
+            practical_idle = (observed is True
+                and not result.get('practical_frontend_'+key+'_busy', False))
+            result['practical_'+key] = practical_idle and (key == 'no_question' or radio_idle)
+            if key in ('no_radio','no_urgent'):
+                result['practical_'+key+'_without_pending'] = practical_idle
+            if observed is not True:
+                reasons.append('SERVER_' + key.upper() + ('_BUSY' if observed is False else '_UNKNOWN'))
+            idle_without_pending = result.get(key) is True and observed is True
+            if key in ('no_radio','no_urgent'):
+                result[key+'_without_pending'] = idle_without_pending
+            result[key] = idle_without_pending and (key == 'no_question' or radio_idle)
+            if not result[key] and key.upper() not in reasons: reasons.append(key.upper())
+        result['unknown_reasons'] = list(dict.fromkeys(reasons))
+        result['reason_codes'] = list(result['unknown_reasons'])
+        return result
+
     def _controls_view(self):
         view = self.controls.view()
         view['advice'] = [a for a in view['advice'] if self.radio.control_available(a.get('control'))]
@@ -65,6 +116,11 @@ class LiveViews:
             practice = self.practice.view(latest, self.drill, self.run_id) if panel['kind'] in ('PRACTICE', 'LIVE') else None
             zones = getattr(self.corners, 'definitions', [])
             summary = {'connected': True, 'run_id': self.run_id, 'identity': dict(self.identity),
+                       '_observed_at': latest['wall_time'],
+                       '_slip_safety': self._slip_safety_context(self.run_id,self.game,now=now),
+                       '_slip_generation': self.driving_learning.slip_shadow.generation,
+                       '_slip_publication': self.driving_learning.slip_shadow.publication,
+                       '_slip_invalidated': self.driving_learning.slip_shadow.invalidation_context(),
                        'race_result': self.race_result.view(), 'practice': practice, 'session': panel,
                        '_corner_count': len(zones), 'track_length_m': self.radio.metadata.get('track_length_m'),
                        'snapshot': {key: latest.get(key) for key in keys}}
@@ -153,6 +209,8 @@ class LiveViews:
                     'wheel_observation': wheel_view(latest, self.game),
                     'corner_coach': self.corners.view(),
                     'driving_learning': self.driving_learning.view(),
+                    'slip_shadow': self.driving_learning.slip_shadow.view(),
+                    **self.driving_learning.slip_shadow.question_context(),
                     'controls': self._controls_view(),
                     'control_recommendation': self.corner_controls.view() or self.control_recommendations.view(),
                     'setup_controls': self.setup_advisor.view(latest),

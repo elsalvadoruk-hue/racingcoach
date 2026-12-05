@@ -4,8 +4,11 @@ Each tuple is (role, default wording, short wording). Wording is part of the
 RadioAudioCache.path key and must remain identical to the approved recordings.
 No runtime dependency on the review scripts in output/ is needed.
 """
+import re
 
 STYLES = ('default', 'short')
+# Exact user-approved 2026-12-05 wording; one take shared by both styles.
+UNAVAILABLE = ('coach', '아직 데이터가 부족함.')
 LINES = {
     'remaining': ('strategy', '경기 남은 시간 말씀이신가요?', '경기 남은 시간이요?'),
     'gap': ('strategy', '앞차 간격 말씀이신가요?', '앞차 간격이요?'),
@@ -50,6 +53,39 @@ def style_for(packs, role, *, detail='default'):
 def select(role, text, packs=None, *, detail='default'):
     key = BY_WORDING.get((role, text))
     return wording(key, style_for(packs, role, detail=detail)) if key else (role, text)
+
+
+def feedback_prompt(text, reason):
+    """A rejected spoken question gets feedback; explicit quiet requests do not."""
+    compact = re.sub(r'[^가-힣a-z0-9]', '', (text or '').lower())
+    if re.search(r'알려주지|말하지|말해주지|읽어주지|안내하지|대답하지|응답하지|재생하지|'
+                 r'안(?:알려|말해|설명해|답해|궁금|듣고싶|알고싶)|궁금하지않|'
+                 r'(?:듣고|알고)싶지않|그만|됐어|(?:음성|무전|안내)(?:을|를)?꺼', compact):
+        return ''
+    if reason in ('unsupported', 'ambiguous', 'unsupported_game') and len(compact) >= 2:
+        return wording('rejected', 'short')[1]
+    return ''
+
+
+def read_prompt(buttons, text):
+    """Prepared prompts respect a private role selection, including missing clips."""
+    packs = getattr(buttons.coach, 'custom_packs', None)
+    selected = packs.selections.get('strategy') if packs else None
+    if selected and not packs.is_builtin(selected) and not packs.has('strategy', text):
+        raise FileNotFoundError('선택한 음성 팩에 질문 확인 안내가 없습니다.')
+    return buttons.read_clip('question_dialogue', 'strategy', text)
+
+
+def require_unavailable_selection(packs):
+    role, text = UNAVAILABLE
+    selected = packs.selections.get(role) if packs else None
+    if selected and not packs.is_builtin(selected) and not packs.has(role, text):
+        raise FileNotFoundError('선택한 음성 팩에 데이터 부족 안내가 없습니다.')
+
+
+def read_unavailable(buttons):
+    require_unavailable_selection(getattr(buttons.coach, 'custom_packs', None))
+    return buttons.read_clip('question_unavailable', *UNAVAILABLE)
 
 
 def fixed_catalog():

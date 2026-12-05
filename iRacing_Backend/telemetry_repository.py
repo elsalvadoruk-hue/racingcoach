@@ -10,6 +10,12 @@ from telemetry_types import ParsedTelemetry, ExternalReferenceLap
 from ibt_reader import TelemetryFileBusy
 
 
+class TelemetryFileChanged(ValueError):
+    def __init__(self,path):
+        self.path=Path(path)
+        super().__init__('주행 파일이 읽는 동안 변경되었습니다. 기록을 마친 뒤 다시 열어 주세요.')
+
+
 def _load_once(repository, path, signature):
     """Coalesce one file version without holding the cache lock during parsing."""
     with repository._lock:
@@ -26,7 +32,7 @@ def _load_once(repository, path, signature):
     try:
         parsed = repository.reader_factory(path).parse()
         if file_signature(path) != signature or getattr(parsed, 'signature', signature) != signature:
-            raise ValueError('주행 파일이 읽는 동안 변경되었습니다. 기록을 마친 뒤 다시 열어 주세요.')
+            raise TelemetryFileChanged(path)
         with repository._lock:
             repository._cache[signature] = parsed
             repository._cache.move_to_end(signature)

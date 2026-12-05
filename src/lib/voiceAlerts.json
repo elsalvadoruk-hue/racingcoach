@@ -593,7 +593,7 @@
         {
           "id": "learned_technique",
           "label": "개인 제동·가속 학습",
-          "description": "비슷한 조건의 독립 통과에서 반복 이득을 확인한 제동·가속 방식",
+          "description": "개인 조작 학습과 슬립·구간 시간 비교로 다음에 시도할 제동·진입 조작 한 가지",
           "example": "다음 코너, 브레이크를 조금 일찍 풀어 보세요.",
           "keys": ["learned_technique"],
           "games": ["iracing"],

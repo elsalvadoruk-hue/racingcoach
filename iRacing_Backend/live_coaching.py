@@ -41,7 +41,7 @@ class LiveCoaching:
             superseded = self._coach_driving(identity,sample,context,now)
             self.radio.corner_revision = self.corners.revision
             pending = self.corners.focus
-            if pending and superseded is True:
+            if pending and (superseded is True or self.driving_learning.corner_conflicts(pending.get('id'),pending.get('cause'),now)):
                 pending['announced'] = True
             if pending is None:
                 self._corner_call = (None, None)
@@ -56,7 +56,8 @@ class LiveCoaching:
                                               [call_seconds(text) for text in texts])
                 if focus:
                     self.radio.emit('corner_focus', now, focus['text'], role='coach', ttl=CALL_EARLY_S, cooldown=20, group='corner_focus',
-                                    condition=('corner_ahead', (focus['until_pct'], focus['margin_pct'], self.corners.revision)), speech_text=texts[focus['fits']])
+                                    condition=('corner_ahead', (focus['until_pct'], focus['margin_pct'], self.corners.revision,
+                                                               pending.get('id'),pending.get('cause'))), speech_text=texts[focus['fits']])
             self.controls.ingest(sample)
             corner_controls = self.corner_controls
             car = identity.get('car_path') if identity.get('game')=='iracing' else None
@@ -154,7 +155,8 @@ class LiveCoaching:
                             service.result_queued(event, result['token'], now)
                     return True
                 phrases = {action: choices[int(sample.get('lap_number') or 0)%3] for action,choices in VARIANTS.items()}
-                suggestion = service.choose(now,phrases)
+                suggestion = service.choose(now,phrases,audio_ready=self.driving_audio_ready,
+                    audio_seconds=lambda text:getattr(self.radio,'prepared_seconds',lambda *_:None)('coach',text,text))
                 if suggestion:
                     category = 'chain' if suggestion['kind']=='chain' else 'impact' if suggestion['action']=='impact_less' else 'technique'
                     key = 'learned_'+category
@@ -166,6 +168,8 @@ class LiveCoaching:
                         event = next((e for e in self.radio.pending if e['serial']>before and e['key']==key),None)
                         if event:
                             event['prepared_only']=True
+                            if suggestion.get('_slip_practical'):
+                                event['speech_required_s']=suggestion['_prepared_seconds']+.5
                             service.queued(event, suggestion['token'])
             # Once a confirmed task is selected, wait for its corner instead of
             # issuing a second, unrelated old-style focus earlier in the lap.

@@ -487,6 +487,8 @@ def read_extras(data):
     parts = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = set(archive.namelist())
+        if 'speech-mappings.json' in names:
+            parts['speech_mappings'] = json.loads(archive.read('speech-mappings.json'))
         if 'session-health.json' in names:
             parts['session_health'] = json.loads(archive.read('session-health.json'))
         if 'banter-shadow.json' in names:

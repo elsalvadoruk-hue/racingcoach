@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
-from time import monotonic
+from time import monotonic, time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -21,6 +21,8 @@ from overlay_cards import SessionCards
 from overlay_studio import StudioStore, CoachingDashboard, normalize, session_id
 from overlay_presentation import CoachingPresentation
 from overlay_preview import OverlayPreview
+from slip_hud_bridge import SlipHudBridge
+from speech_feedback import RecognitionCaption
 
 ROOT = Path(__file__).resolve().parents[1]
 # The SDK reader produces live samples at 30 Hz.  Keeping the HUD transport at
@@ -82,7 +84,13 @@ class OverlayController:
         self.preview_session = 'practice'
         self.monitor_summary = None
         self.monitor_provider = None
+        # In-process callback only. Runtime owns the live instance and its lock.
+        self.slip_reference_observer = None
         self.display_baseline = None
+        # LiveViews sample and safety observations use the live wall clock.
+        # The native receiver applies its own monotonic receipt-time TTL.
+        self.slip = SlipHudBridge(clock=time, practical=True)
+        self.speech_captions = RecognitionCaption()
 
     def _target(self, identity):
         game = identity.get('game') or ('iracing' if car_key(identity) else self.selected_game)
@@ -98,6 +106,7 @@ class OverlayController:
             old_game = (self.settings_target or ('iracing', None))[0]
             self.settings_target = target
             self.cards.reset()
+            self.slip.reset()
             self.studio = None
             self.dashboard.reset()
             self.presentation.reset()
@@ -127,6 +136,65 @@ class OverlayController:
         path = settings_path(legacy.parent, game, key)
         return PreferencesStore(path, [settings_path(legacy.parent, game), legacy])
 
+    def slip_capabilities(self, latest=None):
+        """Describe installed capabilities, not inferred drive success or permission.
+
+        The production bridge has no validation issuer. More laps or saved
+        preferences alone cannot install one. A private validation supplied by
+        an integration is still subject to the existing pass and safety gates.
+        This view neither evaluates history nor changes any validation state.
+        """
+        latest = self.latest if latest is None else latest
+        game = (self.settings_target or (self.selected_game, None))[0]
+        config = self.content().get('slip')
+        preferences = config if isinstance(config, dict) else {}
+        if getattr(self.slip, 'practical', False):
+            supported = game == 'iracing'
+            connected = latest.get('connected') is True
+            state = 'observing' if connected else 'waiting_connection'
+            reasons = [] if connected else ['LIVE_SOURCE_WAITING']
+            corner_count = (len(latest['corner_zones']) if isinstance(latest.get('corner_zones'),list)
+                            else latest.get('_corner_count'))
+            if connected and corner_count == 0:
+                state, reasons = 'waiting_corners', ['CORNER_DEFINITIONS_WAITING']
+            if not supported:
+                state, reasons = 'unsupported', ['SOURCE_UNSUPPORTED_FOR_COMPARISON_HUD']
+            return dict(schema_version=2, game=game, capability='estimated_observation',
+                comparison=dict(state=state, activation_path='normal_driving',
+                    driving_alone_can_enable=supported, runtime_validation_present=False,
+                    reason_codes=list(reasons)),
+                **{kind:dict(selected=preferences.get(kind) is True,
+                    state=state if preferences.get(kind) is True else 'off',
+                    reason_codes=list(reasons) if preferences.get(kind) is True else ['DISPLAY_PREFERENCE_OFF'])
+                    for kind in ('border','card')},
+                observation=dict(first_pass=True, provisional_prior_passes=1, range_prior_passes=3),
+                coaching=dict(state='observed_comparison', reason_codes=[]))
+        validation = self.slip.validation
+        present = self.slip.live_enabled
+        scope_matches = (game == 'iracing' and validation.run_id == latest.get('run_id')) if present else None
+        reasons = []
+        if game != 'iracing':
+            reasons.append('SOURCE_UNSUPPORTED_FOR_COMPARISON_HUD')
+        if not present:
+            reasons.extend(('LIVE_VALIDATION_REQUIRED', 'RUNTIME_VALIDATION_ACTIVATION_NOT_IMPLEMENTED'))
+        elif not scope_matches:
+            reasons.append('LIVE_VALIDATION_SCOPE_MISMATCH')
+        state = 'blocked' if reasons else 'validation_present'
+        if not reasons:
+            reasons.append('PASS_AND_SAFETY_CHECKS_REQUIRED')
+        comparison = dict(state=state, runtime_validation_present=present,
+                          validation_scope_matches=scope_matches,
+                          activation_path='in_process_validation' if present else 'not_implemented',
+                          driving_alone_can_enable=False, reason_codes=reasons)
+        modes = {}
+        for kind in ('border', 'card'):
+            selected = preferences.get(kind) is True
+            modes[kind] = dict(selected=selected, state=state if selected else 'off',
+                               reason_codes=list(reasons) if selected else ['DISPLAY_PREFERENCE_OFF', *reasons])
+        return dict(schema_version=1, game=game,
+                    preview=dict(available=True), comparison=comparison, **modes,
+                    coaching=dict(state='not_observed', reason_codes=['COACHING_VALIDATION_NOT_OBSERVED']))
+
     def status(self, *, refresh=False):
         latest = self.latest
         if refresh and self.monitor_summary is not None and not self.suspended and '_history' not in latest:
@@ -155,6 +223,10 @@ class OverlayController:
                     "studio": self.content(), "preview_session": self.preview_session,
                     "diagnostics_version": 1,
                     "automatic_version": 1,
+                    "slip_preview_version": 1,
+                    "slip_live_enabled": self.slip.live_enabled,
+                    "slip_delivery": self.slip.status(),
+                    "slip_capabilities": self.slip_capabilities(latest),
                     "error": self.error or store.load_error}
 
     def studio_store(self):
@@ -249,9 +321,11 @@ class OverlayController:
     def start(self):
         with self.operation_lock:
             if self.suspended:
+                self.speech_captions.clear()
                 raise RuntimeError('현재 선택한 게임에서 오버레이를 여세요.')
             self._select_target(self.latest.get('identity') or {})
             self._start_child()
+            self.slip.reset()
             self.command('studio', {'config': self.content(), 'session': self.preview_session})
             self.command('display', {'mode': 'preview', 'visible': True})
             self.display_baseline = None
@@ -283,8 +357,10 @@ class OverlayController:
     def sync(self, view, *, full_view=None, report=True):
         with self.operation_lock:
             if self.suspended:
+                self.speech_captions.clear()
                 self.latest = {'connected': False, 'snapshot': None, 'points': []}
                 self.cards.reset()
+                self.slip.reset()
                 return self.status() if report else None
             self.latest = view
             running = self.process is not None and self.process.poll() is None
@@ -302,10 +378,13 @@ class OverlayController:
                 self.reference.observe(view, self.enabled() and preparing(view) and not self.preview)
             if self.preview:
                 self.cards.reset()
+                self.slip.reset()
+                self.speech_captions.clear()
                 return self.status() if report else None
             if show:
                 if self.reference:
                     view = self.reference.enrich(view)
+                view = self._slip_reference_view(view)
                 card = self.cards.select(view)
                 dashboard = self.dashboard.build(view)
                 selected_session = dashboard['session'] if config['auto'] else config['manual_session']
@@ -323,8 +402,10 @@ class OverlayController:
                                         'feedback': view.get('feedback'),
                                         'gear_comparison': view.get('gear_comparison'),
                                         'card': card,
+                                        'speech_caption': self.speech_captions.view(view),
                                         'race_result': view.get('race_result'),
                                         'control_recommendation': view.get('control_recommendation'),
+                                        'slip': self.slip.sync(dict(view, studio_session=selected_session), config.get('slip')),
                                         'comparison': view.get('comparison')}
                 scope = (view.get('run_id'), self.settings_target, config, selected_session,
                          (view.get('snapshot') or {}).get('on_pit_road'),
@@ -338,12 +419,39 @@ class OverlayController:
                     self.display_baseline = scope, packet
             else:
                 self.display_baseline = None
+                self.speech_captions.clear()
                 self.cards.reset()
                 self.dashboard.reset()
                 self.presentation.reset()
+                self.slip.sync({'connected': False}, {})
                 if running and self.current and self.current.get('visible'):
                     self.command('display', {'mode': 'live', 'visible': False})
             return self.status(refresh=bool(full_view)) if report else None
+
+    def _slip_reference_view(self, view):
+        """Refresh safety after reference enrichment; a failure only vetoes slip.
+
+        enrich has already released reference.condition. The callback may take
+        live.lock, but never acquires the reference or controller locks itself.
+        No HTTP/settings value installs this callback or enables validation.
+        """
+        observer = self.slip_reference_observer
+        if observer is None:
+            return view
+        try:
+            safety = observer(view)
+            if not isinstance(safety, dict):
+                raise ValueError('Invalid reference safety observation')
+        except Exception:
+            safety = dict(observed_at=None, source_fresh=False, reference_covered=False,
+                          reference_age_s=None, no_question=False, no_radio=False, no_urgent=False,
+                          unknown_reasons=['REFERENCE_OBSERVER_FAILED'], reason_codes=['REFERENCE_OBSERVER_FAILED'])
+        return {**view, '_slip_safety': safety}
+
+    def offer_slip_pass(self, row, history, **context):
+        """Internal producer entry only; no HTTP/replay/config activation path."""
+        with self.operation_lock:
+            return self.slip.offer_pass(row, history, **context)
 
     def set_suspended(self, enabled):
         """Pause this controller and close only its owned HUD, preserving preferences."""
@@ -415,6 +523,7 @@ class OverlayController:
 
     def stop(self):
         with self.operation_lock:
+            self.slip.reset()
             process = self.process
             if process is not None:
                 if process.poll() is None:
@@ -483,6 +592,13 @@ class PreviewAppearance(BaseModel):
     background_opacity: int = Field(85, ge=0, le=100)
 
 
+class SlipPreviewBody(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    kind: Literal['border', 'card'] = 'card'
+    comparison: Literal['above', 'within', 'below'] = 'above'
+    state: Literal['visible', 'busy', 'expired', 'missing', 'question', 'disconnected'] = 'visible'
+
+
 class StudioPreviewBody(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     config: dict
@@ -491,6 +607,7 @@ class StudioPreviewBody(BaseModel):
     availability: Literal['none','personal','g61'] = 'personal'
     appearance: PreviewAppearance = Field(default_factory=PreviewAppearance)
     pixel_ratio: float = Field(1., ge=.5, le=3)
+    slip_preview: SlipPreviewBody | None = None
 
 
 def routes(controller, prefix="/api/overlay"):
@@ -516,8 +633,13 @@ def routes(controller, prefix="/api/overlay"):
     @router.post('/studio/render')
     def studio_render(body: StudioPreviewBody, game: Literal['iracing','lmu'] = 'iracing'):
         normalized = normalize(body.config, game)
+        if 'slip' not in body.config:
+            normalized.pop('slip')
         if body.config != normalized:
             raise HTTPException(status_code=422,detail='미리보기 설정의 항목과 범위를 확인하세요.')
+        if 'slip' in body.config and (not isinstance(body.config['slip'], dict)
+                or any(type(v) is not bool for v in body.config['slip'].values())):
+            raise HTTPException(status_code=422, detail='슬립 표시 설정은 켜짐 또는 꺼짐이어야 합니다.')
         try:
             return preview.render({**body.model_dump(),'game':game})
         except RuntimeError as error:
@@ -528,8 +650,13 @@ def routes(controller, prefix="/api/overlay"):
         normalized = normalize(body.config, game)
         if 'selected' not in body.config:
             normalized.pop('selected')  # Older screens can still save their four-item layout.
+        if 'slip' not in body.config:
+            normalized.pop('slip')
         if body.config != normalized:
             raise HTTPException(status_code=422, detail='표시 설정의 항목과 범위를 확인하세요.')
+        if 'slip' in body.config and (not isinstance(body.config['slip'], dict)
+                or any(type(v) is not bool for v in body.config['slip'].values())):
+            raise HTTPException(status_code=422, detail='슬립 표시 설정은 켜짐 또는 꺼짐이어야 합니다.')
         return call(game, controller.save_studio, body.config, body.scope, body.target)
 
     @router.put('/studio/session')

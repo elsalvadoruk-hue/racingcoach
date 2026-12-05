@@ -1,0 +1,558 @@
+"""Source-owned ordinary-driving trials in the existing one-cue coaching slot.
+
+These are suggestions supported by observed time/input/slip differences, not
+physical calibration, causal learning or a claim that an angle is optimal.
+Only the existing live producer/shadow can publish candidates. Stored reports,
+HTTP preferences and prepared audio cannot authorize source observations.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from copy import deepcopy
+from statistics import median
+
+from slip_coaching import SlipCoaching, ACTION_FEATURES, _identity
+from slip_history import clean_pass, digest, finite
+from slip_live_passes import SlipLivePassProducer, VERSION as SOURCE_VERSION, corner_key
+from slip_practical import _clean, _group, _same_settings, _conditions
+from slip_shadow import SlipShadow
+
+VERSION = 'slip_observational_trial_v2'
+CONTRAST = {'brake_at_turnin': .05, 'entry_speed': 2.,
+            'brake_release_m': 5., 'throttle_start_m': 5.}
+# Direction is the preferred change from the latest pass to the earlier one.
+# These timings remain independent of pedal rates; no new smoothness recording
+# is implied by an existing earlier/later recording.
+ACTION_SPECS = {
+    **{action:(feature,-1,'entry','corner') for action,feature in ACTION_FEATURES.items()},
+    'release_earlier': ('brake_release_m',-1,'mid','corner'),
+    'release_later': ('brake_release_m',1,'mid','corner'),
+    'throttle_earlier': ('throttle_start_m',-1,'exit','corner'),
+    'throttle_later': ('throttle_start_m',1,'exit','corner'),
+    'chain_entry_slower': ('entry_speed',-1,'entry','chain'),
+}
+OPPOSITES = {'release_earlier':'release_later', 'release_later':'release_earlier',
+             'throttle_earlier':'throttle_later', 'throttle_later':'throttle_earlier'}
+MEASURE_UNITS = {'time_s':'s','peak_deg':'deg','entry_speed':'m/s','end_speed':'m/s',
+    'brake_at_turnin':'fraction','brake_release_m':'m from entry',
+    'brake_release_rate_per_s':'fraction/s','throttle_start_m':'m from apex',
+    'throttle_ramp_per_s':'fraction/s','relifts':'count'}
+MAX_AGE_S = 1800.
+MAX_LAP_AGE = 3
+TIME_MARGIN_S = .04
+SLIP_CONTRAST_DEG = .25
+
+
+def _comparable(a, b):
+    if _group(a) != _group(b) or not _same_settings(a,b):
+        return False
+    for key, limit in (('fuel',6.),('temp',3.),('wet',0.)):
+        x,y=a['conditions'][key],b['conditions'][key]
+        if x is not None and y is not None and abs(x-y)>limit:
+            return False
+    return True
+
+
+def _stable(good, baseline):
+    a,b=good['metrics'],baseline['metrics']
+    if a['end_speed'] is None or b['end_speed'] is None or a['end_speed']<b['end_speed']-.5:
+        return False
+    for key,tolerance in (('corrections',1.),('relifts',1.),('settling_s',.3)):
+        if b[key] is not None and (a[key] is None or a[key]>b[key]+tolerance):
+            return False
+    return True
+
+
+def _rate_comparable(a, b, field):
+    left,right=finite(a.get(field)),finite(b.get(field))
+    return (left is not None and right is not None and left>0 and right>0
+            and abs(left-right)<=max(.25,.35*max(left,right)))
+
+
+def _input_comparable(a, b, feature):
+    if feature in ('brake_at_turnin','brake_release_m','throttle_start_m'):
+        if (a.get('entry_speed') is None or b.get('entry_speed') is None
+                or abs(a['entry_speed']-b['entry_speed'])>3.):return False
+    if feature=='brake_release_m':
+        return _rate_comparable(a,b,'brake_release_rate_per_s')
+    if feature=='throttle_start_m':
+        return (_rate_comparable(a,b,'throttle_ramp_per_s')
+                and a.get('relifts') is not None and b.get('relifts') is not None
+                and b['relifts']<=a['relifts'])
+    return True
+
+
+def _evidence(latest, reference):
+    return [dict(field=field,unit=unit,latest=latest.get(field),reference=reference.get(field),
+                 delta=latest[field]-reference[field] if latest.get(field) is not None
+                    and reference.get(field) is not None else None)
+            for field,unit in MEASURE_UNITS.items()]
+
+
+def _select(rows, now, *, kind='corner'):
+    """Compare the latest complete traversal with earlier normal traversals.
+
+    The latest traversal must actually be worse. Once ordinary driving already
+    improves it, stale historical contrasts no longer request the same change.
+    """
+    ordered=sorted(rows,key=lambda row:(row['end_s'],row['id']))[-8:]
+    if len(ordered)<2:
+        return []
+    latest=ordered[-1]
+    a=latest['metrics']
+    if (latest['validity'] not in ('VALID','PROVISIONAL')
+            or latest['practical'].get('traffic_clear') is not True
+            or not 0<=now-latest['end_s']<=MAX_AGE_S
+            or any(a[key] is None for key in ('time_s','time_error_s','peak_deg','end_speed'))):
+        return []
+    found=[]
+    for action,(feature,direction,phase,window_kind) in ACTION_SPECS.items():
+        if latest['phase']!=phase or kind!=window_kind:continue
+        contrast=CONTRAST[feature]
+        if a.get(feature) is None:
+            continue
+        options=[]
+        for earlier in ordered[:-1]:
+            b=earlier['metrics']
+            if (earlier['validity']!='VALID' or earlier['lap']>=latest['lap']
+                    or earlier['practical'].get('traffic_clear') is not True
+                    or earlier['end_s']>=latest['start_s']
+                    or not 0<=now-earlier['end_s']<=MAX_AGE_S
+                    or not _comparable(earlier,latest)
+                    or any(b.get(key) is None for key in ('time_s','time_error_s','peak_deg',feature))):
+                continue
+            if not _input_comparable(a,b,feature):
+                continue
+            if feature=='throttle_start_m':
+                old_exit=finite(earlier['practical'].get('exit_speed_mps'))
+                latest_exit=finite(latest['practical'].get('exit_speed_mps'))
+                if old_exit is None or latest_exit is None or old_exit<latest_exit-.5:continue
+            gain=a['time_s']-b['time_s']
+            error=a['time_error_s']+b['time_error_s']
+            if ((b[feature]-a[feature])*direction<contrast-1e-10
+                    or abs(a['peak_deg'])-abs(b['peak_deg'])<SLIP_CONTRAST_DEG
+                    or gain<=error+TIME_MARGIN_S or not _stable(earlier,latest)):
+                continue
+            options.append((earlier,gain,error))
+        if not options:
+            continue
+        # Prefer the nearest earlier comparable observation, not the fastest
+        # historical outlier or a threshold fitted to future outcomes.
+        earlier,gain,error=max(options,key=lambda option:(option[0]['end_s'],option[0]['id']))
+        notes,_=_conditions(latest,[earlier])
+        found.append(dict(state='OBSERVATIONAL_TRIAL',action=action,feature=feature,
+            text=('최근 같은 연속 코너에서 첫 진입 속도와 추정 슬립이 낮을 때 전체 구간 시간이 더 짧았습니다.'
+                  if kind=='chain' else
+                  '최근 같은 코너에서 해당 조작과 더 낮은 추정 슬립, 더 짧은 구간 시간이 함께 관측됐습니다.'),
+            gain_s=gain,margin_s=error+TIME_MARGIN_S,validation_pairs=0,
+            phase=phase,direction=direction,evaluation_scope='connected_section' if kind=='chain' else 'corner',
+            comparison_evidence=_evidence(a,earlier['metrics']),
+            evidence_ids=[earlier['id'],latest['id']],support=[earlier,latest],
+            observed_range=[earlier['metrics'][feature],earlier['metrics'][feature]],
+            condition_notes=notes,causal=False,learning_eligible=False,
+            _slip=True,_slip_practical=True,_slip_group=_group(latest),
+            _slip_trial=digest([VERSION,earlier,latest,action]),
+            _trial_baseline=latest,_trial_reference=earlier,
+            _slip_slot=(latest['corner'],latest['window'],latest['phase'],action),
+            _latest_lap=latest['lap'],_latest_end=latest['end_s']))
+    # Two earlier traversals can support opposite timing changes. Use the
+    # nearest qualifying comparison once for each feature, not two messages.
+    preferred={}
+    for model in found:
+        old=preferred.get(model['feature'])
+        if old is None or model['_trial_reference']['end_s']>old['_trial_reference']['end_s']:
+            preferred[model['feature']]=model
+    return list(preferred.values())
+
+
+def _rate_diagnostic(rows, now, *, kind):
+    """Keep a measured rate change visible without calling it a timing task."""
+    if kind!='corner':return None
+    ordered=sorted(rows,key=lambda row:(row['end_s'],row['id']))[-8:]
+    if len(ordered)<2:return None
+    latest=ordered[-1]
+    family,field=('brake','brake_release_rate_per_s') if latest['phase']=='mid' else (
+        ('throttle','throttle_ramp_per_s') if latest['phase']=='exit' else (None,None))
+    if (family is None or latest['validity'] not in ('VALID','PROVISIONAL')
+            or latest['practical'].get('traffic_clear') is not True
+            or not 0<=now-latest['end_s']<=MAX_AGE_S):return None
+    for earlier in reversed(ordered[:-1]):
+        if (earlier['validity']!='VALID' or earlier['lap']>=latest['lap']
+                or earlier['end_s']>=latest['start_s']
+                or earlier['practical'].get('traffic_clear') is not True
+                or not 0<=now-earlier['end_s']<=MAX_AGE_S or not _comparable(earlier,latest)):continue
+        a,b=latest['metrics'],earlier['metrics']
+        if (finite(a.get(field)) is None or finite(b.get(field)) is None
+                or _rate_comparable(a,b,field)):continue
+        return dict(family=family,reason='RATE_CHANGED',actionable=False,phase=latest['phase'],
+            text='페달을 움직인 속도도 달라졌습니다. 시점만의 차이로 안내하지 않습니다.',
+            evaluation_scope='corner',comparison_evidence=_evidence(a,b),
+            support=[earlier,latest],_trial_baseline=latest,_trial_reference=earlier,
+            _slip_practical=True,_latest_lap=latest['lap'],_latest_end=latest['end_s'])
+    return None
+
+
+def _attach_chain(model, grouped, bindings):
+    """Use actual encompassing outcomes on the exact two laps, never a sum."""
+    if model['kind']!='corner':return None
+    baseline,reference=model['_trial_baseline'],model['_trial_reference']
+    for group,rows in grouped.items():
+        sample=next(iter(rows.values()),None)
+        if sample is None or sample['phase']!='entry':continue
+        _,window=bindings[(sample['corner'],sample['window'])]
+        if window['kind']!='chain' or not set(model['members']).issubset(window['members']):continue
+        latest,earlier=rows.get(baseline['lap']),rows.get(reference['lap'])
+        if (latest is None or earlier is None or latest['validity'] not in ('VALID','PROVISIONAL')
+                or earlier['validity']!='VALID' or not _comparable(latest,earlier)
+                or latest['practical'].get('traffic_clear') is not True
+                or earlier['practical'].get('traffic_clear') is not True
+                or any(row['metrics'].get(key) is None for row in (latest,earlier)
+                       for key in ('time_s','time_error_s','end_speed'))):continue
+        model['support']=model['support']+[earlier,latest]
+        model['evidence_ids']=model['evidence_ids']+[earlier['id'],latest['id']]
+        model['_chain_context']=dict(group=group,baseline=latest,reference=earlier,
+                                     window=window['id'],members=list(window['members']))
+        model['_slip_trial']=digest([VERSION,model['_slip_trial'],earlier,latest,window['id']])
+        gain=latest['metrics']['time_s']-earlier['metrics']['time_s']
+        margin=latest['metrics']['time_error_s']+earlier['metrics']['time_error_s']+TIME_MARGIN_S
+        model.update(evaluation_scope='connected_section',gain_s=gain,margin_s=margin,
+                     evaluation_members=list(window['members']))
+        # Input/slip remain the member measurement; outcome time/speed belong
+        # to the whole section and are explicitly labelled as such.
+        for evidence in model['comparison_evidence']:
+            if evidence['field'] in ('time_s','end_speed'):
+                field=evidence['field'];a,b=latest['metrics'][field],earlier['metrics'][field]
+                evidence.update(latest=a,reference=b,delta=a-b,scope='connected_section')
+        if gain<=margin or not _stable(earlier,latest):
+            return 'CONNECTED_SECTION_NOT_FASTER'
+        return None
+    return None
+
+
+class PracticalSlipCoaching(SlipCoaching):
+    """Use real observational trials while preserving strict adapter semantics."""
+    def reset(self):
+        super().reset()
+        self._cooldown={}
+        self._owner=None
+        self.reason='NORMAL_PASSES_REQUIRED'
+
+    def approved_texts(self, action):
+        if action in ACTION_SPECS and action not in ACTION_FEATURES:
+            from driving_phrases import VARIANTS
+            return tuple(VARIANTS.get(action,()))
+        return super().approved_texts(action)
+
+    @staticmethod
+    def _lifecycle(shadow):
+        source=shadow.producer
+        return (shadow.run_id,shadow.generation,source.get('generation'),source.get('practical_stint_id'))
+
+    def observe(self, shadow, safety):
+        if type(shadow) is not SlipShadow:
+            self._observed=None
+            self.reason='LIVE_SOURCE_REQUIRED'
+            return
+        if self._owner is not None and self._owner is not shadow:
+            self.reset()
+        with shadow.lock:
+            value=dict(key=self._lifecycle(shadow),run_id=shadow.run_id,generation=shadow.generation,
+                invalidated=frozenset(shadow.invalidated),safety=deepcopy(safety),
+                available=shadow.producer.get('blocked') is False and shadow.producer.get('paused') is False)
+        self._owner=shadow
+        self._observed=value
+
+    def process(self, shadow, producer, definitions, *, now):
+        if (type(shadow) is not SlipShadow or type(producer) is not SlipLivePassProducer
+                or self._owner is not shadow or finite(now) is None):
+            self.reason='LIVE_SOURCE_REQUIRED';return
+        serial=self.serial
+        with shadow.lock:
+            key=self._lifecycle(shadow)
+            state=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed))
+            raw_rows=tuple(shadow.rows.values())[-1800:]
+        source_key=(producer.run_id,key[1],producer.generation,producer.practical_stint_id)
+        if (key!=source_key or producer.identity.get('game')!='iracing' or producer.blocked or producer.paused):
+            self.reason='SOURCE_GENERATION_CHANGED';return
+        scope=digest(producer.identity)
+        source_setup=(producer.previous or {}).get('setup_fingerprint')
+        active={item['id']:item for item in definitions if item.get('kind') in ('corner','chain')}
+        bindings={}
+        for window in producer.definitions:
+            corner=producer.corners.get(window['members'][0])
+            if corner and active.get(window['id'])==window:
+                bindings[(corner_key(corner,window),digest([SOURCE_VERSION,window]))]=(corner,window)
+        grouped=defaultdict(dict)
+        conflicts=set()
+        for raw in raw_rows:
+            row=_clean(raw)
+            if row is None and isinstance(raw,dict) and not raw.get('sample') and not raw.get('replay_only'):
+                marker=clean_pass(raw)
+                meta=(marker or {}).get('practical',{})
+                if (marker is not None and marker['source']=='IRACING_LIVE' and marker['game']=='iracing'
+                        and marker['checks']['source_verified'] is True
+                        and marker['method'] in ('body_rear_v1','body_beta_v1')
+                        and meta and (meta['window_complete'] is False or meta['phase_complete'] is False)):
+                    # A newer incomplete source window is a tombstone, not
+                    # permission to reuse an older complete bad traversal.
+                    row=dict(marker,validity='INVALID')
+            if row is None or row['end_s']>now:
+                continue
+            meta=row['practical']
+            if (row['session']!=producer.session or row['scope']!=scope
+                    or meta['run_hash']!=digest(producer.run_id) or meta['producer_generation']!=producer.generation
+                    or meta['stint_id']!=producer.practical_stint_id or (row['corner'],row['window']) not in bindings):
+                continue
+            if (row['session'],row['lap']) in state[1]:
+                row=dict(row,validity='INVALID')
+            group=_group(row)
+            identity=(group,row['session'],row['lap'])
+            old=grouped[group].get(row['lap'])
+            if old is not None and old!=row:
+                conflicts.add(identity)
+            grouped[group][row['lap']]=row
+        # Three phases per corner/chain, bounded independently of model count.
+        grouped={group:{lap:row for lap,row in lookup.items()
+                        if (group,row['session'],lap) not in conflicts}
+                 for group,lookup in list(grouped.items())[-192:]}
+        models,retained,diagnostics=[],[],[]
+        for group,lookup in grouped.items():
+            rows=[row for row in lookup.values() if (group,row['session'],row['lap']) not in conflicts]
+            retained.extend(rows)
+            if not rows:continue
+            corner,window=bindings[(rows[0]['corner'],rows[0]['window'])]
+            selected=_select(rows,now,kind=window['kind'])
+            diagnostic=_rate_diagnostic(rows,now,kind=window['kind'])
+            for candidate in selected+([diagnostic] if diagnostic else []):
+                candidate.update(kind=window['kind'],window=window['id'],members=list(window['members']),
+                    entry_pct=corner['entry_pct'],_slip_serial=serial,_slip_generation=key[1],
+                    _source_key=key,_source_scope=scope,_source_setup=source_setup,
+                    _source_session=producer.session)
+                (diagnostics if candidate is diagnostic else models).append(candidate)
+        vetoes=[]
+        for model in models:
+            reason=_attach_chain(model,grouped,bindings)
+            if reason:vetoes.append(dict(model,conflict_reason=reason))
+        rejected={model['_slip_trial'] for model in vetoes}
+        models=sorted((model for model in models if model['_slip_trial'] not in rejected),
+                      key=lambda model:(-(model['gain_s']-model['margin_s']),model['_slip_trial']))
+        publication=dict(key=key,state=state,serial=serial,rows=tuple(retained[-1800:]),
+            models=tuple(models[:64]),vetoes=tuple(vetoes[:64]),diagnostics=tuple(diagnostics[:24]),
+            scope=scope,setup_fingerprint=source_setup,session=producer.session)
+        with shadow.lock:
+            if (serial!=self.serial or self._owner is not shadow or key!=self._lifecycle(shadow)
+                    or state!=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed))
+                    or source_key!=(producer.run_id,key[1],producer.generation,producer.practical_stint_id)
+                    or producer.blocked or producer.paused
+                    or source_setup!=(producer.previous or {}).get('setup_fingerprint')):
+                return
+            self._published=publication
+            self.reason='CANDIDATE_READY' if models else 'NO_ACTIONABLE_COMPARISON'
+
+    def _source_current(self, current):
+        observed,published=self._observed,self._published
+        if current is None or not observed or not published or not observed['available']:
+            self.reason='LIVE_EVIDENCE_UNAVAILABLE';return False
+        identity,frame,run=current
+        if (observed['key']!=published['key'] or run!=published['key'][0]
+                or published['serial']!=self.serial or digest(_identity(identity))!=published['scope']
+                or frame.get('setup_fingerprint')!=published['setup_fingerprint']
+                or type(frame.get('lap_number')) is not int
+                or frame.get('on_track') is not True or frame.get('on_pit_road') is not False
+                or frame.get('is_replay') is not False or frame.get('traffic_context')!='SOLO'
+                or (published['session'],frame['lap_number']) in observed['invalidated']):
+            self.reason='SOURCE_GENERATION_CHANGED';return False
+        return True
+
+    def _current(self, current, now, *, token=None, result=False, required_s=2.5):
+        if not self._source_current(current):return False
+        safety=dict(self._observed['safety'])
+        pending_key='sole_driving_result_token' if result else 'sole_driving_token'
+        if (isinstance(token,str) and safety.get(pending_key)==token
+                and safety.get('practical_no_radio_without_pending') is True
+                and safety.get('practical_no_urgent_without_pending') is True):
+            safety['practical_no_radio']=safety['practical_no_urgent']=True
+        stamp=finite(safety.get('practical_observed_at'))
+        quiet,clear=finite(safety.get('quiet_s')),finite(safety.get('practical_clear_s'))
+        flags=('source_fresh','on_track','not_replay','solo','practical_no_flags','no_warning',
+               'outside_corner','quiet_inputs','practical_no_overlap','practical_no_question',
+               'practical_no_radio','practical_no_urgent')
+        if (finite(now) is None or stamp is None or not 0<=now-stamp<1.
+                or any(safety.get(key) is not True for key in flags)
+                or quiet is None or quiet<.5 or clear is None or finite(required_s) is None
+                or required_s<0 or clear-(now-stamp)<max(2.5,required_s)):
+            self.reason='SAFETY_UNCONFIRMED';return False
+        return True
+
+    def _model_source(self, model, current, *, require_candidate):
+        if not self._source_current(current):return False
+        published,observed=self._published,self._observed
+        if (model.get('_slip_practical') is not True or model.get('_slip_serial')!=self.serial
+                or model.get('_source_key')!=published['key']
+                or model.get('_source_scope')!=published['scope']
+                or model.get('_source_setup')!=published['setup_fingerprint']
+                or not model.get('support')
+                or any((row['session'],row['lap']) in observed['invalidated'] for row in model['support'])):
+            return False
+        if require_candidate and not any(row['_slip_trial']==model.get('_slip_trial')
+                and row['action']==model.get('action') for row in published['models']):
+            return False
+        return True
+
+    def _conditions_current(self, model, frame):
+        baseline=model['_trial_baseline']
+        for category,key,field,limit in (
+                ('conditions','fuel','fuel_l',6.),('conditions','temp','track_temp_c',3.),
+                ('conditions','compound','tire_compound',0.),('conditions','wet','track_wetness',0.),
+                ('controls','bb','brake_bias',1e-5),('controls','abs','abs_setting',1e-5),
+                ('controls','tc','tc_setting',1e-5)):
+            old,new=baseline[category][key],finite(frame.get(field))
+            if old is not None and new is not None and abs(old-new)>limit:return False
+        return True
+
+    def applicable(self, model, current, now):
+        duration=finite(model.get('_prepared_seconds'))
+        if (not self._current(current,now,token=model.get('_slip_token'),
+                              required_s=duration+.5 if duration is not None else 2.5)
+                or not self._model_source(model,current,require_candidate=True)):
+            return False
+        frame=current[1];lap=frame['lap_number']
+        if (not 0<lap-model['_latest_lap']<=MAX_LAP_AGE
+                or not 0<=now-model['_latest_end']<=MAX_AGE_S
+                or not self._conditions_current(model,frame)):
+            return False
+        previous=self._cooldown.get((model['_source_key'],model['_slip_slot']))
+        return model.get('_slip_cue_claimed') is True or previous is None or lap-previous>=2
+
+    def candidates(self, current, definitions, now, audio_ready, audio_seconds=None):
+        # The exact prepared clip duration is known only after the inherited
+        # catalog/readiness check. Recheck the real remaining clear interval.
+        return [model for model in super().candidates(current,definitions,now,audio_ready,audio_seconds)
+                if self.applicable(model,current,now)]
+
+    def _evidence_current(self, model, current, now):
+        if finite(now) is None or not self._model_source(model,current,require_candidate=False):return False
+        stamp=finite(self._observed['safety'].get('practical_observed_at'))
+        return (stamp is not None and 0<=now-stamp<1.
+                and 0<current[1]['lap_number']-model['_latest_lap']<=MAX_LAP_AGE
+                and 0<=now-model['_latest_end']<=MAX_AGE_S
+                and self._conditions_current(model,current[1]))
+
+    def conflicts(self, model, current, now):
+        """A fresh measured contradiction may veto a cue, never invent one.
+
+        This is independent of available recordings and cue cooldown: missing
+        audio cannot turn contrary source evidence into a valid instruction.
+        Missing, stale or invalidated slip evidence simply has no vote.
+        """
+        published=self._published
+        if not published:return False
+        action,window=model.get('action'),model.get('window')
+        for evidence in published.get('vetoes',()):
+            if (window==evidence['window'] and action==evidence['action']
+                    and self._evidence_current(evidence,current,now)):return True
+        opposite=OPPOSITES.get(action)
+        if opposite:
+            for evidence in published['models']:
+                if (window==evidence['window'] and evidence['action']==opposite
+                        and self._evidence_current(evidence,current,now)):return True
+        return False
+
+    def reconcile(self, models, current, now):
+        return [model for model in models if not self.conflicts(model,current,now)]
+
+    def receipt_current(self, model, current):
+        return (self._model_source(model,current,require_candidate=True)
+                and model.get('_run')==current[2] and model.get('_lap')==current[1].get('lap_number')
+                and self._conditions_current(model,current[1]))
+
+    def claim_cue(self, model):
+        lap=model.get('_lap');key=(model.get('_source_key'),model.get('_slip_slot'))
+        if type(lap) is not int:return False
+        old=self._cooldown.get(key)
+        if old is not None and lap-old<2:
+            return model.get('_slip_cue_claimed') is True
+        self._cooldown[key]=lap
+        while len(self._cooldown)>128:self._cooldown.pop(next(iter(self._cooldown)))
+        model['_slip_cue_claimed']=True
+        return True
+
+    def assess(self, assessment):
+        if not assessment or not assessment['_model'].get('_slip_practical'):return
+        model=assessment['_model'];observed,published=self._observed,self._published
+        invalid=observed['invalidated'] if observed else frozenset()
+        if (not observed or not published or not observed['available']
+                or observed['key']!=published['key'] or model.get('_source_key')!=published['key']
+                or model.get('_slip_serial')!=self.serial
+                or any((row['session'],row['lap']) in invalid for row in model['support'])
+                or any(lap in invalid for lap in assessment.get('_slip_compared_laps',()))):
+            assessment.pop('_result',None);assessment['state']='CONDITIONS_CHANGED';return
+        if assessment['state']!='OBSERVING':return
+        baseline=model['_trial_baseline'];feature=model['feature']
+        chain=model.get('_chain_context')
+        outcome_baseline=chain['baseline'] if chain else baseline
+        chain_rows={row['lap']:row for row in published['rows'] if chain and _group(row)==chain['group']}
+        for row in sorted(published['rows'],key=lambda row:(row['end_s'],row['id'])):
+            if (_group(row)!=model['_slip_group'] or row['start_s']<model['_delivered_at']
+                    or row['lap']<model['_lap'] or row['physical_id'] in assessment['_seen']
+                    or row['validity']=='PROVISIONAL'):
+                continue
+            outcome=chain_rows.get(row['lap']) if chain else row
+            if outcome is None or outcome['validity']=='PROVISIONAL':
+                # A member arrives before its later chain outcome. Do not
+                # consume its physical id before the complete result exists.
+                continue
+            assessment['_seen'].add(row['physical_id'])
+            metrics=row['metrics']
+            if (row['validity']!='VALID' or (row['session'],row['lap']) in invalid or not _comparable(row,baseline)
+                    or row['practical'].get('traffic_clear') is not True
+                    or any(metrics.get(key) is None for key in ('time_s','time_error_s',feature))
+                    or outcome['validity']!='VALID' or not _comparable(outcome,outcome_baseline)
+                    or outcome['practical'].get('traffic_clear') is not True
+                    or any(outcome['metrics'].get(key) is None for key in ('time_s','time_error_s'))):
+                assessment['excluded_passes']+=1;continue
+            assessment['_deltas'].append(outcome['metrics']['time_s']-outcome_baseline['metrics']['time_s'])
+            direction=model.get('direction',-1)
+            assessment['_followed'].append((metrics[feature]-baseline['metrics'][feature])*direction>=CONTRAST[feature]/2)
+            assessment['_safe'].append(_stable(row,baseline) and _stable(outcome,outcome_baseline)
+                and _input_comparable(baseline['metrics'],metrics,feature))
+            assessment['_errors'].append(outcome['metrics']['time_error_s']+outcome_baseline['metrics']['time_error_s'])
+            # The approved success recording specifically says that corner
+            # exit speed was retained. A later outcome-window endpoint cannot
+            # stand in for that separately observed corner boundary.
+            old_exit=finite(outcome_baseline['practical'].get('exit_speed_mps'))
+            new_exit=finite(outcome['practical'].get('exit_speed_mps'))
+            exit_known=old_exit is not None and new_exit is not None
+            assessment.setdefault('_slip_exit_supported',[]).append(exit_known)
+            assessment.setdefault('_slip_exit_safe',[]).append(exit_known and new_exit>=old_exit-.5)
+            assessment.setdefault('_slip_compared_laps',[]).append((row['session'],row['lap']))
+            assessment['compared_passes']=len(assessment['_deltas'])
+            if assessment['compared_passes']>=3:
+                measured=median(assessment['_deltas'])
+                assessment['delta_s']=round(measured,3)
+                if not all(assessment['_slip_exit_supported']):
+                    assessment['state']='INSUFFICIENT_COMPARISONS'
+                    assessment['missing_reasons']=['CORNER_EXIT_SPEED_MISSING']
+                    return
+                assessment['state']=('IMPROVED' if measured<-(TIME_MARGIN_S+median(assessment['_errors']))
+                    and all(assessment['_followed']) and all(assessment['_safe'])
+                    and all(assessment['_slip_exit_safe']) else 'NO_CLEAR_CHANGE')
+                return
+        if assessment['excluded_passes']>=3:assessment['state']='CONDITIONS_CHANGED'
+
+    def result_safe(self, model, current, now, token=None, required_s=2.5):
+        return (self._model_source(model,current,require_candidate=False)
+                and self._current(current,now,token=token,result=True,required_s=required_s)
+                and self._conditions_current(model,current[1]))
+
+    def status(self, current=None, now=None):
+        def summaries(key):
+            fields=('action','family','reason','actionable','text','members','kind','phase','gain_s','margin_s',
+                    'evaluation_scope','evaluation_members','comparison_evidence')
+            return [{field:deepcopy(model[field]) for field in fields if field in model}
+                    for model in (self._published or {}).get(key,())
+                    if self._evidence_current(model,current,now)][:8]
+        return dict(mode='OBSERVATIONAL_TRIAL',version=VERSION,automatic_enabled=True,
+            live_validated=False,physical_validation=False,learning_eligible=False,causal=False,
+            reason=self.reason,candidate_count=len(self._published['models']) if self._published else 0,
+            observed_candidates=summaries('models'),measured_comparisons=summaries('diagnostics'))

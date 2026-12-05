@@ -20,7 +20,8 @@ def wording(key):
 
 
 def is_fixed(role, text):
-    return (role, text) in WORDINGS
+    from slip_audio import is_fixed as slip_fixed
+    return (role, text) in WORDINGS or slip_fixed(role, text)
 
 
 def fuel_caveat(topic, view):

@@ -101,7 +101,8 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
     reference_telemetry = telemetry
     if request.reference_filename and request.reference_filename != telemetry.path.name:
         reference_telemetry = _recording(services, request.reference_filename)
-        reference = next((lap for lap in reference_telemetry.laps if lap.lap_number == request.reference_lap), None)
+        reference = next((lap for lap in reference_telemetry.laps
+                          if lap.lap_number == request.reference_lap and lap.valid and lap.complete), None)
         if reference is None:
             raise ValueError('선택한 파일에 기준 랩이 없습니다.')
     reference_match = (validate_personal_reference(telemetry, target, reference_telemetry, reference)

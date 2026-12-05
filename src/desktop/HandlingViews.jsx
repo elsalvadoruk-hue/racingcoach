@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Badge } from '../components/ui/badge';
+import { Alert, AlertTitle, AlertDescription } from '../components/ui/alert';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/card';
 
 const phaseNames = { braking: '제동', rotation: '회전', drive: '가속' };
@@ -70,9 +71,39 @@ function coverageText(known, unknown) {
   const total = known + unknown;
   if (!total) return '비교할 단계가 없습니다.';
   const counted = `랩별 제동·회전·가속 ${total}번`;
-  if (!known) return `이 코너는 비슷하게 지난 내 다른 랩이 부족해서 평소와 비교하지 못했습니다(${counted} 중 0번 비교).`;
   if (!unknown) return `${counted}을 모두 평소와 비교했습니다.`;
-  return `${counted} 중 ${known}번을 평소와 비교했습니다. 나머지 ${unknown}번은 비슷하게 지난 랩이 부족했습니다.`;
+  return `${counted} 중 ${known}번을 평소와 비교했습니다. 나머지 ${unknown}번은 비교에 필요한 조건을 충족하지 못했습니다.`;
+}
+
+const unknownReasons = {
+  reference_laps_shortage: ['비교할 다른 랩 부족', '같은 코너를 비슷한 조건으로 지난 깨끗한 랩을 더 모아 주세요.'],
+  reference_samples_shortage: ['해당 속도대 표본 부족', '비슷한 속도로 지난 기록이 더 필요합니다.'],
+  inputs_not_comparable: ['속도·페달·조향 조건 차이', '비슷한 속도와 조작으로 지난 랩이 있어야 비교할 수 있습니다.'],
+  lateral_not_comparable: ['횡가속도 조건 차이', '비슷한 코너링 조건으로 지난 랩이 더 필요합니다.'],
+  noise_unknown: ['평소 변동 폭 미확인', '비슷한 조건의 여러 랩을 모아 평소 변동을 먼저 확인해야 합니다.'],
+  phase_unavailable: ['단계 자료 없음', '코너 진입부터 탈출까지 포함한 기록이 필요합니다.'],
+  phase_incomplete: ['단계 자료 일부 누락', '코너 진입부터 탈출까지 이어진 기록이 필요합니다.'],
+  raw_lap_unavailable: ['랩 원시 자료 없음', '해당 랩이 포함된 원본 텔레메트리 파일을 확인해 주세요.'],
+  no_eligible_samples: ['비교 가능한 표본 없음', '이 단계에 분석 조건을 충족한 주행 표본이 없습니다.'],
+  speed_bands_unavailable: ['속도 기준 미확인', '속도별 기준을 만들 깨끗한 주행 기록이 더 필요합니다.'],
+  rotation_direction_not_comparable: ['조향·차체 회전 방향 차이', '이 구간은 평소 회전 반응 비교에 사용하지 않습니다.'],
+  steer_lag_unavailable: ['조향 반응 기준 미확인', '조향 입력과 차체 반응을 맞출 기록이 더 필요합니다.'],
+};
+
+function HandlingUnknown({ coverage }) {
+  const rows = coverage.filter(item => item.unknown > 0);
+  if (!rows.length) return null;
+  return <Alert role="note" aria-label="비교하지 못한 이유" className="my-3">
+    <AlertTitle>비교하지 못한 이유</AlertTitle>
+    <AlertDescription>
+      <ul className="space-y-2">{rows.map((item, index) => {
+        const reasons = Object.entries(item.unknown_reasons || {}).filter(([key, count]) => unknownReasons[key] && Number.isFinite(count) && count > 0);
+        return <li key={`${item.phase}-${index}`}><strong>{phaseNames[item.phase] || '비교 구간'} · {reasons.length ? reasons.map(([key]) => unknownReasons[key][0]).join(' / ') : '이유 미기록'}</strong>
+          {reasons.length ? reasons.map(([key]) => <p key={key}>{unknownReasons[key][1]}</p>) : <p>이 기록에는 구체적인 보류 이유가 없습니다. 새 주행 기록에서 다시 확인해 주세요.</p>}</li>;
+      })}</ul>
+      <p className="mt-2 text-muted-foreground">한 단계에 여러 이유가 겹칠 수 있습니다. 거동 문제가 있다는 뜻도, 없다는 뜻도 아닙니다.</p>
+    </AlertDescription>
+  </Alert>;
 }
 
 export function HandlingDetail({ items = [], coverage = [] }) {
@@ -80,8 +111,8 @@ export function HandlingDetail({ items = [], coverage = [] }) {
     try { return localStorage.getItem(HANDLING_EXPLANATION_KEY) !== 'false'; } catch { return true; }
   });
   if (!items.length && !coverage.length) return null;
-  const known = coverage.reduce((sum, item) => sum + item.classifiable, 0);
-  const unknown = coverage.reduce((sum, item) => sum + item.unknown, 0);
+  const known = coverage.reduce((sum, item) => sum + (item.classifiable || 0), 0);
+  const unknown = coverage.reduce((sum, item) => sum + (item.unknown || 0), 0);
   return <section className="handling-detail" aria-label="차 거동"><details className="handling-intro" open={explanationOpen} onToggle={event => {
     const next = event.currentTarget.open;
     setExplanationOpen(next);
@@ -91,7 +122,6 @@ export function HandlingDetail({ items = [], coverage = [] }) {
     <small>잘했다·못했다를 판정하지 않습니다. 여러 랩에서 반복되고 그 랩이 느렸다면 살펴볼 만합니다.</small>
     <small>위에서 선택한 기준 랩·Garage61 비교와는 별개입니다. 아직 다듬는 중인 분석이라 참고용으로 보세요.</small>
     {coverage.length > 0 && <p className="handling-coverage">{coverageText(known, unknown)}</p>}
-    {unknown > 0 && <small>랩마다 속도·페달·공략이 조금씩 달라서 흔히 생깁니다. 문제가 있다는 뜻도, 없다는 뜻도 아닙니다.</small>}
     <details className="handling-help"><summary>표시 뜻과 비교 범위</summary>
       <dl>{['understeer', 'oversteer', 'countersteer'].map(kind => <div key={kind}><dt>{shortNames[kind]}</dt><dd>{meanings[kind]}</dd></div>)}</dl>
       <p>같은 코너·같은 단계에서 비교합니다. 서로 다른 랩이나 단계에서 두 표시가 함께 나올 수 있습니다.</p>
@@ -101,6 +131,7 @@ export function HandlingDetail({ items = [], coverage = [] }) {
       <p>문턱은 검증 전 초기값입니다. 절대적인 언더·오버 판정이나 원인·셋업 효과를 확정하지 않습니다.</p>
     </details>
     </div></details>
+    <HandlingUnknown coverage={coverage} />
     {orderHandling(items).map((item, i) => <HandlingObservation key={`${item.kind}-${item.phase}-${i}`} item={item} />)}
   </section>;
 }

@@ -114,6 +114,43 @@ class WorkspacePersonalReferenceTests(BackToBackLaps, unittest.TestCase):
         response = self.post('comparison', reference_selection='MANUAL', reference_filename='../best.ibt', reference_lap=2)
         self.assertEqual(response.status_code, 422, response.text)
 
+    def reference_with_partial_duplicate(self):
+        data = self.sources['best.ibt']
+        full = data.laps[0]
+        fragment = replace(full, end_idx=full.start_idx + 20, complete=False, valid=False,
+                           status='PARTIAL', lap_time_s=None, end_pct=.003)
+        data.laps.insert(0, fragment)
+        return data, fragment, full
+
+    def test_manual_cross_file_reference_skips_same_number_partial_fragment(self):
+        data, fragment, full = self.reference_with_partial_duplicate()
+        response = self.post('comparison', reference_selection='MANUAL',
+                             reference_filename='best.ibt', reference_lap=full.lap_number)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['referenceTime'], full.lap_time_s)
+        self.assertEqual(response.json()['reference_filename'], 'best.ibt')
+        self.assertEqual(data.laps[:2], [fragment, full])
+
+    def test_auto_cross_file_reference_skips_same_number_partial_fragment(self):
+        _, _, full = self.reference_with_partial_duplicate()
+        response = self.post(reference_selection='AUTO')
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result['defaultReferenceFile'], 'best.ibt')
+        self.assertEqual(result['initialComparison']['referenceTime'], full.lap_time_s)
+
+    def test_cross_file_detail_uses_complete_reference_and_rejects_partial_only(self):
+        data, fragment, full = self.reference_with_partial_duplicate()
+        request = api.ComparisonDetailRequest(target_lap=2, reference_lap=full.lap_number,
+                                              start_pct=.2, end_pct=.3)
+        result = api.comparison_detail_payload(self.sources['current.ibt'], request,
+                                               reference_telemetry=data)
+        self.assertTrue(any(row['reference_speed_kph'] is not None for row in result['trace']))
+        data.laps = [fragment]
+        with self.assertRaisesRegex(ValueError, '유효하게 완주한'):
+            api.comparison_detail_payload(self.sources['current.ibt'], request,
+                                          reference_telemetry=data)
+
     def test_cross_file_unknown_surface_excluded_until_observed(self):
         self.sources['best.ibt'].channels.pop('TrackWetness')
         self.sources['best.ibt'].channels.pop('WeatherDeclaredWet')

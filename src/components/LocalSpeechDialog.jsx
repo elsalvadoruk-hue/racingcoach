@@ -16,7 +16,7 @@ export function SpeechLogRequirement({radio}) {
   if(!auto)return null;
   return <>
     <Dialog open={radio.logsRequired && !auto.asking} onOpenChange={open=>{if(!open)radio.dismissLogsRequired();}}>
-      <DialogContent><DialogHeader><DialogTitle>음성 인식은 로그 보내기가 필수입니다</DialogTitle><DialogDescription>인식률 개선을 위해 한동안 로컬 인식 문장·보정·질문 연결·답변·처리 결과를 받습니다. 인식 테스트도 포함하며 녹음 원음과 Google 질문은 보내지 않습니다.</DialogDescription></DialogHeader>
+      <DialogContent><DialogHeader><DialogTitle>음성 인식은 로그 보내기가 필수입니다</DialogTitle><DialogDescription>인식률 개선을 위해 한동안 로컬 인식 문장·보정·질문 연결·답변·처리 결과를 받습니다. 인식 테스트도 포함하고, 등록한 개인 단어 매핑은 다음 실제 주행을 마친 뒤 보냅니다. 녹음 원음과 Google 질문은 보내지 않습니다.</DialogDescription></DialogHeader>
       <p>전송 내용을 확인하고 로그 보내기를 켜면 음성 인식을 시작합니다. 스포터·피트월은 로그 보내기 없이 사용할 수 있습니다.</p>
       <Button disabled={!auto.state?.available || auto.busy} onClick={()=>auto.toggle(true)}>전송 안내 확인하고 로그 보내기 켜기</Button>
       {!auto.state?.available && <p role="alert">로그 보내기 연결 상태를 확인해 주세요.</p>}

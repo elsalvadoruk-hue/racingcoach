@@ -60,10 +60,13 @@ class Garage61ReferenceReader:
             original_indices: list[float] = []
             original_times: list[float] = []
             original_time_origin: Optional[float] = None
+            original_time_origin_known = False
             total_rows = 0
             for original_index, row in enumerate(reader):
                 total_rows = original_index + 1
                 row_time = self._as_float(row.get(time_channel)) if time_channel else math.nan
+                if original_index == 0:
+                    original_time_origin_known = math.isfinite(row_time)
                 if original_time_origin is None and math.isfinite(row_time):
                     original_time_origin = row_time
                 lap_dist = self._as_float(row.get("LapDistPct"))
@@ -134,19 +137,34 @@ class Garage61ReferenceReader:
         source_times = arrays.pop("_source_time")
         source_indices = arrays.pop("_original_sample_index")
         valid_times = np.isfinite(source_times)
-        if np.count_nonzero(valid_times) >= 2 and np.all(np.diff(source_times[valid_times]) > 0):
+        timing_reasons = []
+        if time_channel is None:
+            timing_reasons.append("TIMESTAMP_COLUMN_ABSENT")
+        elif not np.all(valid_times):
+            timing_reasons.append("MISSING_TIMESTAMP")
+        if time_channel and not original_time_origin_known:
+            timing_reasons.append("TIMESTAMP_ORIGIN_MISSING")
+        monotonic_times = np.count_nonzero(valid_times) >= 2 and np.all(np.diff(source_times[valid_times]) > 0)
+        if time_channel and np.count_nonzero(valid_times) >= 2 and not monotonic_times:
+            timing_reasons.append("NONMONOTONIC_TIMESTAMP")
+        if original_time_origin_known and np.all(valid_times) and monotonic_times:
             # Trust elapsed timestamps (in seconds) when consistent with lap duration.
             span = float(source_times[valid_times][-1] - source_times[valid_times][0])
             if 0.8 * lap_time_s <= span <= 1.2 * lap_time_s:
-                sample_time = np.interp(source_indices, source_indices[valid_times], source_times[valid_times])
+                sample_time = source_times.copy()
                 sample_time -= original_time_origin if original_time_origin is not None else source_times[valid_times][0]
                 metadata["timing_source"] = time_channel
             else:
                 sample_time = source_indices / timing_last_index * lap_time_s
                 metadata["timing_source"] = "ORIGINAL_SAMPLE_INDEX"
+                timing_reasons.append("TIMESTAMP_SPAN_MISMATCH")
         else:
             sample_time = source_indices / timing_last_index * lap_time_s
             metadata["timing_source"] = "ORIGINAL_SAMPLE_INDEX"
+        metadata["timestamp_numeric_coverage"] = round(float(np.mean(valid_times)), 4) if time_channel else None
+        metadata["timing_quality"] = ("RECORDED_TIMESTAMPS" if metadata["timing_source"] == time_channel
+                                      else "ESTIMATED_FROM_ROW_INDEX")
+        metadata["timing_reason_codes"] = timing_reasons
         for name in required - {"LapDistPct"}:
             if np.count_nonzero(np.isfinite(arrays[name])) < 250:
                 raise ValueError(f"Garage61 CSV channel {name} has insufficient numeric data")

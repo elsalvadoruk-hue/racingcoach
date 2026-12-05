@@ -12,6 +12,7 @@ import { gapAt, heldPositionAt as heldAt, replayPair, timeline } from '../lib/gh
 import { useGame } from '../lib/gameContext';
 import { readGameItem, writeGameItem } from '../lib/gameStorage';
 import MapInputs from './MapInputs';
+import { SLIP_STATES, slipPresentation } from '../lib/slipPresentation';
 
 const EMPTY_LINE = [];
 
@@ -163,7 +164,11 @@ export default function CornerMap({ projected, referenceProjected = EMPTY_PATH, 
   const [failedDiagram, setFailedDiagram] = useState(null);
   const { selectedGame } = useGame();
   const [lossOn, setLossOn] = useState(() => savedLoss(selectedGame));
+  const [slipOn, setSlipOn] = useState(false);
+  const slipByCorner = useMemo(() => new Map(corners.map(corner => [corner.id, slipPresentation(corner.target?.slip)])), [corners]);
+  const hasSlip = [...slipByCorner.values()].some(Boolean);
   useEffect(() => { setLossOn(savedLoss(selectedGame)); }, [selectedGame]);
+  useEffect(() => { setSlipOn(false); }, [selectedGame]);
   const targetTimeline = useMemo(() => timeline(projected), [projected]);
   const referenceTimeline = useMemo(() => timeline(referenceProjected), [referenceProjected]);
   const rangeStart = selectedRange?.[0], rangeEnd = selectedRange?.[1];
@@ -453,6 +458,7 @@ export default function CornerMap({ projected, referenceProjected = EMPTY_PATH, 
         {/* "전체 지도" only zooms out; this leaves the corner, so the graphs show the whole lap too. */}
         {selected && !diagramMode && onFullLap && <Button variant="outline" onClick={onFullLap}>전체 랩으로</Button>}
         {!diagramMode && loss && <Button variant="outline" aria-pressed={lossColoured} onClick={toggleLoss} data-testid="map-loss-toggle">{lossColoured ? '손실 색칠 끄기' : '손실 색칠'}</Button>}
+        {!diagramMode && hasSlip && <Button variant="outline" aria-pressed={slipOn} onClick={() => setSlipOn(value => !value)} data-testid="map-slip-toggle">{slipOn ? '코너 슬립 표시 끄기' : '코너 슬립 비교'}</Button>}
       </div>
   );
   const backgroundSource = (
@@ -481,6 +487,10 @@ export default function CornerMap({ projected, referenceProjected = EMPTY_PATH, 
         초록 = 기준보다 시간을 번 곳 · 빨강 = 잃은 곳 (100m당 {loss.scale.toFixed(2)}초 이상이면 가장 진함)
       </span>}
       {detailLoading && <span role="status" className="text-xs text-muted-foreground">정밀 GPS 경로 불러오는 중…</span>}
+      {slipOn && hasSlip && <span className="flex flex-wrap gap-2 text-xs text-muted-foreground" data-testid="map-slip-legend">
+        {Object.entries(SLIP_STATES).map(([key, value]) => <span key={key} style={{ color: value.color }}>{value.symbol} {value.label}</span>)}
+        <span>코너 유지 피크의 모델 추정 비교 · 각 위치의 값이나 그립·성공 판정이 아닙니다.</span>
+      </span>}
     </div>);
   return <div className={`coach-map-workspace${compactControls ? ' compact-map-workspace' : ''}`}
     data-inputs={!diagramMode && traceRows.length > 0} data-replay={Boolean(ghostTarget)}>
@@ -529,11 +539,17 @@ export default function CornerMap({ projected, referenceProjected = EMPTY_PATH, 
       {startMark && <StartFinishMark mark={startMark} unit={unit} />}
       {visibleCorners.map(({ corner, point }) => {
         const active = corner.id === selected?.id;
-        return <g key={corner.id} role="button" tabIndex={0} aria-label={`${corner.label || corner.id} 확대`} aria-pressed={active} onClick={() => onSelect(corner.id)} onKeyDown={event => {
+        const slip = slipOn && hasSlip ? slipByCorner.get(corner.id) || SLIP_STATES.withheld : null;
+        return <g key={corner.id} role="button" tabIndex={0} aria-label={`${corner.label || corner.id} 확대${slip ? ` · 슬립 ${slip.label}` : ''}`} aria-pressed={active} onClick={() => onSelect(corner.id)} onKeyDown={event => {
           if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(corner.id); }
         }} className="coach-map-marker">
           <circle cx={point.x} cy={point.y} r={(active ? 14 : 11) * unit} fill={active ? comparisonColors().target : comparisonColors().cursor} stroke={comparisonColors().canvas} strokeWidth="2" vectorEffect="non-scaling-stroke" />
           <text x={point.x} y={point.y + 4 * unit} textAnchor="middle" fill={comparisonColors().canvas} fontSize={11 * unit} fontWeight="700">{String(corner.id).replace(/^C/, '')}</text>
+          {slip && <g pointerEvents="none" data-testid="map-slip-marker" data-slip-state={slip.state || 'withheld'}>
+            <title>{slip.label} · 코너 유지 피크 비교</title>
+            <circle cx={point.x} cy={point.y} r={(active ? 18 : 15) * unit} fill="none" stroke={slip.color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+            <text x={point.x + 23 * unit} y={point.y + 5 * unit} textAnchor="middle" fill={slip.color} stroke={comparisonColors().canvas} strokeWidth={3 * unit} paintOrder="stroke" fontSize={16 * unit} fontWeight="700">{slip.symbol}</text>
+          </g>}
         </g>;
       })}
       {cursor && !ghostTarget && <circle cx={cursor.x} cy={cursor.y} r={(cursorOnMarker ? 18 : 7) * unit} fill="none" stroke={comparisonColors().target} strokeWidth="2" vectorEffect="non-scaling-stroke" pointerEvents="none" />}

@@ -32,7 +32,7 @@ import { workspaceFromHash } from './labControlState';
 import { cornerAnnotations, cornerAtWindow } from './cornerAnnotations';
 import { timeline, heldPositionAt, replayPair } from '../lib/ghost';
 import { createReplayMotion } from '../lib/replayMotion';
-import { CHANNEL_ORDER_KEY, readChannelOrder, moveChannel, timelineHeights, lapCounts, fileLapLabel, isBestLap, sessionTypeLabel, sessionTypeTone } from './labPreferences';
+import { CHANNEL_ORDER_KEY, readChannelOrder, moveChannel, timelineHeights, lapCounts, fileLapLabel, isBestLap, sessionTypeLabel, sessionTypeTone, availableChannels } from './labPreferences';
 import AnalysisDetails from './AnalysisDetails';
 import { desktopDestination, requestedCornerLocation, openVoiceCorner } from './desktopNavigation';
 import AppFooter from './AppFooter';
@@ -314,7 +314,8 @@ function Workspace({ onSession, runtime, analysisWorkspace, busy, progress, fail
     return visible.map(row => ({ ...row, delta: Number.isFinite(offset) && Number.isFinite(row.delta) ? row.delta - offset : null }));
   }, [comparison.rows, range, scopedReplay]);
   const channelCatalog = [...CHANNELS.map(channel => lmu && channel.key === 'steering' ? { ...channel, label: '조향 입력', unit: '%', domain: [-100, 100] } : channel), { key: 'pedals', label: '페달', unit: '%', domain: [0, 100] }];
-  const channels = channelOrder.map(key => channelCatalog.find(c => c.key === key)).filter(item => item && (channelMode === 'all' || !['steering', 'gear'].includes(item.key)) && (pedalOverlay ? !['brake', 'throttle'].includes(item.key) : item.key !== 'pedals')).map(item => item.key === 'delta' && scopedReplay ? { ...item, label: '구간 내 차이' } : item);
+  const supportedChannels = useMemo(() => availableChannels(channelOrder, [...CHANNELS, { key: 'pedals' }], comparison.rows), [channelOrder, comparison.rows]);
+  const channels = supportedChannels.map(c => channelCatalog.find(item => item.key === c.key)).filter(item => item && (channelMode === 'all' || !['steering', 'gear', 'rearSlip', 'bodyBeta'].includes(item.key)) && (pedalOverlay ? !['brake', 'throttle'].includes(item.key) : item.key !== 'pedals')).map(item => item.key === 'delta' && scopedReplay ? { ...item, label: '구간 내 차이' } : item);
   const bars = timelineHeights(corners);
   const isOwnBest = isBestLap(data.laps.find(l => String(l.lap_number) === lap && l.status === 'VALID'), data.laps);
   const isReferenceBest = !external.length && isBestLap(data.laps.find(l => String(l.lap_number) === reference && l.status === 'VALID'), data.laps);

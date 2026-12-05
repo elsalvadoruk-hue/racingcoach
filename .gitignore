@@ -108,6 +108,15 @@
 !/scripts/overlay_rendering.py
 !/scripts/overlay_studio_view.py
 !/scripts/overlay_preview.py
+!/scripts/overlay_slip.py
+!/scripts/overlay_slip_live.py
+!/scripts/overlay_slip_replay.py
+!/scripts/replay_slip_pipeline.py
+!/scripts/replay_slip_feedback.py
+!/scripts/capture_slip_source.py
+!/scripts/check_slip_capture.py
+!/scripts/import_slip_passes.py
+!/scripts/review_slip_pair.py
 !/scripts/overlay_commands.py
 !/scripts/overlay_race_result.py
 !/scripts/assets/

@@ -688,6 +688,10 @@ class PreparationTests(unittest.TestCase):
         self.assertGreater(len(radio_phrases.catalog()), 15000)
 
     def test_everything_is_fetched_once_and_then_driving_needs_no_synthesis(self):
+        from local_question_audio import UNAVAILABLE
+        from slip_audio import WORDINGS
+        self.assertNotIn(UNAVAILABLE, self.job.items())
+        self.assertFalse(WORDINGS.intersection(self.job.items()))
         before = self.job.status()
         self.assertEqual((before['state'], before['ready']), ('IDLE', 0))
         self.assertEqual(before['characters_missing'], sum(len(text) for _, text in self.job.items()))

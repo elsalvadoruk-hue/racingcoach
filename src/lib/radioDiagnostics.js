@@ -35,7 +35,19 @@ export function observeRadioWait(wait, reason, now = Date.now()) {
 export function snapshotRadioWait(wait) {
   return wait?.observations ? { scope: 'QUEUE_OBSERVATIONS', observations: wait.observations,
     elapsed_ms: wait.elapsed_ms, reasons: { ...wait.reasons }, last_reason: wait.last_reason,
+    ...(wait.window ? { window: { ...wait.window } } : {}),
     ...(wait.preparation ? { preparation: { ...wait.preparation } } : {}) } : undefined;
+}
+
+// Latest and maximum observed budgets for this gate, not an exact SDK timeline.
+export function observeRadioWindow(wait, gate, required, available, learnedLaps) {
+  if (!wait || !['strict', 'brief', 'immediate'].includes(gate)) return;
+  const seconds = value => Number.isFinite(value) && value >= 0 ? Math.min(120, value) : null;
+  const current = seconds(available);
+  const previous = wait.window?.gate === gate ? wait.window.max_available_s : null;
+  wait.window = { gate, required_s: seconds(required), available_s: current,
+    max_available_s: current == null ? previous : Math.max(current, previous ?? 0),
+    learned_laps: Number.isInteger(learnedLaps) && learnedLaps >= 0 ? Math.min(3, learnedLaps) : null };
 }
 
 export function observeRadioPreparation(wait, status, now = Date.now(), details = {}) {

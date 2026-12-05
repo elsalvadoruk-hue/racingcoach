@@ -17,6 +17,7 @@ class SpeechShortcuts:
         self.listeners = {}
         self.down = {'local': False, 'cloud': False}
         self.blocked, self.game = set(), None
+        self.primed = False
 
     def settings(self):
         if not self.loaded:
@@ -71,6 +72,7 @@ class SpeechShortcuts:
         temporary.replace(self.path)
         self.release()
         self.game = None
+        self.primed = False
         self.rows, self.revision = rows, value['revision']
         return value
 
@@ -92,15 +94,18 @@ class SpeechShortcuts:
                 q.put_nowait({'type': 'ptt', 'down': down})
 
     def poll(self, held, game, capturing=False):
-        if game != self.game:
+        # Game identifies the live context, not the foreground window. None is
+        # also usable; prime separately so a held button cannot start on attach.
+        if not self.primed or game != self.game:
             self.release()
             self.blocked = set(held)
             self.game = game
+            self.primed = True
         if capturing:
             self.blocked.update(held)
         self.blocked.intersection_update(held)
         for channel, binding in self.rows.items():
-            pressed = bool(game and not capturing and binding and binding['code'] in held - self.blocked)
+            pressed = bool(not capturing and binding and binding['code'] in held - self.blocked)
             if pressed != self.down[channel]:
                 self.down[channel] = pressed
                 self.emit(channel, pressed)
@@ -111,6 +116,7 @@ class SpeechShortcuts:
         q = asyncio.Queue(maxsize=16)
         if not self.listeners:
             self.game = None
+            self.primed = False
         self.listeners[q] = channel
         self.buttons.clients[q] = False
         if self.buttons.task is None or self.buttons.task.done():

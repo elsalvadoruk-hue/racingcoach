@@ -1,4 +1,14 @@
-import { encodeWav } from './voiceAudio';
+import { encodeWav, informationFits, informationWindow } from './voiceAudio';
+
+test('brief budgets use their own learned window and keep absent-field compatibility', () => {
+  const sample = { workload_in_s: 0, brief_workload_in_s: 6, speech_hold_s: 1 };
+  expect(informationFits(sample, 3, true)).toBe(true);
+  expect(informationFits(sample, 3)).toBe(false);
+  expect(informationFits({ ...sample, brief_workload_in_s: 2 }, 3, true)).toBe(false);
+  expect(informationWindow({ workload_in_s: 6 }, true)).toBe(6);
+  expect(informationWindow({ workload_in_s: 6, brief_workload_in_s: null }, true)).toBeNull();
+  expect(informationWindow({ workload_in_s: 6, brief_workload_in_s: 0 }, true)).toBe(0);
+});
 
 const decode = (encoded) => new DataView(Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0)).buffer);
 test('recorded chunks become a 16kHz mono PCM WAV with clipped signed samples', () => {

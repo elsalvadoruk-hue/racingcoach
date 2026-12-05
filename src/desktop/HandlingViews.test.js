@@ -88,7 +88,7 @@ test('countersteering is separate from the personal baseline and missing compari
   render(<><HandlingBadges items={[{ ...item, kind: 'countersteer' }]} /><HandlingDetail items={[{ ...item, kind: 'countersteer', time_cost_s: null }]} coverage={[{ classifiable: 0, unknown: 5 }]} /></>);
   expect(screen.getByLabelText('내 다른 랩 대비 차 거동').querySelector('[data-kind=countersteer]')).toHaveClass('text-foreground');
   expect(screen.getByRole('article', { name: '회전 · 반대 방향 조향' })).toHaveTextContent('차가 도는 반대쪽으로 핸들을 돌린 순간');
-  expect(screen.getByText('이 코너는 비슷하게 지난 내 다른 랩이 부족해서 평소와 비교하지 못했습니다(랩별 제동·회전·가속 5번 중 0번 비교).')).toBeInTheDocument();
+  expect(screen.getByText('랩별 제동·회전·가속 5번 중 0번을 평소와 비교했습니다. 나머지 5번은 비교에 필요한 조건을 충족하지 못했습니다.')).toBeInTheDocument();
   expect(screen.getByText(/문제가 있다는 뜻도, 없다는 뜻도 아닙니다/)).toBeInTheDocument();
 });
 
@@ -112,7 +112,7 @@ test('a reference repeat never pushes a supported repeat out of the top three', 
 
 test('partial and full comparison counts are written in plain words', () => {
   const { rerender } = render(<HandlingDetail items={[item]} coverage={[{ classifiable: 12, unknown: 18 }]} />);
-  expect(screen.getByText('랩별 제동·회전·가속 30번 중 12번을 평소와 비교했습니다. 나머지 18번은 비슷하게 지난 랩이 부족했습니다.')).toBeInTheDocument();
+  expect(screen.getByText('랩별 제동·회전·가속 30번 중 12번을 평소와 비교했습니다. 나머지 18번은 비교에 필요한 조건을 충족하지 못했습니다.')).toBeInTheDocument();
   rerender(<HandlingDetail items={[item]} coverage={[{ classifiable: 30, unknown: 0 }]} />);
   expect(screen.getByText('랩별 제동·회전·가속 30번을 모두 평소와 비교했습니다.')).toBeInTheDocument();
   expect(screen.queryByText(/문제가 있다는 뜻도/)).not.toBeInTheDocument();
@@ -143,4 +143,30 @@ test('a tendency seen on only one or two laps is read as possibly chance', () =>
   expect(card).toHaveTextContent('10랩 중 1랩');
   expect(card).toHaveTextContent('한두 랩에서만 나온 일이라 우연일 수 있습니다');
   expect(card).not.toHaveTextContent('확인 필요');
+});
+
+test('missing comparison reasons remain visible with the introduction closed and never sum overlapping counts', () => {
+  localStorage.setItem(HANDLING_EXPLANATION_KEY, 'false');
+  render(<HandlingDetail coverage={[
+    { phase: 'braking', classifiable: 0, unknown: 5, unknown_reasons: { reference_laps_shortage: 5, inputs_not_comparable: 4 } },
+    { phase: 'rotation', classifiable: 0, unknown: 5, unknown_reasons: { lateral_not_comparable: 5, noise_unknown: 3 } },
+  ]} />);
+  const reasons = screen.getByRole('note', { name: '비교하지 못한 이유' });
+  expect(reasons).toBeVisible();
+  expect(reasons).toHaveTextContent('제동 · 비교할 다른 랩 부족');
+  expect(reasons).toHaveTextContent('속도·페달·조향 조건 차이');
+  expect(reasons).toHaveTextContent('회전 · 횡가속도 조건 차이');
+  expect(reasons).toHaveTextContent('평소 변동 폭 미확인');
+  expect(reasons).toHaveTextContent('한 단계에 여러 이유가 겹칠 수 있습니다');
+  expect(reasons).not.toHaveTextContent('17번');
+  expect(screen.queryByRole('article')).not.toBeInTheDocument();
+});
+
+test('legacy and future reason codes stay unknown; successful comparisons do not show stale reasons', () => {
+  const { rerender } = render(<HandlingDetail coverage={[{ classifiable: 0, unknown: 2 }]} />);
+  expect(screen.getByRole('note')).toHaveTextContent('이 기록에는 구체적인 보류 이유가 없습니다');
+  rerender(<HandlingDetail coverage={[{ phase: 'drive', classifiable: 0, unknown: 1, unknown_reasons: { future_code: 1 } }]} />);
+  expect(screen.getByRole('note')).toHaveTextContent('이 기록에는 구체적인 보류 이유가 없습니다');
+  rerender(<HandlingDetail coverage={[{ phase: 'drive', classifiable: 2, unknown: 0, unknown_reasons: { noise_unknown: 2 } }]} />);
+  expect(screen.queryByRole('note')).not.toBeInTheDocument();
 });

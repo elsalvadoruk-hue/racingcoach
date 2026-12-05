@@ -383,10 +383,10 @@ class ButtonRadio:
                         previous[group] = values
                 captures = [q for q, capture in self.clients.items() if capture]
                 speech = getattr(self, 'speech_inputs', None)
-                assigned = self.shortcuts.get(game, []) + (speech.shortcuts() if speech and game else [])
+                assigned = self.shortcuts.get(game, []) + (speech.shortcuts() if speech else [])
                 now_keys = native.shortcuts_down(assigned)
                 if speech:
-                    speech.poll(now_keys.union(*previous.values()), game if game == self.coach.live.game else None, bool(captures))
+                    speech.poll(now_keys.union(*previous.values()), self.coach.live.game, bool(captures))
                 if captures:
                     if edges:
                         for queue in captures:
@@ -551,10 +551,12 @@ def register(router, coach, spotter_audio=None):
             context['corner_coach'] = {'last_lap': receipt['review']}
             context['review_lap_number'] = receipt['lap']
         result = await asyncio.to_thread(service.render, receipt['items'], context, driving=True)
-        if not result['parts']:
-            unavailable = '지금은 확인할 수 없어.'
+        diagnostics = result.get('button_request') or {}
+        if not result['parts'] and diagnostics.get('missing_data') and not diagnostics.get('missing_audio'):
+            from local_question_audio import UNAVAILABLE, read_unavailable
+            unavailable = UNAVAILABLE[1]
             try:
-                clip = await asyncio.to_thread(coach.fixed_audio.read_prepared, 'coach', unavailable)
+                clip = await asyncio.to_thread(read_unavailable, service)
             except (OSError, ValueError, KeyError):
                 pass
             else:

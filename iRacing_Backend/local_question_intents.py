@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-VERSION = 12
+VERSION = 21
 # Alternatives describe intent, not exact sentences. More than one matching
 # intent is deliberately withheld; raw recognition text remains in the log.
 EXAMPLES = {
@@ -51,6 +51,7 @@ EXAMPLES = {
     'report_pit': ['피트 전략 보고', '피트 상황 요약해줘', '피트 종합 보고해줘'],
     'fuel_save': ['연료 아끼면 끝까지 가능해', '완주하려면 랩당 얼마나 써야 해', '아껴서 피트 안 하고 갈 수는 없어'],
     'corner_repeat': ['같은 코너에서 계속 잃어', '지난 랩 손실이 반복되고 있어', '손실이 이번 랩만 그런 거야'],
+    'slip_recent': ['방금 코너 어땠어', '직전 코너 알려줘', '방금 코너 슬립앵글 알려줘'],
 }
 
 # Full-clause matching for the added commands. A word inside an unrelated
@@ -70,7 +71,9 @@ def _rival_comparison(noun, terms):
 
 
 _EXPANDED = {
+    'slip_recent': r'(?:방금|직전)(?:지나온|통과한)?코너(?:어땠어|어땠나요|어땠는지|슬립(?:앵글|각도)?)?',
     'sof': r'(?:이번경기|현재|클래스)?(?:sof|소프|에스오에프)',
+    'fuel_range': r'(?:현재)?(?:(?:남은)?(?:연료|기름)(?:로|으로))?주행가능랩수',
     'fuel_finish': r'(?:(?:이|지금|현재)?(?:연료|기름)(?:로)?(?:끝까지|완주)(?:갈|할)?수있(?:어|을까)|(?:끝까지|완주까지|완주)(?:연료|기름)(?:가)?(?:충분(?:해)?|얼마나부족(?:해)?|부족(?:해)?)|(?:연료|기름)(?:가)?(?:끝까지|완주까지)(?:충분(?:해)?|부족(?:해)?))',
     'fuel_add': r'(?:(?:이번)?(?:피트(?:에서|에)?)?(?:연료|기름)(?:를)?(?:몇리터|얼마나)(?:더)?(?:넣어|넣어야해|채워야해|채워)|(?:이번피트|추가|추천)?급유량)',
     'race_time': r'(?:(?:경기|레이스|세션)?(?:남은시간|몇분남았어|시간얼마나남았어)|(?:경기|레이스|세션)(?:종료|끝)(?:까지)?얼마나남았어)',
@@ -92,6 +95,10 @@ _EXPANDED = {key: re.compile(r'(?:지금)?' + value + _ENDING) for key, value in
 def normalize(text):
     text = unicodedata.normalize('NFKC', text).lower()
     return re.sub(r'[^가-힣a-z0-9]', '', text)
+
+
+_EXAMPLE_CLAUSES = {topic: frozenset(normalize(text) for text in phrases)
+                    for topic, phrases in EXAMPLES.items()}
 
 
 # Token boundaries also accept common ASR output with no space before the
@@ -118,13 +125,14 @@ _TRAIN_CONTEXT = re.compile(r'간격|몇초|얼마나붙|랩당.*(?:좁|줄|빨|
 _TRAIN_LITERAL = re.compile(r'기차역|전기차|열차|철도|승차|시간표|출발|도착|표값|기차표|역까지|기차놀이')
 _TRAIN_UNSUPPORTED = re.compile(r'순위|몇등|몇위|랩타임|베스트|델타|코너')
 _BEHIND_TOPICS = frozenset(['behind', 'closing_behind', 'stops_behind', 'stint_behind'])
-
 # Sources include labelled recordings, the frozen synthetic comparison and
 # unlabelled speech logs. Log-derived rules are narrow contextual interpretations,
 # not independent ASR ground truth. Never replace substrings in unrelated requests.
-_OBSERVED_CORRECTIONS = tuple((re.compile(context), re.compile(source), target, topic)
+_OBSERVED_CORRECTIONS = tuple((re.compile(context), re.compile(source), target, topic,
+                               '관측된 표현과 질문 전체 문맥 일치')
     for context, source, target, topic in [
         (r'(?:지금|현재)?남은열요(?:알려줘|알려주세요|얼마야)?', r'열\s*요', '연료', 'fuel'),
+        (r'(?:지금|현재)?남은열료(?:가|는)?(?:알려줘|알려주세요|얼마(?:야|지|죠))?(?:요)?', r'열\s*료', '연료', 'fuel'),
         (r'(?:지금|현재)?등기상황보고(?:해줘|해주세요|해줄래)?', r'등기', '경기', 'report_race'),
         (r'(?:지금|현재)?(?:열려|연류)(?:가)?얼마나남았어(?:요)?', r'열려|연류', '연료', 'fuel'),
         (r'(?:내)?(?:방금|지난|직전|최근)레타임(?:알려줘|얼마야|몇초야)?', r'레\s*타임', '랩타임', 'last'),
@@ -133,6 +141,82 @@ _OBSERVED_CORRECTIONS = tuple((re.compile(context), re.compile(source), target, 
         (r'(?:지금)?앞착(?:이|랑|와)?간격(?:알려줘)?', r'앞착', '앞차', 'ahead'),
         (r'클래스선도(?:최근|지난|방금)?랩타임(?:알려줘)?', r'선도', '선두', 'leader_lap'),
     ])
+
+# The user explicitly identified "몇냄" as "몇 랩" (2026-12-03).
+# Neighbouring recorded attempts are bounded variants, not independently
+# labelled audio. Repair only a complete remaining-laps question. In particular,
+# keep fuel range distinct from race laps and never repair a pit command.
+_LAP_REMAINING = (r'(?:이나|이|가)?(?:더)?(?:남았(?:어|지|니|냐|나요|죠|습니까)'
+                  r'|남은거(?:야|지)|남았는지(?:알려줘|알려주세요))(?:요)?')
+_OBSERVED_CORRECTIONS += tuple(
+    (re.compile(context + token + _LAP_REMAINING), re.compile(source), '몇 랩', topic, reason)
+    for token, source, reason in [
+        (r'몇냄', r'몇\s*냄', '사용자가 확인한 몇냄→몇 랩 매핑·남은 랩 질문 문맥'),
+        (r'(?:몇맴|연냄|몇넷|몇년)', r'몇\s*(?:맴|넷|년)|연\s*냄',
+         '사용자 요청의 몇 랩 매핑을 같은 로그의 남은 랩 질문 변형에 적용'),
+    ]
+    for context, topic in [
+        (r'(?:지금|현재)?(?:(?:이번)?(?:경기|레이스)(?:는|에서)?)?', 'laps'),
+        (r'(?:지금|현재)?(?:남은)?(?:연료|기름)(?:로|으로|는|가)?', 'fuel_range'),
+    ]
+)
+_OBSERVED_CORRECTIONS += ((
+    re.compile(r'(?:지금|현재)?몇냄남았어몇남았어'),
+    re.compile(r'몇\s*냄\s*남았어[\s,.!?]*몇\s*남았어'), '몇 랩 남았어', 'laps',
+    '사용자가 확인한 몇냄→몇 랩 매핑·기록된 질문 끝의 불완전 반복 정리'),)
+_OBSERVED_CORRECTIONS += ((
+    re.compile(r'(?:잠은|나은)열료(?:알려줘|알려주세요|알려줄래|알려줘요)'),
+    re.compile(r'(?:잠은|나은)\s*열\s*료'), '남은 연료', 'fuel',
+    '2026-12-05 저장된 잠은/나은 열료 표현과 짧은 요청꼬리의 예상 조합·원음 정답 미확인'),)
+
+# Whole recorded phrases only: adjacent rephrasing is contextual evidence,
+# whereas comparison-window labels are supplied reference text. Neither is a
+# general phonetic substitution or permission to infer an executable command.
+_OBSERVED_CORRECTIONS += tuple(
+    (re.compile(normalize(raw)), re.compile(r'[\s,.!?]*'.join(map(re.escape, normalize(raw)))),
+     target, topic, evidence)
+    for raw, target, topic, evidence in [
+        *[(raw, target, topic, '연속 로그의 재발화와 기록된 전체 문장 문맥') for raw, target, topic in [
+            ('너무넬료', '남은 연료', 'fuel'),
+            ('랩은 연료', '남은 연료', 'fuel'),
+            ('다음은 연료', '남은 연료', 'fuel'),
+            ('땀은 열려 올려줘', '남은 연료 알려줘', 'fuel'),
+            ('남은 열 얼마지', '남은 연료 얼마지', 'fuel'),
+            ('몇디야', '몇 등이야', 'position'),
+            ('현재 몇 이야', '현재 몇 위야', 'position'),
+            ('순이', '순위', 'position'),
+            ('억찰랑 거리', '앞차랑 거리', 'ahead'),
+            ('주차의 간격', '뒤차의 간격', 'behind'),
+            ('지차보다 내가 어디 어디서 느야', '뒤차보다 내가 어디서 느려', 'behind_loss'),
+            ('연랩 더 달릴 수 있을까', '연료로 몇 랩 더 달릴 수 있을까', 'fuel_range'),
+            ('차 안 기가 알려줘', '차 간격 알려줘', None),
+        ]],
+        *[(raw, target, topic, '기존 모델 비교 녹음의 입력 정답과 기록된 전체 문장') for raw, target, topic in [
+            ('평균 연기약', '평균 연비 알려줘', 'fuel_average'),
+            ('피트 후에 성복디수', '피트 후 예상 복귀 순위', 'pit_rejoin'),
+            ('뒤차가 랩담 얼마나 좋지', '뒤차가 랩당 얼마나 좁혀', 'closing_behind'),
+            ('이름으로 몇 바퀴습니다', '기름으로 몇 바퀴 더 탈 수 있어', 'fuel_range'),
+            ('연료', '현재 연료', 'fuel'),
+        ]],
+        *[(raw, target, topic, '저장된 전체 질문 문맥에 한정한 추정 보정·원음 정답 미확인') for raw, target, topic in [
+            ('의료로 몇 바퀴 돌 수 있어', '연료로 몇 바퀴 돌 수 있어', 'fuel_range'),
+            ('남은 열려 얼마지', '남은 연료 얼마지', 'fuel'),
+            ('남은 열여 얼마지', '남은 연료 얼마지', 'fuel'),
+        ]],
+        *[(raw, target, topic, '2026-12-04 연속 시험 로그의 재발화·전체 질문 문맥에 한정한 추정, 원음 정답 미확인') for raw, target, topic in [
+            ('주행 가능 맵수', '주행 가능 랩수', 'fuel_range'),
+            ('연료 몇 년 남았서', '연료 몇 랩 남았어', 'fuel_range'),
+            ('현재 패스트랩은', '현재 베스트랩은', 'best'),
+            ('지한 랩타임', '지난 랩타임', 'last'),
+        ]],
+        *[(raw, target, topic, '2026-12-05 저장 로그의 재발화·전체 질문 문맥에 한정한 추정, 원음 정답 미확인') for raw, target, topic in [
+            ('다음은 연료알 요죠', '남은 연료 알려줘', 'fuel'),
+            ('잠은 열료', '남은 연료', 'fuel'),
+            ('나은 열료', '남은 연료', 'fuel'),
+            ('연료 몇니터 넣어야 될까', '연료 몇 리터 넣어야 될까', 'fuel_add'),
+        ]],
+    ]
+)
 
 _RECENT_RIVAL_TIME = re.compile(
     r'(앞차|뒤차|전방차량|후방차량)(?:의|가|는)?(?:지난|최근|직전|방금)'
@@ -162,18 +246,28 @@ def classify(text, game='iracing'):
             return target
         canonical = pattern.sub(replace, canonical)
     status, note = ('normalized' if changes else 'none'), ''
-    for context, source, target, topic in _OBSERVED_CORRECTIONS:
+    for context, source, target, topic, reason in _OBSERVED_CORRECTIONS:
         if context.fullmatch(normalize(canonical)):
             proposed = source.sub(target, canonical)
             if proposed != canonical and _classify(proposed, game)['topic'] == topic:
                 changes.append({'from': source.search(canonical).group(), 'to': target,
-                                'kind': 'context', 'reason': '관측된 표현과 질문 전체 문맥 일치'})
+                                'kind': 'context', 'reason': reason})
                 canonical, status = proposed, 'corrected'
                 break  # Do not cascade guessed substitutions.
     result = _classify(canonical, game)
+    from local_question_phonetics import repair
+    from local_question_language import complete_phonetic_clause
+    anticipated = None if status == 'corrected' else repair(
+        canonical, lambda value: _classify(value, game),
+        lambda value, topic: complete_phonetic_clause(value, topic)
+            or normalize(value) in _EXAMPLE_CLAUSES.get(topic, ())
+            or bool(topic in _EXPANDED and _EXPANDED[topic].fullmatch(normalize(value))))
+    if anticipated is not None:
+        canonical, result, status = anticipated['text'], anticipated['result'], anticipated['status']
+        changes.extend(anticipated['corrections'])
     # This confusion was reported by a user. It is not a general rule that
     # every similar-sounding Korean word should turn into a racing noun.
-    if '기차' in normalize(canonical):
+    if anticipated is None and '기차' in normalize(canonical):
         compact = normalize(canonical)
         proposed = _TRAIN.sub('뒤차', canonical)
         candidate = _classify(proposed, game)
@@ -219,6 +313,17 @@ def _classify_legacy(text, game='iracing'):
     # quantities must not silently turn into the player's own fuel/position.
     if has(r'말하지|알려주지|묻는게아니|아니고|하지마|취소|됐어|그만|말고'):
         return {'topic': None, 'reason': 'unsupported', 'candidates': []}
+    # A damaged lap-count word that did not match a complete observed question
+    # must not disappear and leave a fallback answer in litres.
+    if has(r'연료|기름') and has(r'몇냄|몇맴|연냄|몇넷|몇년'):
+        return {'topic': None, 'reason': 'unsupported', 'candidates': [],
+                'correction_note': '연료 잔량인지 주행 가능 랩 수인지 한 문장으로 다시 말씀해 주세요.'}
+    if has(r'다른차|상대차'):
+        return {'topic': None, 'reason': 'unsupported', 'candidates': [],
+                'correction_note': '어느 차량인지 확인할 수 없습니다. 대상 차량을 포함해 질문해 주세요.'}
+    if has(r'(?:랩수|맵수)(?:와|랑|하고|이랑)'):
+        return {'topic': None, 'reason': 'ambiguous', 'candidates': [],
+                'correction_note': '주행 가능 랩 수와 다른 정보는 한 가지씩 질문해 주세요.'}
     if _CURRENT_PRESSURE.fullmatch(t):
         return {'topic': None, 'reason': 'unsupported', 'candidates': [],
                 'correction_note': '현재 타이어 실측 공기압 질문은 아직 지원하지 않습니다. 피트 교체 공기압 설정은 현재 실측값과 다릅니다.'}
@@ -227,10 +332,16 @@ def _classify_legacy(text, game='iracing'):
     expanded = [key for key, pattern in _EXPANDED.items()
                 if pattern.fullmatch(t) or t in {normalize(s) for s in EXAMPLES[key]}]
     if expanded:
+        if expanded == ['slip_recent'] and game != 'iracing':
+            return {'topic':None, 'reason':'unsupported_game', 'candidates':expanded,
+                    'correction_note':'방금 코너의 실시간 슬립 질문은 현재 iRacing에서 지원합니다.'}
         if expanded == ['sof'] and game != 'iracing':
             return {'topic':None,'reason':'unsupported_game','candidates':expanded}
         return {'topic': expanded[0] if len(expanded) == 1 else None,
                 'reason': 'matched' if len(expanded) == 1 else 'ambiguous', 'candidates': expanded}
+    if has(r'방금|직전') and has('코너'):
+        return {'topic': None, 'reason': 'unsupported', 'candidates': [],
+                'correction_note': '방금 코너 관측은 “방금 코너 어땠어”처럼 한 가지로 질문해 주세요.'}
     # An unmatched section comparison must not fall back to a gap/closing-rate
     # answer just because "뒤차" and "빨라" occur somewhere in the sentence.
     if has(r'앞차|뒤차|전방차량|후방차량') and has(r'보다|한테') and has(r'어디서|어느코너|어느구간|구간|코너'):
@@ -243,7 +354,7 @@ def _classify_legacy(text, game='iracing'):
         return {'topic': None, 'reason': 'unsupported', 'candidates': []}
     if has(r'\d+위|(?:[2-9]|[1-9]\d+)(?:위|등)|\d+번차|전체선두|종합선두|다른클래스|아이레이팅|라이선스'):
         return {'topic': None, 'reason': 'unsupported', 'candidates': []}
-    if has(r'선두|일등|1등|앞차|뒤차') and has(r'베스트|최고|가장빠른|제일빠른'):
+    if has(r'선두|일등|1등|앞차|뒤차') and has(r'베스트|패스트|최고|가장빠른|제일빠른'):
         return {'topic': None, 'reason': 'unsupported', 'candidates': []}
     if has(r'인시던트|급유|제한속도|속도제한|상황보고|종합보고|요약'):
         return {'topic': None, 'reason': 'unsupported', 'candidates': []}

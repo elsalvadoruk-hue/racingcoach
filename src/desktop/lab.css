@@ -259,7 +259,7 @@ body { min-width: 1100px; }
 .lab-body { display: grid; grid-template-columns: 68px minmax(0, 1fr); min-height: 0; }
 .app-rail { display: flex; flex-direction: column; align-items: center; justify-content: space-between; border-right: 1px solid hsl(var(--border)); padding: 24px 0 16px; background: hsl(var(--card) / .5); }
 .rail-upper, .rail-lower { display: flex; flex-direction: column; align-items: center; gap: 16px; }.rail-lower { gap: 12px; }.rail-lower [data-orientation] { width: 28px; }.rail-version { font-size: 9px; letter-spacing: 2px; color: hsl(var(--muted-foreground)); }
-.lab-main { display: grid; grid-template-rows: 102px minmax(0, 1fr) 118px; min-width: 0; min-height: 0; padding: 0 24px 14px; gap: 16px; }
+.lab-main { position: relative; display: grid; grid-template-rows: 102px minmax(0, 1fr) 118px; min-width: 0; min-height: 0; padding: 0 24px 14px; gap: 16px; }
 .session-bar { display: flex; align-items: center; gap: 28px; border-bottom: 1px solid hsl(var(--border)); }
 .session-title { flex: 1; min-width: 225px; }.eyebrow { font-size: 10px; letter-spacing: 1.8px; color: hsl(var(--muted-foreground)); font-weight: 600; }
 .session-title h1 { font-size: 23px; letter-spacing: -.7px; font-weight: 650; margin: 3px 0 4px; }

@@ -7,6 +7,113 @@ from local_speech_enhancement import eligible, select
 
 
 class SpeechLogLinkingTests(unittest.TestCase):
+    def test_other_recorded_phrases_map_to_their_specific_question(self):
+        cases = [
+            ('너무넬료.', 'fuel'), ('랩은 연료.', 'fuel'), ('다음은 연료.', 'fuel'),
+            ('땀은 열려 올려줘.', 'fuel'), ('남은 열 얼마지?', 'fuel'),
+            ('몇디야.', 'position'), ('현재 몇 이야.', 'position'), ('순이?', 'position'),
+            ('억찰랑 거리.', 'ahead'), ('주차의 간격.', 'behind'),
+            ('지차보다 내가 어디 어디서 느야?', 'behind_loss'),
+            ('연랩 더 달릴 수 있을까?', 'fuel_range'),
+            ('평균 연기약.', 'fuel_average'), ('피트 후에 성복디수.', 'pit_rejoin'),
+            ('뒤차가 랩담, 얼마나 좋지?', 'closing_behind'),
+            ('이름으로 몇 바퀴습니다.', 'fuel_range'), ('연료.', 'fuel'),
+        ]
+        for raw, topic in cases:
+            with self.subTest(text=raw):
+                result = classify(raw)
+                self.assertEqual(result['topic'], topic)
+                self.assertEqual(result['correction_status'], 'corrected')
+                self.assertTrue(result['corrections'][0]['reason'])
+                self.assertIsNone(parse(raw))
+
+    def test_other_mappings_do_not_erase_subject_negation_time_amount_or_actions(self):
+        phrases = ('너무넬료', '랩은 연료', '다음은 연료', '땀은 열려 올려줘', '남은 열 얼마지',
+                   '몇디야', '현재 몇 이야', '순이', '억찰랑 거리', '주차의 간격',
+                   '지차보다 내가 어디 어디서 느야', '연랩 더 달릴 수 있을까', '평균 연기약',
+                   '피트 후에 성복디수', '뒤차가 랩담 얼마나 좋지', '이름으로 몇 바퀴습니다', '연료')
+        for phrase in phrases:
+            for text in ('앞차 '+phrase, '어제 '+phrase, phrase+' 말하지 마', phrase+' 그리고 순위',
+                         phrase+' 15리터 설정', phrase+' 취소'):
+                with self.subTest(text=text):
+                    result = classify(text)
+                    self.assertNotEqual(result['correction_status'], 'corrected')
+                    self.assertFalse((parse(text) or {}).get('calls'))
+        for text in ('순이 어디 있어', '주차 간격 규정', '내가 지차보다 어디서 빨라',
+                     '지차가 나보다 어디서 느려', '앞차 억찰랑 거리', '열 얼마야'):
+            self.assertNotEqual(classify(text)['correction_status'], 'corrected')
+
+    def test_confirmed_remaining_lap_misrecognitions(self):
+        for game in ('iracing', 'lmu'):
+            for text in ('몇냄 남았어.', '몇맴 남았어?', '연냄 남았어.', '몇넷 남았어.',
+                         '몇년 남았어.', '몇 냄 남았나요?', '현재 레이스 몇 맴이나 남았어요?',
+                         '몇냄 남았는지 알려 주세요', '몇냄 남았어 몇 남았어.'):
+                with self.subTest(text=text, game=game):
+                    result = classify(text, game)
+                    self.assertEqual(result['topic'], 'laps')
+                    self.assertEqual(result['correction_status'], 'corrected')
+                    self.assertIn('몇 랩', result['normalized_text'])
+                    self.assertTrue(result['corrections'][0]['reason'])
+                    self.assertIsNone(parse(text))
+                    self.assertFalse(eligible(text, game))
+
+    def test_corrected_lap_word_preserves_fuel_quantity(self):
+        for text in ('연료 몇냄 남았어', '지금 연료로 몇 맴 남았어요', '기름으로 몇넷 더 남았어'):
+            with self.subTest(text=text):
+                result = classify(text)
+                self.assertEqual(result['topic'], 'fuel_range')
+                self.assertEqual(result['correction_status'], 'corrected')
+                self.assertIsNone(parse(text))
+
+    def test_lap_mapping_does_not_replace_arbitrary_words_targets_or_commands(self):
+        for text in ('몇냄', '졸업까지 몇년 남았어', '계약 몇년 남았어', '몇 년 살았어',
+                     '앞차 몇냄 남았어', '뒤차 몇맴 남았어', '앞차 연료 몇냄 남았어',
+                     '몇냄 남았어 말하지 마', '몇냄 남았어 그리고 순위', '어제 몇냄 남았어',
+                     '몇냄 남았어 취소', '피트 몇냄 남았어', '연료 몇냄 남았어 15리터 설정',
+                     '몇냄 남았어 몇 분 남았어', '몇냄 남았어 몇 리터 남았어'):
+            with self.subTest(text=text):
+                result = classify(text)
+                self.assertIsNone(result['topic'])
+                self.assertNotEqual(result['correction_status'], 'corrected')
+                self.assertIsNone(parse(text))
+                self.assertIsNone(select(text, '피트 급유 15리터', 'iracing'))
+        for text, topic in (('몇 랩 남았어', 'laps'), ('몇 분 남았어', 'race_time'),
+                            ('연료 몇 랩 남았어', 'fuel_range'), ('앞차 스틴트 몇 랩째야', 'stint_ahead')):
+            self.assertEqual(classify(text)['topic'], topic)
+
+    def test_recorded_fuel_typo_uses_only_a_complete_remaining_fuel_question(self):
+        for text in ('남은 열료 알려줘.', '남은 열료 얼마지?', '현재 남은 열 료 알려 주세요'):
+            with self.subTest(text=text):
+                result = classify(text)
+                self.assertEqual(result['topic'], 'fuel')
+                self.assertEqual(result['correction_status'], 'corrected')
+                self.assertIn('연료', result['normalized_text'])
+                self.assertIsNone(parse(text))
+        for text in ('열료', '앞차 남은 열료 알려줘', '남은 열료 말하지 마',
+                     '남은 열료 그리고 순위', '어제 남은 열료 얼마지', '남은 열료 15리터 설정',
+                     '피트 남은 열료', '남은 열료 취소'):
+            with self.subTest(text=text):
+                result = classify(text)
+                self.assertIsNone(result['topic'])
+                self.assertNotEqual(result['correction_status'], 'corrected')
+                self.assertIsNone(parse(text))
+
+        # December 5 explicitly adds anticipated phonetic families to complete
+        # read-only questions, while retaining the quantity as range, not litres.
+        result = classify('남은 열료로 몇 랩 갈 수 있어')
+        self.assertEqual(result['topic'], 'fuel_range')
+        self.assertEqual(result['corrections'][0]['kind'], 'anticipated_phonetic')
+        self.assertIsNone(parse('남은 열료로 몇 랩 갈 수 있어'))
+
+    def test_fragment_does_not_become_a_fuel_range_answer(self):
+        for text in ('연료 랩', '랩 연료'):
+            with self.subTest(text=text):
+                self.assertIsNone(classify(text)['topic'])
+                self.assertTrue(classify(text)['correction_note'])
+                self.assertIsNone(select(text, '연료 몇 랩 남았어', 'iracing'))
+        self.assertEqual(classify('연료 몇 랩 남았어')['topic'], 'fuel_range')
+        self.assertEqual(classify('랩당 연료 소비량')['topic'], 'fuel_average')
+
     def test_bounded_recorded_question_corrections(self):
         for text, topic, corrected in [
             ('남은 열요.', 'fuel', '연료'),

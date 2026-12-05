@@ -16,6 +16,7 @@ EXTRA_TOPICS = {
     'fuel_add': ('연료', '이번 피트 추가 급유량'),
     'fuel_save': ('연료', '절약해서 완주할 연료 목표'),
     'corner_repeat': ('코너 코칭', '최근 코너 손실 반복 여부'),
+    'slip_recent': ('코너 코칭', '방금 코너 슬립 관측'),
     'race_time': ('랩·세션', '경기 남은 시간'),
     'incidents': ('랩·세션', '인시던트와 한도까지 여유'),
     'incident_limit': ('랩·세션', '인시던트 한도'),
@@ -42,6 +43,44 @@ REPORTS = {
     'report_pit': ('fuel_add', 'pit_rejoin', 'pit_transit'),
 }
 RIVAL_TOPICS = {'ahead_gain', 'ahead_loss', 'behind_gain', 'behind_loss'}
+
+
+def missing_reason(topic, context):
+    """Explain unavailable evidence, without inventing a quantity or cause."""
+    if topic == 'slip_recent':
+        from slip_question import evaluate
+        return evaluate(context)['reason'] or {'topic': topic, 'code': 'slip_missing',
+                                              'message': '방금 코너의 관측값을 다시 확인해 주세요.'}
+    import button_fuel_audio
+    pit = context.get('pit_wall') or {}
+    code, message = 'measurement_missing', f'{TOPICS[topic][1]}에 필요한 측정값을 아직 확인하지 못했습니다.'
+    position = pit.get('position_status') or {}
+    if topic in ('position','ahead','behind') and isinstance(position,dict) and position.get('class_position') is None:
+        reason = position.get('reason_code')
+        if reason == 'SCORING_PROGRESS_DISAGREEMENT':
+            code, message = 'position_reconciling', '순위 집계와 주행 위치가 달라 확인 중입니다.'
+        elif reason == 'SCALAR_DISAGREEMENT':
+            code, message = 'position_reconciling', '최신 순위 표본과 집계가 달라 확인 중입니다.'
+        elif reason in ('SCORING_STALE','SCORING_TIME_MISSING','SCORING_CLOCK_ORDER'):
+            code, message = 'position_stale', '최신 순위 자료의 시각을 확인하지 못해 답변을 보류합니다.'
+        elif reason in ('PROGRESS_UNCERTAIN','PLAYER_PROGRESS_MISSING','CLASS_UNKNOWN','PLAYER_SCORING_MISSING','SCORING_POSITION_MISSING'):
+            code, message = 'position_unconfirmed', '현재 순위와 비교 대상 차량을 확인할 자료가 부족합니다.'
+        if code.startswith('position_'):
+            if topic in ('ahead','behind'):
+                message += ' ' + ('앞차' if topic=='ahead' else '뒤차') + '가 확정되면 간격을 안내할 수 있습니다.'
+            return {'topic':topic,'code':code,'message':message}
+    fuel = number(pit.get('fuel_l'))
+    snapshot_fuel = number((context.get('snapshot') or {}).get('fuel_l'))
+    if topic in ('fuel', 'fuel_range') and not any(v is not None and v >= 0 for v in (fuel, snapshot_fuel)):
+        code, message = 'fuel_level_missing', '현재 연료 잔량을 읽지 못해 계산할 수 없습니다.'
+    elif topic in ('fuel_range', 'fuel_average'):
+        value = number(pit.get('fuel_laps') if topic == 'fuel_range' else context.get('fuel_avg_l_per_lap'))
+        if value is not None and not 0 <= value <= button_fuel_audio.LIMITS[topic] / 10:
+            code, message = 'prepared_range_exceeded', '계산값이 준비된 음성의 지원 범위를 벗어났습니다. 연료 화면에서 확인해 주세요.'
+        elif (topic == 'fuel_range' and not (number(pit.get('fuel_l_per_lap')) or 0) > 0
+              or topic == 'fuel_average' and value is None):
+            code, message = 'fuel_consumption_missing', '완료한 랩의 유효한 연료 소비 기록을 아직 확인하지 못해 계산할 수 없습니다.'
+    return {'topic': topic, 'code': code, 'message': message}
 
 
 def enrich(topic, context, live):
@@ -269,6 +308,9 @@ def _groups(topic, context, style, detail):
 
 def render(topic, context, buttons, *, detail='default'):
     """Keep each labelled answer atomic; report missing fields explicitly."""
+    if topic == 'slip_recent':
+        from slip_question import render as render_slip
+        return render_slip(context, detail=detail, buttons=buttons)
     import button_fuel_audio
     packs = getattr(buttons.coach, 'custom_packs', None)
     style = ('short' if detail in ('short', 'short_explain') else button_fuel_audio.style_for(packs))

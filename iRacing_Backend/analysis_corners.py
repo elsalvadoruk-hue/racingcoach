@@ -12,8 +12,11 @@ from reference_conditions import telemetry_reference_conditions
 from practice_metrics import KEPT_METRICS
 from closed_loop_coach import first_deviation
 from handling import analyze_handling
+from slip_auxiliary import VERSION as AUXILIARY_VERSION, compare_auxiliary
 from racing_line import racing_line_context, racing_line_offsets
 import analysis_progress
+from slip_analysis import offline_reference
+from driving_observations import windows as observation_windows
 
 
 class CornerAnalysis:
@@ -301,6 +304,8 @@ class CornerAnalysis:
                 "driver_action": driver_action,
                 "target": target_metrics,
                 "reference": reference_metrics,
+                "slip_auxiliary_comparison": compare_auxiliary(
+                    (reference_metrics or {}).get('slip_auxiliary'), target_metrics.get('slip_auxiliary')),
                 "braking_band": self.speed_band(target_metrics.get("brake_speed_time"), (reference_metrics or {}).get("brake_speed_time"), True) if measurement_usable else None,
                 "drive_band": self.speed_band(target_metrics.get("drive_speed_time"), (reference_metrics or {}).get("drive_speed_time"), False) if measurement_usable else None,
             }
@@ -313,6 +318,15 @@ class CornerAnalysis:
             return sorted(results, key=lambda item: item.get("delta_s") or -999, reverse=True)
 
         ordered = sorted(results, key=lambda item: item['entry_pct'])
+        if any('slip' in item['target'] for item in ordered):
+            slip_windows = observation_windows(ordered, self.track_length_m)
+            for item in ordered:
+                if 'slip' not in item['target']:
+                    continue
+                matching = [window for window in slip_windows if str(item['id']) in window['members']]
+                window = max(matching, key=lambda value: len(value['members'])) if matching else None
+                band = offline_reference(self, target, item, window)
+                item['target'] = {**item['target'], 'slip': {**item['target']['slip'], 'reference': band}}
         line_context = racing_line_context(target, reference, self.track_length_m,
                                           [(item['entry_pct'], item['exit_pct']) for item in ordered])
         for index, corner in enumerate(ordered):
@@ -435,7 +449,7 @@ class CornerAnalysis:
         registered = getattr(self, "_grid_ids", {}).get(id(grid))
         if registered is None or registered[0] is not grid:
             return self._compute_corner_metrics(grid, entry, apex, exit_idx)
-        key = (registered[1], int(entry), int(apex), int(exit_idx))
+        key = (AUXILIARY_VERSION, registered[1], int(entry), int(apex), int(exit_idx))
         cached = self._metric_cache.get(key)
         if cached is None:
             cached = self._metric_cache[key] = self._compute_corner_metrics(grid, entry, apex, exit_idx)

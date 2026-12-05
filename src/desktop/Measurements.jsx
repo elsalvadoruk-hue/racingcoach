@@ -1,5 +1,6 @@
 import React from 'react';
 import RacingLine from './RacingLine';
+import SlipSummary from './SlipSummary';
 import { number, signed, distanceDifference } from './sessionData';
 
 export default function Measurements({ corner, quality, warnings }) {
@@ -14,6 +15,8 @@ export default function Measurements({ corner, quality, warnings }) {
   ];
   return <><RacingLine line={corner.line} /><div className="measurement-grid">{items.map(([label, key, unit, digits = 1, scale = 1]) => <div key={key}><span>{label}</span><strong>{number(Number.isFinite(corner.target[key]) ? corner.target[key] * scale : null, digits)} <small>{unit}</small></strong><span>기준 {number(Number.isFinite(corner.reference[key]) ? corner.reference[key] * scale : null, digits)} {unit}</span></div>)}</div>
     <div className="measurement-bands">{[['같은 속도대 제동', corner.braking_band], ['같은 속도대 가속', corner.drive_band]].map(([title, band]) => <p key={title}>{title}: {band ? `${band.from_kph} → ${band.to_kph} km/h · 내 랩 ${number(band.target_s, 3)} s / 기준 ${number(band.reference_s, 3)} s · ${signed(band.delta_s)} s` : '비교할 측정값 없음'}</p>)}<p>제동 시작 {signed(distanceDifference(corner.target.brake_start_pct, corner.reference.brake_start_pct), 0)} m · + 기준보다 뒤 / − 앞</p></div>
+    <SlipSummary slip={corner.target.slip} auxiliary={corner.target.slip_auxiliary}
+      referenceAuxiliary={corner.reference?.slip_auxiliary} auxiliaryComparison={corner.slip_auxiliary_comparison} />
     {quality && <p className="measurement-quality">분석 간격 {number(quality.analysis_spacing_m)} m · 유효 관측 {number(quality.target_coverage_ratio * 100, 1)}% · 관측이 없는 구간은 연결하지 않습니다.</p>}
     {corner.reference_consensus && <p className="measurement-quality">{corner.reference_consensus.supporting_driver_count != null
       ? corner.reference_consensus.supporting_driver_count > 0

@@ -41,7 +41,7 @@ export default function SpeechShortcutField({apiBase,shortcut,disabled,label='�
     <kbd>{shortcut.binding?.label || '지정 안 됨'}</kbd>
     <Button variant="outline" disabled={disabled} onClick={()=>{setChoices([]);setCapturing(!capturing);}}>{capturing?'지정 취소':'단축키 지정'}</Button>
     <Button variant="ghost" disabled={disabled || !shortcut.binding} onClick={()=>apply.current(null)}>연결 해제</Button>
-  </div><FieldDescription>{capturing?'키보드 조합이나 휠 버튼을 누르세요. Esc로 취소합니다.':'누른 동안 녹음하고 놓으면 전송합니다. 무전 버튼·다른 음성 질문과 중복할 수 없습니다.'}</FieldDescription>
+  </div><FieldDescription>{capturing?'키보드 조합이나 휠 버튼을 누르세요. Esc로 취소합니다.':'누른 동안 녹음하고 놓으면 전송합니다. 다른 앱이 활성화돼 있어도 작동하며 앱 페이지는 열어 두세요. 무전 버튼·다른 음성 질문과 중복할 수 없습니다.'}</FieldDescription>
   {!!choices.length && <div className="flex flex-wrap gap-2">{choices.map(value=><Button key={value.code} onClick={()=>apply.current(value)}>{value.label} 사용</Button>)}</div>}
   {error && <p role="alert">{error}</p>}</Field>;
 }

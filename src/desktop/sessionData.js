@@ -97,6 +97,8 @@ export function normalizeComparison(payload) {
     steering: sharedLmu ? steeringPercent(p.target_steering_deg, halfRange) : lmu ? (finite(p.target_steering_ratio) ? p.target_steering_ratio * 100 : null) : p.target_steering_deg,
     referenceSteering: sharedLmu ? steeringPercent(p.reference_steering_deg, halfRange) : lmu ? (finite(p.reference_steering_ratio) ? p.reference_steering_ratio * 100 : null) : p.reference_steering_deg,
     gear: p.target_gear, referenceGear: p.reference_gear,
+    rearSlip: p.target_rear_slip_deg, referenceRearSlip: p.reference_rear_slip_deg,
+    bodyBeta: p.target_body_beta_deg, referenceBodyBeta: p.reference_body_beta_deg,
     speedBand: finite(p.reference_speed_p25_kph) && finite(p.reference_speed_p75_kph) ? [p.reference_speed_p25_kph, p.reference_speed_p75_kph] : null,
   }));
   const rates = lossRates(rows, length), scale = lossScale(rates);
@@ -134,6 +136,8 @@ export const CHANNELS = [
   { key: 'throttle', reference: 'referenceThrottle', label: '스로틀', unit: '%', domain: [0, 100] },
   { key: 'steering', reference: 'referenceSteering', label: '조향', unit: '°' },
   { key: 'gear', reference: 'referenceGear', label: '기어', unit: '' },
+  { key: 'rearSlip', reference: 'referenceRearSlip', label: '뒤 슬립 추정', unit: '°', digits: 1, optional: true },
+  { key: 'bodyBeta', reference: 'referenceBodyBeta', label: '차체 옆미끄럼각', unit: '°', digits: 1, optional: true },
 ];
 
 export function comparisonFor() { return normalizeComparison(data.initialComparison || {}); }

@@ -1,6 +1,16 @@
 import React from 'react';
 import {render,screen,fireEvent} from '@testing-library/react';
 import LocalSpeechHistory from './LocalSpeechHistory';
+
+test('recognition tests show linked questions and commands without claiming missing answers',()=>{
+ render(<LocalSpeechHistory notes={[
+  {id:'q',created_at:1,text:'뒤차 거리',reply:'',context:{local_question:{test:true,topic_name:'뒤차 간격',total_ms:50}}},
+  {id:'c',created_at:2,text:'피트 타이어 교체취',reply:'',context:{local_question:{test:true,topic_name:'타이어 교체 취소',command:{id:'clear_tires'},total_ms:50}}},
+ ]}/>);
+ expect(screen.getByText('인식 테스트 · 연결 질문: 뒤차 간격')).toBeInTheDocument();
+ expect(screen.getByText('인식 테스트 · 연결 명령: 타이어 교체 취소')).toBeInTheDocument();
+ expect(screen.queryByText('답변: 없음')).not.toBeInTheDocument();
+});
 test('history shows ten rows per page, searches and recovers after a shorter refresh',()=>{
  const notes=Array.from({length:25},(_,i)=>({id:String(i),created_at:i,text:`질문 ${i}`,reply:'답변',context:{local_question:{result:'prepared',total_ms:100}}}));
  const view=render(<LocalSpeechHistory notes={notes}/>);

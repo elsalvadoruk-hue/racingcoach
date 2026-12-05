@@ -29,6 +29,13 @@ EVENT_NAMES = tuple(('SME_ENTER SME_EXIT SME_STARTUP SME_SHUTDOWN SME_LOAD '
 # Reviewed protocol identities; data structure definitions are excluded.
 KNOWN_PROTOCOLS = frozenset({'069fb687abd1e1918ff5fcb22d570d23292130bad9b17a64bb6a92f903841e60'})
 
+# Optional observations never weaken REQUIRED_FIELDS or protocol validation.
+# A changed kind/width disables that observation, not the existing reader.
+OPTIONAL_SLIP_FIELDS = {'TelemWheelV01': {
+    name: ('float', 8) for name in ('mLateralGroundVel', 'mLongitudinalGroundVel',
+                                  'mLateralPatchVel', 'mLongitudinalPatchVel',
+                                  'mGripFract', 'mTireLoad', 'mToe')}}
+
 # These are reader requirements, not a mirror of SDK structure declarations.
 # Numeric widths and offsets come exclusively from installed headers.
 REQUIRED_FIELDS = {

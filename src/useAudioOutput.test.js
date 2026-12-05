@@ -17,6 +17,44 @@ const originalMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
 const originalSink = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'setSinkId');
 let media, players;
 
+test('manual recovery rebuilds the route without changing output and confirms only advancing media', async () => {
+  jest.useFakeTimers();
+  const recover = jest.spyOn(radioEffect, 'recover').mockImplementation(() => {});
+  localStorage.setItem(storageKey, 'headset');
+  const { result, unmount } = renderHook(useAudioOutput);
+  global.Audio.mockImplementationOnce(src => {
+    const part = {src, pause:jest.fn(), play:jest.fn(()=>new Promise(()=>{})),setSinkId:jest.fn(async()=>{}),readyState:0,currentTime:0};
+    players.push(part);return part;
+  });
+  let pending;
+  await act(async()=>{pending=result.current.play('hung');});
+  await act(async()=>{jest.advanceTimersByTime(AUDIO_START_TIMEOUT_MS);await pending;});
+  expect(result.current.recoveryRequired).toBe(true);
+  await act(async()=>result.current.play('tone','audio/wav',{outputTest:true}));
+  expect(recover).toHaveBeenCalledTimes(1);
+  const tone=players.at(-1);
+  expect(tone.setSinkId).toHaveBeenCalledWith('headset');
+  act(()=>tone.onplaying());
+  expect(result.current.recoveryRequired).toBe(true);
+  expect(result.current.recoveryGeneration()).toBe(0);
+  act(()=>{tone.currentTime=.2;jest.advanceTimersByTime(250);});
+  expect(result.current.recoveryRequired).toBe(false);
+  expect(result.current.recoveryGeneration()).toBe(1);
+  expect(localStorage.getItem(storageKey)).toBe('headset');
+  unmount();recover.mockRestore();
+});
+
+test('a recovery test cannot reset an urgent call already playing',async()=>{
+  const recover=jest.spyOn(radioEffect,'recover').mockImplementation(()=>{});
+  const {result,unmount}=renderHook(useAudioOutput);
+  await act(async()=>result.current.play('warning','audio/mpeg',{priority:3}));
+  const warning=players.at(-1);
+  await act(async()=>result.current.play('tone','audio/wav',{outputTest:true}));
+  expect(warning.pause).not.toHaveBeenCalled();
+  expect(recover).not.toHaveBeenCalled();
+  unmount();recover.mockRestore();
+});
+
 test('muting part of a class notice keeps it out of the shared heard history', async () => {
   const { result } = renderHook(useAudioOutput);
   const onStatus = jest.fn();
@@ -105,7 +143,7 @@ test('silent decode diagnostics are rate limited and identify the failed attempt
   unmount(); probe.mockRestore();
 });
 
-test('only actual playing after a failure confirms recovery; stale callbacks cannot confirm it', async () => {
+test('only advancing media after a failure confirms recovery; stale callbacks cannot confirm it', async () => {
   jest.useFakeTimers();
   const { result, unmount } = renderHook(useAudioOutput);
   global.Audio.mockImplementationOnce(src => {
@@ -122,7 +160,7 @@ test('only actual playing after a failure confirms recovery; stale callbacks can
   act(() => late());
   expect(result.current.recoveryGeneration()).toBe(0);
   await act(async () => result.current.play('ready-again'));
-  act(() => players.at(-1).onplaying());
+  act(() => { players.at(-1).currentTime=.2; players.at(-1).onplaying(); });
   expect(result.current.recoveryGeneration()).toBe(1);
   act(() => players.at(-1).onplaying());
   expect(result.current.recoveryGeneration()).toBe(1);
@@ -204,8 +242,10 @@ test('repeated native start failures recover once, keep warning until success an
   }
   expect(recover).toHaveBeenCalledTimes(1);
   const attachedBefore = attach.mock.calls.length;
+  act(() => jest.advanceTimersByTime(31000));
   await act(async () => result.current.play('working'));
   expect(attach).toHaveBeenCalledTimes(attachedBefore);
+  act(() => { players.at(-1).currentTime=.2; players.at(-1).onplaying(); });
   expect(result.current.message).not.toMatch(/연속|테스트 소리/);
   expect(localStorage.getItem(storageKey)).toBe('headset');
   expect(players.at(-1).setSinkId).toHaveBeenCalledWith('headset');

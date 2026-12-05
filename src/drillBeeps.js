@@ -30,6 +30,7 @@ function wav(parts) {
 
 // What each drill event sounds like.
 export const BEEP_SHAPES = {
+  mic_ready: [[1250, 0.03], [0, 0.012], [1700, 0.04]], // brief radio-style ready signal
   brake_beep: [[880, 0.07]],                       // the two counting beeps
   brake_point: [[1320, 0.16]],                     // the braking point itself: higher and longer
   throttle_beep: [[990, 0.06]],                   // full throttle here: one short tone

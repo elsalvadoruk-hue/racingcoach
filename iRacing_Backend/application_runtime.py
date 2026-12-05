@@ -7,7 +7,9 @@ import threading
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from ibt_reader import TelemetryFileBusy, IBT_FILE_WAIT_MESSAGE
+from ibt_reader import TelemetryFileBusy, IBT_FILE_WAIT_MESSAGE, IBTFormatError
+from telemetry_repository import TelemetryFileChanged
+from lmu_telemetry import LmuTelemetryFormatError,LmuTelemetryUnavailable
 from overlay_control import routes as overlay_routes
 
 DEFAULT_CORS_ORIGINS = ",".join(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (24157, 3001, 3000))
@@ -26,6 +28,7 @@ def analysis_state_summary(state):
 
 @asynccontextmanager
 async def managed_lifespan(live, overlay, warm_references, tire_overlay=None):
+    overlay.slip_reference_observer = live.observe_slip_reference
     live.start()
     overlay.start_monitor(live.overlay_state, lambda detail=False: live.overlay_state(detail=detail, graph=False))
     # Reference checks remain in the background; first analysis never waits.
@@ -40,6 +43,7 @@ async def managed_lifespan(live, overlay, warm_references, tire_overlay=None):
         if tire_overlay is not None:
             await asyncio.to_thread(tire_overlay.close)
         await asyncio.to_thread(overlay.close)
+        overlay.slip_reference_observer = None
         live.stop()
         live.drill.stop()
         live.practice.reset('APP_CLOSED')
@@ -52,6 +56,20 @@ async def telemetry_file_busy_response(_request, exc):
                                  'retryable': True, 'filename': exc.path.name})
 
 
+async def telemetry_file_changed_response(_request,exc):
+    return JSONResponse(status_code=409,headers={'Retry-After':'2'},
+                        content={'detail':str(exc),'code':'TELEMETRY_FILE_CHANGED',
+                                 'retryable':True,'filename':exc.path.name})
+
+
+async def telemetry_format_response(_request,exc):
+    return JSONResponse(status_code=422,content={'detail':str(exc),'code':'TELEMETRY_FILE_INVALID','retryable':False})
+
+
+async def telemetry_unavailable_response(_request,exc):
+    return JSONResponse(status_code=503,content={'detail':str(exc),'code':'TELEMETRY_READER_UNAVAILABLE','retryable':False})
+
+
 def create_application(version, lifespan, overlay, tire_overlay=None):
     app = FastAPI(title="iRacing Telemetry Setup Tuner", version=version, lifespan=lifespan)
     app.include_router(overlay_routes(overlay))
@@ -59,6 +77,10 @@ def create_application(version, lifespan, overlay, tire_overlay=None):
         from tire_overlay_control import routes as tire_routes
         app.include_router(tire_routes(tire_overlay))
     app.add_exception_handler(TelemetryFileBusy, telemetry_file_busy_response)
+    app.add_exception_handler(TelemetryFileChanged,telemetry_file_changed_response)
+    app.add_exception_handler(IBTFormatError,telemetry_format_response)
+    app.add_exception_handler(LmuTelemetryFormatError,telemetry_format_response)
+    app.add_exception_handler(LmuTelemetryUnavailable,telemetry_unavailable_response)
     # Preserve the existing localhost origin, ports and explicit CORS override.
     app.add_middleware(CORSMiddleware,
         allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", DEFAULT_CORS_ORIGINS).split(",") if origin.strip()],

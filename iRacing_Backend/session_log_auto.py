@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -30,9 +31,10 @@ logger = logging.getLogger(__name__)
 # 4 (2026-10-28): confirmed asphalt-oval practice, silent oval drives and pacing
 # signals; bounded traffic windows when the complete oval log does not fit.
 # 5 (2026-11-05): linked tire readings/diagnostics and unverified cold settings.
-CONSENT_VERSION = 6
+CONSENT_VERSION = 7
 # Update with CONSENT_VERSION when the notice's scope changes, independently of app releases.
 CONSENT_CHANGES = (
+    '등록한 개인 단어 매핑의 원문·바꿀 표현·확인 문장·적용 게임을 개선용 로그에 포함합니다. 기존 등록분도 포함하며, 등록·수정 후 다음 실제 주행을 마친 뒤 보냅니다.',
     '로컬 음성 인식의 원문·보정·연결 질문·답변·처리 시간·실패 및 피트 명령 결과를 개선용으로 보냅니다. 인식 테스트와 차량 미연결 질문도 포함합니다.',
     '로컬 음성 인식은 로그 보내기에 동의한 동안만 사용할 수 있습니다. Google 질문·녹음 원음·장치 이름과 ID는 보내지 않습니다.',
     '음성 인식 기록은 새 동의 후 생성된 것만 최대 100건씩 별도로 보냅니다. 스포터·피트월은 로그 보내기 없이도 사용할 수 있습니다.',
@@ -69,7 +71,8 @@ def load():
     if renewal:
         consent = None   # the notice changed since: ask again
     runs = saved.get('runs') if isinstance(saved.get('runs'), dict) else {}
-    return {'consent': consent, 'runs': runs, 'speech':saved.get('speech',{}), 'reconsent_required': renewal,
+    return {'consent': consent, 'runs': runs, 'speech':saved.get('speech',{}),
+            'mappings':saved.get('mappings',{}) if isinstance(saved.get('mappings'),dict) else {}, 'reconsent_required': renewal,
             'previous_consent_version': previous if type(previous) is int else None}
 
 
@@ -78,7 +81,7 @@ def save(state):
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix('.tmp')
     # Renewal metadata is derived from the recorded consent; never persist stale UI flags.
-    temporary.write_text(json.dumps({key:state.get(key,{}) for key in ('consent','runs','speech')}, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.write_text(json.dumps({key:state.get(key,{}) for key in ('consent','runs','speech','mappings')}, ensure_ascii=False, indent=2), encoding='utf-8')
     temporary.replace(target)
 
 
@@ -90,6 +93,7 @@ def set_enabled(enabled, consent_version=None, now=None):
             raise ValueError('안내문을 다시 확인한 뒤 켜 주세요.')
         state['consent'] = {'version': CONSENT_VERSION, 'given_at': now or time.time()}
         state['speech'] = {**state.get('speech',{}),'failures':0,'error':None,'tried_at':0}
+        state['mappings'] = {}
     else:
         state['consent'] = None
     save(state)
@@ -106,6 +110,7 @@ def status():
             'consented_at': (state['consent'] or {}).get('given_at'),
             'available': bool(app_settings.log_upload_url()),
             'speech':state['speech'],
+            'mappings':state['mappings'],
             'sent': sum(1 for entry in runs if entry.get('sent_at')),
             'recent': runs[:10]}
 
@@ -168,7 +173,12 @@ class AutoUploader:
                     latest=load()
                     if latest['consent'] != state['consent']: return 0
                     latest['speech']=speech;save(latest);state=latest
-            for run in reversed(session_log.sessions(self.store, 30)):     # oldest first
+            runs = session_log.sessions(self.store, 30)
+            consent = state['consent']
+            state = self.send_mappings(state, runs, current, now, today, url)
+            if state['consent'] != consent or load()['consent'] != consent:
+                return count
+            for run in reversed(runs):     # oldest first
                 entry = state['runs'].get(run['run_id'], {})
                 if (run['run_id'] == current or run['started_at'] < given or now - run['ended_at'] < FINISHED_AFTER_S
                         or (run['calls'] < MIN_CALLS and not (run.get('game') == 'iracing'
@@ -207,3 +217,33 @@ class AutoUploader:
                 state['runs'][run['run_id']] = entry
                 save(state)
             return count
+
+    def send_mappings(self, state, runs, current, now, today, url):
+        """A dictionary log can qualify even when a drive had no radio calls."""
+        progress = state['mappings']
+        day_count = progress.get('daily_sent',0) if progress.get('day') == today else 0
+        delay = RETRY_AFTER_S if progress.get('error') else CHECK_EVERY_S
+        if (day_count >= DAILY_LIMIT or progress.get('failures',0) >= MAX_ATTEMPTS
+                or now-progress.get('tried_at',0) < delay):
+            return state
+        try:
+            from speech_mapping_diagnostics import batch
+            prepared = batch(self.store,state['consent'],progress,runs,current,now,self.app_version,
+                             finished_after=FINISHED_AFTER_S)
+            if not prepared or load()['consent'] != state['consent']:
+                return state
+            progress = {**progress,'tried_at':now,'day':today,'daily_sent':day_count}
+            self.send_file(url,prepared['name'],prepared['data'],'개인 단어 매핑 개선 기록',self.app_version)
+            progress.update(fingerprint=prepared['fingerprint'],revision=prepared['revision'],
+                            next_index=prepared['next_index'],sent_at=now,
+                            records=progress.get('records',0)+prepared['records'],
+                            daily_sent=day_count+1,error=None,failures=0)
+            if prepared['complete']:
+                progress['completed_fingerprint'] = prepared['fingerprint']
+        except (ValueError,OSError,sqlite3.Error) as exc:
+            progress = {**progress,'tried_at':now,'error':str(exc),'failures':progress.get('failures',0)+1}
+        latest=load()
+        if latest['consent'] == state['consent']:
+            latest['mappings']=progress
+            save(latest)
+        return latest

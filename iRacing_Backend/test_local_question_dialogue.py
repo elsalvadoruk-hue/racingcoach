@@ -16,6 +16,22 @@ class DialogueTests(unittest.TestCase):
     def interpret(self, text, token=None):
         return self.d.interpret(text, classify(text), self.scope, dialogue_id=token or '',capture_id='second',context=self.context)
 
+    def test_missing_last_lap_and_rival_do_not_break_followup(self):
+        self.context['corner_coach'] = {'last_lap': None}
+        self.context['pit_wall']['ahead'] = None
+        token = self.offer('fuel', prompt='')['id']
+        self.assertEqual(self.interpret('다시 말해줘', token)[0]['topic'], 'fuel')
+        self.offer('ahead', prompt='')
+        self.assertIsNone(self.d.state['rival'])
+
+    def test_corner_context_disappearing_during_followup_is_withheld(self):
+        self.context['corner_coach'] = {'last_lap': {'losses': [{'id': 'C1'}]}}
+        token = self.offer('corner_loss', prompt='')['id']
+        self.context['corner_coach']['last_lap'] = None
+        result, meta = self.interpret('계속 그런 거야', token)
+        self.assertIsNone(result['topic'])
+        self.assertEqual(meta['action'], 'target_changed')
+
     def test_confirmation_forms_and_whole_utterance(self):
         for text in ('응','어','맞아','그래','네','예','맞아요','그렇지'):
             token=self.offer()['id']

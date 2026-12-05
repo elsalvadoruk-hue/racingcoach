@@ -4,13 +4,14 @@ import { Alert, AlertDescription } from '../components/ui/alert';
 
 const CONTENT_KEYS = ['formation_items','slots','selected','modes','graph','source','auto','quiet','size','detail','timing','manual_session'];
 
-export default function OverlayNativePreview({ apiBase, fetcher, game, session, config, appearance, scene, availability }) {
+export default function OverlayNativePreview({ apiBase, fetcher, game, session, config, appearance, scene, availability, slipPreview, onRendered }) {
   const [result,setResult] = useState(null), [failure,setFailure] = useState(null), [retry,setRetry] = useState(0);
   const body = JSON.stringify({
-    config:Object.fromEntries(CONTENT_KEYS.map(key=>[key,config[key]])),session,scene,availability,
+    config:{...Object.fromEntries(CONTENT_KEYS.map(key=>[key,config[key]])),...(slipPreview ? {slip:config.slip} : {})},session,scene,availability,
     appearance:{width:appearance?.width??100,height:appearance?.height??100,
       content_opacity:appearance?.content_opacity??100,background_opacity:appearance?.background_opacity??85},
     pixel_ratio:Math.max(.5,Math.min(3,window.devicePixelRatio||1)),
+    ...(slipPreview ? {slip_preview:slipPreview} : {}),
   });
   const key = game+body;
   useEffect(()=>{
@@ -32,6 +33,7 @@ export default function OverlayNativePreview({ apiBase, fetcher, game, session, 
     return ()=>{active=false;clearTimeout(timer);abort.abort();};
   },[apiBase,fetcher,game,body,key,retry]);
   const data=result?.key===key?result.data:null, error=failure?.key===key?failure.message:null;
+  useEffect(() => { if (data) onRendered?.(data); }, [data, onRendered]);
   return <figure className="native-preview" data-testid={`hud-${session}`} data-mode={config.modes[session]}
     aria-busy={!data&&!error} style={data?{width:`${data.width}px`}:undefined}>
     {error?<Alert variant="destructive"><AlertDescription>{error}<Button variant="outline" size="sm" onClick={()=>{setFailure(null);setRetry(value=>value+1);}}>다시 시도</Button></AlertDescription></Alert>

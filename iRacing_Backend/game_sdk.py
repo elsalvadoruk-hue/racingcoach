@@ -63,6 +63,29 @@ class AutoGameSdk:
     def var_headers_names(self):
         return self.active.var_headers_names
 
+    def _active_mapping(self, game, attribute):
+        """Read source metadata from this connection only; never cache or infer it."""
+        active = self.active
+        if active is None or getattr(active, 'game', 'iracing') != game:
+            return None
+        if not active.is_initialized or not active.is_connected:
+            return None
+        value = getattr(active, attribute, None)
+        if self.active is not active or not active.is_initialized or not active.is_connected:
+            return None
+        return value if isinstance(value, dict) else None
+
+    @property
+    def _var_headers_dict(self):
+        # Keep the original unit/count objects. Slip validation still checks
+        # every required channel; compatibility names are not unit evidence.
+        return self._active_mapping('iracing', '_var_headers_dict') or {}
+
+    @property
+    def snapshot(self):
+        # LmuIrsdk owns and replaces the already-frozen normalized frame.
+        return self._active_mapping('lmu', 'snapshot')
+
     def __getitem__(self, name):
         return self.active[name]
 

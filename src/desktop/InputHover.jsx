@@ -2,8 +2,13 @@ import React, { memo, useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 import wheelImage from '../assets/steering-wheel.png';
 
-const supported = new Set(['steering', 'brake', 'throttle', 'pedals']);
+const supported = new Set(['steering', 'brake', 'throttle', 'pedals', 'rearSlip', 'bodyBeta']);
 const finite = Number.isFinite;
+const slipKeys = { rearSlip: 'referenceRearSlip', bodyBeta: 'referenceBodyBeta' };
+function slipText(row, key) {
+  const read = value => finite(value) ? `${value.toFixed(1)}°` : '측정값 없음';
+  return `${key === 'rearSlip' ? '뒤 슬립 모델 추정' : '차체 옆미끄럼각'} · 왼쪽 +. 내 랩 ${read(row?.[key])}, 비교 기준 ${read(row?.[slipKeys[key]])}`;
+}
 
 // Use the same nearest measured row as the graph readout; never extrapolate.
 function measuredRow(rows, distance, from, to) {
@@ -66,6 +71,7 @@ function Pedal({ row, kind }) {
 }
 
 function description(row, key, unit) {
+  if (slipKeys[key]) return slipText(row, key);
   const reading = (value, suffix) => finite(value) ? `${Math.round(value)}${suffix}` : '확인 불가';
   const pair = (name, own, reference, suffix) => `${name} 내 랩 ${reading(own, suffix)}, 비교 기준 ${reading(reference, suffix)}`;
   if (key === 'steering') return pair('조향', row?.steering, row?.referenceSteering, unit) + (unit === '%' ? ', 핸들 회전각 확인 불가' : '');
@@ -121,12 +127,18 @@ function InputHover({ host, rows, channelKey, unit, range, width, height }) {
   const row = measuredRow(rows, point.distance, from, to);
   if (!row) return null;
   const keys = channelKey === 'pedals' ? ['brake', 'throttle'] : [channelKey];
-  if (!keys.some(key => finite(row[key]) || finite(row[{ steering: 'referenceSteering', brake: 'referenceBrake', throttle: 'referenceThrottle' }[key]]))) return null;
-  const boxWidth = channelKey === 'steering' ? 70 : keys.length * 30;
+  const slip = Boolean(slipKeys[channelKey]);
+  if (!slip && !keys.some(key => finite(row[key]) || finite(row[{ steering: 'referenceSteering', brake: 'referenceBrake', throttle: 'referenceThrottle' }[key]]))) return null;
+  const boxWidth = slip ? 250 : channelKey === 'steering' ? 70 : keys.length * 30;
   const place = (coordinate, span, viewport) => Math.max(4, Math.min(viewport - span - 4, coordinate + 9 + span <= viewport - 4 ? coordinate + 9 : coordinate - span - 9));
   return createPortal(<div className="input-hover" role="img" aria-label={description(row, channelKey, unit)} data-testid="input-hover" data-channel={channelKey}
     style={{ left: place(point.x, boxWidth, window.innerWidth), top: place(point.y, 70, window.innerHeight), width: boxWidth, height: 70 }}>
-    {channelKey === 'steering' ? <Steering row={row} unit={unit} /> : keys.map(kind => <Pedal key={kind} kind={kind} row={row} />)}
+    {slip ? <svg viewBox="0 0 250 70" width="250" height="70" aria-hidden="true">
+      <rect width="250" height="70" rx="5" className="input-wheel-background" />
+      <text x="10" y="18" className="input-pedal-value">{channelKey === 'rearSlip' ? '뒤 슬립 모델 추정' : '차체 옆미끄럼각'} · 왼쪽 +</text>
+      <text x="10" y="39" className="input-pedal-value">내 랩 {finite(row[channelKey]) ? `${row[channelKey].toFixed(1)}°` : '관측 불가 구간'}</text>
+      <text x="10" y="60" className="input-pedal-value">비교 기준 {finite(row[slipKeys[channelKey]]) ? `${row[slipKeys[channelKey]].toFixed(1)}°` : '측정값 없음'}</text>
+    </svg> : channelKey === 'steering' ? <Steering row={row} unit={unit} /> : keys.map(kind => <Pedal key={kind} kind={kind} row={row} />)}
   </div>, document.body);
 }
 

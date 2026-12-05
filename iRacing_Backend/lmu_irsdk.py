@@ -301,6 +301,11 @@ class LmuIrsdk:
             except Exception:
                 pass
         snapshot = self._hold_scoring(snapshot)
+        # Preserve separate raw-section clocks. The normal compatibility frame
+        # and journal intentionally omit these new private dynamics fields.
+        if os.getenv('IRACING_SLIP_SHADOW', '1') == '1':
+            from slip_lmu_inputs import normalise_lmu_slip
+            snapshot = dict(snapshot, slip_observation=normalise_lmu_slip(raw, live=not self.normalised))
         self.snapshot = snapshot
         self._translate(snapshot, traffic)
 

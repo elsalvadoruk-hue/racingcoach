@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {useState} from 'react';
 import { Headphones, Mic, Settings2, Square, Volume2, VolumeX } from 'lucide-react';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -13,17 +13,23 @@ import { AudioPreferences } from './RuntimePreview';
 import DrivingLearning from '../components/DrivingLearning';
 import RadioButtonSettings from '../components/RadioButtonSettings';
 import {LocalSpeechSettingsButton} from '../components/LocalSpeechDialog';
+import PersonalSpeechMappings from '../components/PersonalSpeechMappings';
+import {useGame} from '../lib/gameContext';
 import SpeechShortcutField from '../components/SpeechShortcutField';
 
 export function VoiceWorkspace({ runtime, onSettings }) {
   const { controls, change, speech, host } = runtime;
+  const [mappingOpen, setMappingOpen] = useState(false);
+  const {selectedGame} = useGame();
   const active = ['recording', 'starting'].includes(host.phase), busy = host.phase !== 'idle';
   const statusText = host.phase === 'sending' ? '인식·저장·답변 중…' : active ? '듣고 있습니다 · 최대 45초'
     : controls.armed ? '지정한 단축키를 누른 채 말하고 놓으세요.' : '먼저 Google 마이크를 준비하세요.';
   return <section className="voice-preview voice-settings-workspace" aria-label="음성 코치">
-    <div className="utility-heading"><div><div className="eyebrow">VOICE COACH / RADIO SETTINGS</div><h1>음성 코치</h1><p>질문·오디오, 스포터, 피트월을 함께 관리하세요. 답변과 메모는 기록에서 확인합니다.</p></div><div className="flex items-center gap-3"><Badge variant="outline">{host.status?.connected ? '주행 연결됨' : '차량 연결 대기'}</Badge><LocalSpeechSettingsButton radio={host.localRadio}/><RadioButtonSettings apiBase={runtime.apiBase} audio={host.audioOutput} /><Button variant="outline" size="sm" onClick={onSettings}><Settings2 data-icon="inline-start" />설치·연결 설정</Button></div></div>
+    <div className="utility-heading"><div><div className="eyebrow">VOICE COACH / RADIO SETTINGS</div><h1>음성 코치</h1><p>질문·오디오, 스포터, 피트월을 함께 관리하세요. 답변과 메모는 기록에서 확인합니다.</p></div><div className="flex flex-wrap items-center gap-3"><Badge variant="outline">{host.status?.connected ? '주행 연결됨' : '차량 연결 대기'}</Badge><LocalSpeechSettingsButton radio={host.localRadio}/><Button variant="outline" size="sm" aria-haspopup="dialog" onClick={()=>setMappingOpen(true)}>단어 매핑</Button><RadioButtonSettings apiBase={runtime.apiBase} audio={host.audioOutput} /><Button variant="outline" size="sm" onClick={onSettings}><Settings2 data-icon="inline-start" />설치·연결 설정</Button></div></div>
+    {mappingOpen && <PersonalSpeechMappings apiBase={runtime.apiBase ?? host.apiBase ?? ''} game={selectedGame} onClose={()=>setMappingOpen(false)}/>}
     <div className="voice-console">
       <div className="voice-column" aria-label="질문과 오디오 설정" tabIndex={0}>
+        {host.audioOutput?.recoveryRequired && <Alert variant="destructive" aria-label="음성 재생 복구 필요"><AlertDescription>음성 재생이 정상적으로 시작되지 않았습니다. 출력 연결을 다시 준비하고 테스트 소리의 진행을 확인하세요.<Button variant="outline" size="sm" disabled={busy} onClick={host.testOutput}>출력 복구·테스트</Button></AlertDescription></Alert>}
         {host.localRadio && <Card><CardHeader><CardTitle>로컬 음성 인식</CardTitle><CardDescription>SenseVoice · 내 PC에서 한국어 질문과 피트 명령</CardDescription></CardHeader><CardContent><div className="flex flex-wrap gap-2"><Button disabled={host.localRadio.busy && !host.localRadio.enabled} onClick={host.localRadio.prepare}>{host.localRadio.enabled?'음성 인식 끄기':host.localRadio.phase==='arming'?'모델 준비 중…':'음성 인식 켜기'}</Button><Button variant="outline" disabled={!host.localRadio.enabled || host.localRadio.busy} onClick={host.localRadio.start}>질문 녹음 시작</Button>{['starting','recording'].includes(host.localRadio.phase) && <Button onClick={host.localRadio.finish}>녹음 완료 · 전송</Button>}</div><p role="status">{host.localRadio.enabled?'준비됨 · '+(host.localRadio.shortcut?.binding?.label || '단축키 미지정'):'같은 마이크이면 다음 실행 때 자동으로 준비합니다.'}</p>{host.localRadio.error && <p role="alert">{host.localRadio.error}</p>}<p>설치·테스트·단축키는 위의 음성 인식 버튼에서, 지난 질문은 기록에서 확인하세요.</p></CardContent></Card>}
         {host.autoResumeMessage && <Alert><AlertDescription>{host.autoResumeMessage}</AlertDescription></Alert>}
         {host.cloudShortcut && <Card><CardHeader><CardTitle>Google 음성 질문 단축키</CardTitle></CardHeader><CardContent><SpeechShortcutField apiBase={runtime.apiBase} shortcut={host.cloudShortcut} disabled={controls.armed || busy}/></CardContent></Card>}

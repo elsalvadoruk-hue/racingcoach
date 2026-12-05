@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
+from unittest.mock import patch
+from radio_buttons import ButtonRadio
 from speech_shortcuts import SpeechShortcuts, register
 
 KEY = {'code':'key:118:1','label':'Ctrl+F7'}
@@ -86,5 +88,71 @@ class ShortcutTests(unittest.TestCase):
             self.assertEqual(client.post('/speech-shortcuts',json=body).status_code,200)
             self.assertEqual(client.post('/speech-shortcuts',json=body).status_code,409)
         self.assertTrue(coach.live.speech_shortcuts_managed)
+
+    def test_press_without_selected_game_and_actual_game_change(self):
+        self.service.save({'revision':0,'bindings':{'local':KEY,'cloud':HID}})
+        local,cloud=asyncio.Queue(),asyncio.Queue()
+        self.service.listeners={local:'local',cloud:'cloud'}
+        held={KEY['code'],HID['code']}
+        self.service.poll(set(),None)
+        self.service.poll(held,None)
+        self.assertTrue(local.get_nowait()['down'])
+        self.assertTrue(cloud.get_nowait()['down'])
+        self.service.poll(held,None)
+        self.assertTrue(local.empty());self.assertTrue(cloud.empty())
+        self.service.poll(held,'iracing')
+        self.assertFalse(local.get_nowait()['down'])
+        self.assertFalse(cloud.get_nowait()['down'])
+        self.service.poll(held,'iracing')
+        self.assertTrue(local.empty());self.assertTrue(cloud.empty())
+        self.service.poll(set(),'iracing')
+        self.service.poll(held,'iracing')
+        self.assertTrue(local.get_nowait()['down'])
+        self.assertTrue(cloud.get_nowait()['down'])
+
+    def test_initial_background_held_button_waits_for_release(self):
+        self.service.save({'revision':0,'bindings':{'local':KEY,'cloud':HID}})
+        local,cloud=asyncio.Queue(),asyncio.Queue()
+        self.service.listeners={local:'local',cloud:'cloud'}
+        held={KEY['code'],HID['code']}
+        self.service.poll(held,None)
+        self.service.poll(held,None)
+        self.assertTrue(local.empty());self.assertTrue(cloud.empty())
+        self.service.poll(set(),None)
+        self.service.poll(held,None)
+        self.assertTrue(local.get_nowait()['down'])
+        self.assertTrue(cloud.get_nowait()['down'])
+
+    def test_native_pump_keeps_local_and_cloud_ptt_across_other_apps(self):
+        for selected in ('iracing','lmu',None):
+            with self.subTest(selected=selected):
+                coach=SimpleNamespace(store=SimpleNamespace(path=Path(self.temp.name)/'voice.db'),
+                                      live=SimpleNamespace(game=selected))
+                buttons=ButtonRadio(coach)
+                speech=SpeechShortcuts(buttons)
+                buttons.speech_inputs=speech
+                speech.rows={'local':KEY,'cloud':HID}
+                local,cloud=asyncio.Queue(),asyncio.Queue()
+                speech.listeners={local:'local',cloud:'cloud'}
+                buttons.clients={local:False,cloud:False}
+                # None represents Chrome or any other non-game foreground app.
+                frames=iter([(None,False),(None,True),('iracing',True),('lmu',True),(None,False)])
+                assigned=[]
+                class Native:
+                    def foreground_game(self):
+                        self.game,self.pressed=next(frames)
+                        if len(assigned)==4:buttons.clients.clear()
+                        return self.game
+                    def changes(self):
+                        return [('wheel',{HID['code']} if self.pressed else set())]
+                    def shortcuts_down(self,bindings):
+                        assigned.append([code for code,*_ in bindings])
+                        return {code for code,*_ in bindings} if self.pressed else set()
+                    def close(self):pass
+                with patch('radio_button_input.WindowsButtons',Native):
+                    asyncio.run(buttons.pump())
+                self.assertTrue(all(KEY['code'] in codes for codes in assigned))
+                for queue in (local,cloud):
+                    self.assertEqual([queue.get_nowait()['down'] for _ in range(queue.qsize())],[True,False])
 
 if __name__=='__main__':unittest.main()

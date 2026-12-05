@@ -55,6 +55,8 @@ ANALYSIS_CHANNELS = {
     "PlayerCarMyIncidentCount",
     # Driver controls and vehicle response
     "Speed",
+    "VelocityX",
+    "VelocityY",
     "Throttle",
     "ThrottleRaw",
     "Brake",

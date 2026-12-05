@@ -1,13 +1,16 @@
 import {act,renderHook,waitFor} from '@testing-library/react';
 import useLocalRadio from './useLocalRadio';
 let mockConsent;
+const originalSocket=global.WebSocket;
 jest.mock('./components/SessionLogAutoSend',()=>({useSessionLogAuto:()=>mockConsent}));
 jest.mock('./useSpeechShortcut',()=>()=>({}));
 beforeEach(()=>{
  localStorage.clear();mockConsent={state:{enabled:false,available:true}};
+ global.WebSocket=jest.fn(()=>({close:jest.fn(),send:jest.fn()}));
  Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:jest.fn(async()=>({getTracks:()=>[{stop:jest.fn()}]}))}});
  global.fetch=jest.fn(async()=>({ok:true,json:async()=>({})}));
 });
+afterEach(()=>{global.WebSocket=originalSocket;});
 test('request with logs off shows requirement before microphone/model, agreeing starts once, revoking stops',async()=>{
  const view=renderHook(()=>useLocalRadio({apiBase:'http://test',game:'iracing',standby:false,inputDevice:''}));
  await act(async()=>view.result.current.prepare());
@@ -56,4 +59,37 @@ test('changing games during header installation check never starts the old reque
  expect(view.result.current.enabled).toBe(false);
  expect(view.result.current.logsRequired).toBe(false);
  expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+});
+
+test('a cancelled microphone permission error cannot stop a later successful preparation',async()=>{
+ mockConsent={state:{enabled:true,available:true}};
+ let rejectOld;
+ navigator.mediaDevices.getUserMedia.mockImplementationOnce(()=>new Promise((resolve,reject)=>{rejectOld=reject;}));
+ const view=renderHook(()=>useLocalRadio({apiBase:'http://test',game:'iracing',standby:false}));
+ let old;
+ act(()=>{old=view.result.current.prepare();});
+ await act(async()=>view.result.current.stop());
+ await act(async()=>view.result.current.prepare());
+ expect(view.result.current.enabled).toBe(true);
+ await act(async()=>{rejectOld(new Error('old permission error'));await old;});
+ expect(view.result.current.enabled).toBe(true);
+ expect(view.result.current.error).toBe('');
+});
+
+test('a cancelled model loading result cannot stop the newly prepared radio',async()=>{
+ mockConsent={state:{enabled:true,available:true}};
+ let resolveOld,activations=0;
+ global.fetch.mockImplementation(url=>url.endsWith('/activate') && ++activations===1
+  ? new Promise(resolve=>{resolveOld=()=>resolve({ok:true,json:async()=>({})});})
+  : Promise.resolve({ok:true,json:async()=>({})}));
+ const view=renderHook(()=>useLocalRadio({apiBase:'http://test',game:'iracing',standby:false}));
+ let old;
+ act(()=>{old=view.result.current.prepare();});
+ await waitFor(()=>expect(resolveOld).toBeDefined());
+ await act(async()=>view.result.current.stop());
+ await act(async()=>view.result.current.prepare());
+ expect(view.result.current.enabled).toBe(true);
+ await act(async()=>{resolveOld();await old;});
+ expect(view.result.current.enabled).toBe(true);
+ expect(view.result.current.error).toBe('');
 });

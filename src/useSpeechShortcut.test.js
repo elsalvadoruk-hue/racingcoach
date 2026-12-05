@@ -30,3 +30,59 @@ test('changing one shortcut preserves the other and empty binding creates no soc
  expect(config.bindings.local).toBeNull();
  expect(sockets).toHaveLength(1);
 });
+
+test('native shortcut owns the press while DOM keys and window blur cannot finish it',async()=>{
+ const down=jest.fn(),up=jest.fn();
+ renderHook(()=>useSpeechShortcut('http://localhost:24158','local',true,down,up));
+ await waitFor(()=>expect(sockets).toHaveLength(1));
+ const message=value=>act(()=>sockets[0].onmessage({data:JSON.stringify(value)}));
+ message({type:'ready'});
+ fireEvent.keyDown(window,{key:'F7',code:'F7',keyCode:118,ctrlKey:true});
+ expect(down).not.toHaveBeenCalled();
+ message({type:'ptt',down:true});message({type:'ptt',down:true});
+ fireEvent.blur(window);
+ fireEvent.keyUp(window,{key:'F7',keyCode:118});
+ expect(down).toHaveBeenCalledTimes(1);expect(up).not.toHaveBeenCalled();
+ message({type:'ptt',down:false});message({type:'ptt',down:false});
+ expect(up).toHaveBeenCalledTimes(1);
+});
+
+test('native wheel events work without browser focus and stop when disabled',async()=>{
+ config.bindings.local={code:'hid:'+'a'.repeat(24)+':b3',label:'wheel 3'};
+ const down=jest.fn(),up=jest.fn();
+ const view=renderHook(({enabled})=>useSpeechShortcut('http://localhost:24158','local',enabled,down,up),{initialProps:{enabled:true}});
+ await waitFor(()=>expect(sockets).toHaveLength(1));
+ const message=value=>act(()=>sockets[0].onmessage({data:JSON.stringify(value)}));
+ message({type:'ready'});fireEvent.blur(window);message({type:'ptt',down:true});
+ expect(down).toHaveBeenCalledTimes(1);
+ view.rerender({enabled:false});
+ expect(up).toHaveBeenCalledTimes(1);
+ message({type:'ptt',down:true});
+ expect(down).toHaveBeenCalledTimes(1);
+});
+
+test('native disconnect releases once and restores focused-page keyboard fallback',async()=>{
+ const down=jest.fn(),up=jest.fn();
+ renderHook(()=>useSpeechShortcut('http://localhost:24158','local',true,down,up));
+ await waitFor(()=>expect(sockets).toHaveLength(1));
+ act(()=>sockets[0].onmessage({data:JSON.stringify({type:'ready'})}));
+ act(()=>sockets[0].onmessage({data:JSON.stringify({type:'ptt',down:true})}));
+ act(()=>sockets[0].onclose());
+ expect(up).toHaveBeenCalledTimes(1);
+ fireEvent.keyDown(window,{key:'F7',code:'F7',keyCode:118,ctrlKey:true});
+ expect(down).toHaveBeenCalledTimes(2);
+ fireEvent.blur(window);
+ expect(up).toHaveBeenCalledTimes(2);
+});
+
+test('browser press hands over to native events without duplicate callbacks',async()=>{
+ const down=jest.fn(),up=jest.fn();
+ renderHook(()=>useSpeechShortcut('http://localhost:24158','local',true,down,up));
+ await waitFor(()=>expect(sockets).toHaveLength(1));
+ fireEvent.keyDown(window,{key:'F7',code:'F7',keyCode:118,ctrlKey:true});
+ act(()=>sockets[0].onmessage({data:JSON.stringify({type:'ptt',down:true})}));
+ fireEvent.blur(window);
+ expect(down).toHaveBeenCalledTimes(1);expect(up).not.toHaveBeenCalled();
+ act(()=>sockets[0].onmessage({data:JSON.stringify({type:'ptt',down:false})}));
+ expect(up).toHaveBeenCalledTimes(1);
+});

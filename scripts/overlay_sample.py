@@ -25,8 +25,10 @@ from overlay_preferences import PreferencesStore, default_path, fit_position
 from overlay_gear import gear_display
 if __package__:
     from .overlay_commands import COMMAND_POLL_INTERVAL_MS, OverlayCommands
+    from .overlay_slip_live import NativeSlipLive
 else:
     from overlay_commands import COMMAND_POLL_INTERVAL_MS, OverlayCommands
+    from overlay_slip_live import NativeSlipLive
 if __package__:
     from .overlay_rendering import OverlayRendering
 else:
@@ -72,6 +74,7 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         self.live_received = None
         self.live_generation = 0
         self.live_structure = None
+        self.slip_renderer = NativeSlipLive(self)
         self.live_celebrations = set()
         self.live_celebration_title = None
         self.commands = queue.Queue()
@@ -236,10 +239,32 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         if layer == 'content':
             self.native.sync_image(self.root, percentage, self.hud_visible)
 
+    def draw(self):
+        self._slip_base_drawing = True
+        try:
+            super().draw()
+        finally:
+            self._slip_base_drawing = False
+        renderer = getattr(self, 'slip_renderer', None)
+        if isinstance(renderer, NativeSlipLive):
+            renderer.paint()
+
+    def draw_trace(self, now=None):
+        renderer = getattr(self, 'slip_renderer', None)
+        if (isinstance(renderer, NativeSlipLive) and renderer.card_active
+                and not getattr(self, '_slip_base_drawing', False)):
+            return
+        super().draw_trace(now)
+        if isinstance(renderer, NativeSlipLive) and renderer.active is not None:
+            self.canvas.tag_raise('slip')
+
     def display(self, values):
         mode, visible = values['mode'], values['visible']
         if mode not in ('preview', 'live') or type(visible) is not bool:
             raise ValueError('알 수 없는 오버레이 표시 방식입니다.')
+        renderer = getattr(self, 'slip_renderer', None)
+        if isinstance(renderer, NativeSlipLive):
+            renderer.receive(values, monotonic())
         changed = mode != self.display_mode
         if changed:
             self.cancel_celebration()
@@ -295,6 +320,9 @@ class OverlaySample(OverlayRendering, OverlayCommands):
                 self.root.withdraw(); self.background.withdraw()
         if changed:
             self.draw()
+        if isinstance(renderer, NativeSlipLive):
+            renderer.commit()
+        self.refresh_footer()
 
     def appearance(self):
         return {"width": self.width_zoom.get(), "height": self.height_zoom.get(),
@@ -370,9 +398,14 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         if self.closed:
             return
         started = monotonic()
+        renderer = getattr(self, 'slip_renderer', None)
+        if isinstance(renderer, NativeSlipLive):
+            renderer.tick(started)
+            renderer.commit()
         if self.display_mode == 'live' and self.live_received is not None and started-self.live_received >= 1:
             self.display({'mode': 'live', 'visible': False})
         if not self.hud_visible:
+            self.refresh_footer()
             self.animation_timer = self.root.after(100, self.tick)
             return
         if self.celebration_started is not None:
@@ -384,6 +417,7 @@ class OverlaySample(OverlayRendering, OverlayCommands):
                 self.draw_trace(started)
         elif self.scene.get() == "during":
             self.draw_trace(started)
+        self.refresh_footer()
         # Live data has its own frame cadence.  It must keep the 60 Hz paint
         # loop even when the preview left the scene selector on before/result;
         # otherwise a practice HUD silently falls back to a 100 ms timer.

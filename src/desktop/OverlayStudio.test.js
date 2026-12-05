@@ -20,10 +20,26 @@ function fixture() {
     }
     if (options.method === 'PUT' && !url.includes('/session')) saved = JSON.parse(options.body).config;
     return { ok: true, json: async () => ({ studio: saved, game_default: saved,
-      settings_target: {game: 'iracing', car_key: null}, reference: null, diagnostics_version: 1, automatic_version: 1 }) };
+      settings_target: {game: 'iracing', car_key: null}, reference: null, diagnostics_version: 1, automatic_version: 1, slip_preview_version: 1, slip_live_enabled: false,
+      slip_capabilities: {schema_version:2, capability:'estimated_observation', comparison:{state:'waiting_connection'}} }) };
   });
   return {fetcher};
 }
+
+test('actual slip display preference saves and reloads without restarting the HUD', async () => {
+  const {fetcher} = fixture(); const first = render(<OverlayStudio fetcher={fetcher}/>);
+  await waitFor(() => expect(screen.getByRole('button',{name:'저장·적용'})).toBeEnabled());
+  fireEvent.click(screen.getByRole('switch',{name:/코너 복기 카드/}));
+  fireEvent.click(screen.getByRole('button',{name:'저장·적용'}));
+  await screen.findByText('구성을 저장했습니다. 주행 오버레이와 창 미리보기에 적용됩니다.');
+  const save = fetcher.mock.calls.find(([url, options]) => options.method === 'PUT' && !url.includes('/session'));
+  expect(JSON.parse(save[1].body).config.slip).toEqual({border:true,card:false});
+  first.unmount(); render(<OverlayStudio fetcher={fetcher}/>);
+  await waitFor(() => expect(screen.getByRole('button',{name:'저장·적용'})).toBeEnabled());
+  expect(screen.getByRole('switch',{name:/코너 복기 카드/})).not.toBeChecked();
+  expect(screen.getByText(/주행 연결 대기 · 평소처럼 주행하면/)).toBeInTheDocument();
+  expect(fetcher.mock.calls.some(([url]) => url.includes('/visibility') || url.includes('/api/overlay/preview'))).toBe(false);
+});
 
 test('window settings clearly expose open and closed states through a keyboard-accessible button', async () => {
   const {fetcher} = fixture(); render(<OverlayStudio fetcher={fetcher}/>);

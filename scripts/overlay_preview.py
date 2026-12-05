@@ -133,6 +133,13 @@ def canvas_svg(hud, canvas):
         elif kind == 'rectangle':
             x,y,x2,y2 = coords
             parts.append(f'<rect x="{x}" y="{y}" width="{x2-x}" height="{y2-y}" fill="{fill or "none"}"/>')
+        elif kind == 'line':
+            pairs = list(zip(coords[::2], coords[1::2]))
+            points = ' '.join(f'{x},{y}' for x,y in pairs)
+            cap = {'projecting':'square'}.get(canvas.itemcget(item,'capstyle'), canvas.itemcget(item,'capstyle'))
+            parts.append(f'<polyline points="{points}" fill="none" stroke="{fill}" '
+                         f'stroke-width="{canvas.itemcget(item,"width")}" '
+                         f'stroke-linecap="{cap}" stroke-linejoin="{canvas.itemcget(item,"joinstyle")}"/>')
         elif kind == 'polygon':
             pairs = list(zip(coords[::2],coords[1::2]))
             if canvas.itemcget(item,'smooth') not in ('0','false',''):
@@ -152,6 +159,11 @@ def render(value):
     hud = PreviewHud(packet,appearance,ratio)
     try:
         hud.draw()
+        slip = None
+        if value.get('slip_preview'):
+            from overlay_slip import sample_feedback, draw_slip
+            slip = sample_feedback(value['slip_preview'], value['config'], value['session'])
+            draw_slip(hud, slip)
         width,height = hud.x(390),hud.y(150)
         back,_ = canvas_svg(hud,hud.background_canvas)
         front,texts = canvas_svg(hud,hud.canvas)
@@ -164,8 +176,13 @@ def render(value):
         svg=(f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
              +clip+f'<g clip-path="url(#hud)"><g opacity="{appearance["background_opacity"]/100}"><rect width="{width}" height="{height}" fill="{COLORS["background"]}"/>{back}</g>'
              +f'<g opacity="{appearance["content_opacity"]/100}">{image}{front}</g></g></svg>')
-        return dict(svg=svg,width=width/ratio,height=height/ratio,texts=texts,
-                    ids=packet['dashboard']['presentation']['layout']['ids'],renderer='native-tk-v1',mode=value['config']['modes'][value['session']])
+        result = dict(svg=svg,width=width/ratio,height=height/ratio,texts=texts,
+                      ids=[] if slip and slip['kind'] == 'card' else packet['dashboard']['presentation']['layout']['ids'],
+                      renderer='native-tk-v1',mode=value['config']['modes'][value['session']])
+        if value.get('slip_preview'):
+            result['slip_preview'] = dict(version=1, active=bool(slip), replay_only=True, live_enabled=False,
+                                          duration_s=(1.5 if slip['kind'] == 'border' else 3.) if slip else 0)
+        return result
     finally:
         hud.fonts.clear();hud.root.destroy()
 

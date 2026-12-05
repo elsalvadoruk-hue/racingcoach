@@ -1,22 +1,32 @@
 """Local microphone questions reuse prepared radio answers and existing note logs."""
 import asyncio
+import os
+import secrets
+import sqlite3
 import threading
 import time
 from typing import Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from application_runtime import DEFAULT_CORS_ORIGINS
 from local_question_intents import EXAMPLES, VERSION, classify
 from local_speech_runtime import LocalSpeechRuntime
 from radio_buttons import wordings
-from local_question_answers import TOPICS, EXTRA_TOPICS, REPORTS, enrich, render as render_question
+from speech_feedback import notify_recognition
+from local_question_answers import TOPICS, EXTRA_TOPICS, REPORTS, enrich, missing_reason, render as render_question
 from voice_notes import public_note
 import pit_voice_commands
 import local_speech_enhancement as enhancement
 import pit_command_audio
 import local_question_audio as question_audio
+import slip_question
 from local_question_dialogue import Dialogue, identity
+from personal_speech_mappings import PersonalSpeechMappings, speech_history
+
+LEASE_INTERVAL_S = 15
+LEASE_ACK_TIMEOUT_S = 30
 
 
 def require_logs():
@@ -43,6 +53,23 @@ class LocalQuestion(LocalOwner):
 
 class LocalInstall(LocalOwner):
     enhancement_only: bool = False
+
+
+class MappingPreview(BaseModel):
+    source: str = Field(min_length=1, max_length=200)
+    replacement: str = Field(min_length=1, max_length=200)
+    game: Literal['both', 'iracing', 'lmu'] = 'both'
+    example: str = Field(min_length=1, max_length=500)
+    example_game: Literal['iracing', 'lmu'] = 'iracing'
+    mapping_id: str | None = Field(default=None, max_length=64)
+
+
+class MappingSave(MappingPreview):
+    revision: int = Field(ge=0)
+
+
+class MappingDelete(BaseModel):
+    revision: int = Field(ge=0)
 
 
 class ReadbackCheck(LocalOwner):
@@ -95,6 +122,7 @@ class LocalQuestions:
         self.coach, self.buttons = coach, buttons
         self._runtime = runtime
         self._runtime_lock = threading.Lock()
+        self._mappings = None
         self.lock = asyncio.Lock()
         self.dialogue = Dialogue()
         self.dialogue_lock = threading.RLock()
@@ -176,8 +204,13 @@ class LocalQuestions:
                         and self.coach.live.game == context.get('game'))
 
     async def classify_audio(self, payload, text, game, asr):
-        result = classify(text, game)
+        if asr.get('reason') in ('no_speech', 'uncertain_audio'):
+            return {'topic': None, 'reason': asr['reason'], 'candidates': [],
+                    'normalized_text': text, 'corrections': [], 'correction_status': 'none'}
+        result = (await asyncio.to_thread(self.mappings.classify, text, game)
+                  if self.coach is not None else classify(text, game))
         if (payload.audio_base64 and self.runtime.model == 'sensevoice'
+                and not result.get('command') and not result.get('personal_mapping') and not result.get('builtin_mapping') and not result.get('personal_mapping_note')
                 and getattr(self.runtime, 'enhancement_ready', False)
                 and asr.get('reason') not in ('no_speech', 'uncertain_audio')
                 and enhancement.eligible(text, game)):
@@ -197,13 +230,24 @@ class LocalQuestions:
             result['noise_retry'] = retry
         return result
 
-    async def command(self, payload, text, command, context, asr, start):
+    @property
+    def mappings(self):
+        with self._runtime_lock:
+            if self._mappings is None:
+                self._mappings = PersonalSpeechMappings(self.coach.store.path.with_name('speech-mappings.sqlite3'))
+            return self._mappings
+
+    async def command(self, payload, text, command, context, asr, start, recognition=None):
         with self.dialogue_lock:
             self.dialogue.clear()
         detail = {'topic': None, 'topic_name':command['name'], 'command':command,
+                  **pit_voice_commands.recognition_fields(command, text), 'classifier_version':VERSION,
                   'result':'command_pending', 'model':self.runtime.model, 'engine':'sherpa-onnx' if self.runtime.model=='sensevoice' else 'faster-whisper',
                   'asr_ms':asr.get('asr_ms'), 'audio_saved':False, 'total_ms':0, 'sent':[],
                   'log_consent_at':context.get('speech_consent_at'), 'request_owner':payload.owner}
+        if recognition:
+            detail.update({key: recognition[key] for key in (
+                'normalized_text', 'correction_status', 'corrections', 'personal_mapping', 'builtin_mapping') if key in recognition})
         # Persist a receipt BEFORE sending. Retrying a capture after a timeout or
         # crash can read the receipt but must never send the command a second time.
         saved_context={k:v for k,v in context.items() if k!='recent'}
@@ -278,22 +322,40 @@ class LocalQuestions:
                     text = asr.get('text', '')
             except Exception as exc:
                 error = str(exc) if isinstance(exc, ValueError) else REASONS['recognition_failed']
-            command = pit_voice_commands.parse(text)
             if require_logs() != consent_at:
                 raise HTTPException(403, '로그 보내기 설정이 바뀌어 질문을 취소했습니다.')
-            if command and not error and asr.get('reason') not in ('no_speech','uncertain_audio'):
-                return await self.command(payload,text,command,context,asr,start)
+            if not error:
+                notify_recognition(self.coach, text, context)
             classify_start = time.perf_counter()
-            result = await self.classify_audio(payload, text, context.get('game'), asr)
+            # Explicit raw commands never enter acoustic retries or dialogue recovery.
+            if pit_voice_commands.parse(text) and not error and asr.get('reason') not in ('no_speech','uncertain_audio'):
+                result = await asyncio.to_thread(self.mappings.classify, text, context.get('game'))
+            else:
+                result = await self.classify_audio(payload, text, context.get('game'), asr)
+            command = result.get('command')
+            if command and not error and asr.get('reason') not in ('no_speech','uncertain_audio'):
+                if require_logs() != consent_at:
+                    raise HTTPException(403, '로그 보내기 설정이 바뀌어 질문을 취소했습니다.')
+                return await self.command(payload,text,command,context,asr,start,result)
             if asr.get('reason') in ('no_speech','uncertain_audio'):
                 result = {**result, 'topic':None, 'reason':asr['reason'], 'candidates':[]}
             scope = self.scope(payload.owner, context, consent_at)
             dialogue_meta = {'action':'unrecognized','confirmed':None}
-            if not error and text and asr.get('reason') not in ('no_speech','uncertain_audio'):
+            mapping_status = (result.get('personal_mapping') or result.get('builtin_mapping') or {}).get('status')
+            if (not error and text and asr.get('reason') not in ('no_speech','uncertain_audio')
+                    and mapping_status != 'withheld' and not result.get('personal_mapping_note')):
                 dialogue_context = await asyncio.to_thread(self.coach.live.context, include_recent=False)
                 with self.dialogue_lock:
-                    result, dialogue_meta = self.dialogue.interpret(text, result, scope,
+                    recognition = result
+                    result, dialogue_meta = self.dialogue.interpret(
+                        result['normalized_text'] if mapping_status == 'applied' else text, result, scope,
                         dialogue_id=payload.dialogue_id, capture_id=payload.capture_id, context=dialogue_context)
+                    if mapping_status == 'applied' and result.get('topic') == recognition.get('topic'):
+                        # Prefix/followup parsing may rebuild the intent. Keep the
+                        # correction of the original utterance visible in history.
+                        result = {**result, **{key: recognition[key] for key in (
+                            'normalized_text', 'corrections', 'correction_status',
+                            'correction_note', 'personal_mapping', 'builtin_mapping') if key in recognition}}
             classify_ms = round((time.perf_counter()-classify_start)*1000, 3)
             topic = result['topic']
             additional_topics = result.get('additional_topics', [])[:1]
@@ -302,22 +364,30 @@ class LocalQuestions:
             reason = 'recognition_failed' if error else asr.get('reason') if not text else result['reason']
             reason = reason or 'unrecognized'
             parts, spoken, audible = [], [], []
-            missing_data, missing_audio = [], []
+            missing_data, missing_audio, missing_reasons = [], [], []
             focus = None
             rendered = {}
             answer_detail = result.get('answer_detail', 'default')
             prompt = result.get('prompt', '') or (REASONS['clarification_rejected'] if reason=='clarification_rejected' else '')
+            if result.get('input_guidance'):
+                prompt = question_audio.wording('rejected', 'short')[1]
+            if not prompt and not error and asr.get('reason') not in ('no_speech', 'uncertain_audio'):
+                prompt = question_audio.feedback_prompt(text, reason)
+            if error or asr.get('reason') in ('no_speech', 'uncertain_audio'):
+                prompt = ''
+                result.pop('prompt', None)
             if prompt:
                 _, prompt = question_audio.select('strategy', prompt, getattr(self.coach, 'custom_packs', None),
                                                    detail=answer_detail)
                 result['prompt'] = prompt
             if prompt and self.same_session(context) and self.runtime.owner == payload.owner:
                 spoken = [prompt]
-                try:
-                    parts = [await asyncio.to_thread(self.buttons.read_clip, 'question_dialogue', 'strategy', prompt)]
-                    audible = [prompt]
-                except (OSError, ValueError, KeyError):
-                    missing_audio = ['질문 확인 안내']
+                if payload.speak:
+                    try:
+                        parts = [await asyncio.to_thread(question_audio.read_prompt, self.buttons, prompt)]
+                        audible = [prompt]
+                    except (OSError, ValueError, KeyError):
+                        missing_audio = ['질문 확인 안내']
             if not error and topic:
                 if not context.get('connected'):
                     reason = 'not_connected'
@@ -327,7 +397,8 @@ class LocalQuestions:
                     # Current numerical answers use current data, while the note
                     # retains the driver's original question position.
                     current = await asyncio.to_thread(self.coach.live.context, include_recent=False)
-                    if not self.same_session(context) or not self.same_session(current):
+                    if (not self.same_session(context) or not self.same_session(current)
+                            or topic == 'slip_recent' and slip_question.changed(context, current)):
                         reason = 'stale'
                     else:
                         await asyncio.to_thread(enrich, topic, current, self.coach.live)
@@ -348,10 +419,13 @@ class LocalQuestions:
                             missing_data, missing_audio = rendered['missing_data'], rendered['missing_audio']
                             reason = ('prepared_partial' if missing_data or missing_audio else 'prepared') if parts else (
                                 'audio_unavailable' if missing_audio else 'data_unavailable')
+                            if topic == 'slip_recent' and rendered.get('text_only'):
+                                reason = 'text_only'
                         else:
                             candidates = wordings(topic, current)
                             if not candidates:
                                 reason = 'data_unavailable'
+                                missing_data = [TOPICS[topic][1]]
                             else:
                                 rendered = await asyncio.to_thread(self.buttons.render, [topic], current, driving=True)
                                 parts, spoken = rendered['parts'], rendered['spoken']
@@ -359,8 +433,28 @@ class LocalQuestions:
                                 reason = 'prepared' if parts else 'audio_unavailable'
                                 if not parts:
                                     spoken = [text for _, text in candidates]
+            if reason == 'data_unavailable' and topic:
+                missing_reasons = [missing_reason(topic, current)]
+                missing_data = missing_data or [TOPICS[topic][1]]
+                # This path is an explicit question only. Automatic unavailable
+                # slip events never request this fixed recording.
+                from slip_audio import LINES as SLIP_LINES, read as read_slip
+                unavailable = (SLIP_LINES['slip_recent_unavailable'][1] if topic == 'slip_recent'
+                               else question_audio.UNAVAILABLE[1])
+                if payload.speak:
+                    try:
+                        parts = [await asyncio.to_thread(read_slip, self.buttons, 'slip_recent_unavailable')
+                                 if topic == 'slip_recent' else
+                                 await asyncio.to_thread(question_audio.read_unavailable, self.buttons)]
+                        spoken, audible = [unavailable], [unavailable]
+                    except (OSError, ValueError, KeyError):
+                        missing_audio.append('데이터 부족 안내')
             if (parts or spoken) and (not self.same_session(context) or self.runtime.owner != payload.owner):
                 reason, parts, spoken, audible = 'stale', [], [], []
+            if topic == 'slip_recent' and reason in ('text_only', 'prepared', 'prepared_partial', 'audio_unavailable', 'data_unavailable'):
+                latest = await asyncio.to_thread(self.coach.live.context, include_recent=False)
+                if slip_question.changed(current, latest):
+                    reason, parts, spoken, audible, rendered = 'stale', [], [], [], {}
             focus_signature = ''
             if focus:
                 import race_focus
@@ -372,9 +466,10 @@ class LocalQuestions:
                 audible = []
                 if reason in ('prepared', 'prepared_partial'):
                     reason = 'text_partial' if missing_data or missing_audio else 'text_only'
-            warning = error or (result.get('correction_note') if reason in ('unsupported', 'ambiguous') else '') or REASONS.get(reason, '')
+            warning = error or (result.get('correction_note') if reason in ('unsupported', 'ambiguous', 'unsupported_game') else '') or REASONS.get(reason, '')
             if reason not in ('stale', 'recognition_failed') and (missing_data or missing_audio):
-                warning = ' · '.join((['주행 데이터 부족: ' + ', '.join(missing_data)] if missing_data else [])
+                warning = ' · '.join(([item['message'] for item in missing_reasons] if missing_reasons else
+                                     ['주행 데이터 부족: ' + ', '.join(missing_data)] if missing_data else [])
                                      + (['음원 없음: ' + ', '.join(missing_audio)] if missing_audio else []))
             elapsed = round((time.perf_counter()-start)*1000)
             detail = {**result, 'result': reason, 'model': self.runtime.model, 'engine': 'sherpa-onnx' if self.runtime.model=='sensevoice' else 'faster-whisper',
@@ -382,6 +477,7 @@ class LocalQuestions:
                       'classifier_version': VERSION, 'asr_ms': asr.get('asr_ms'), 'cpu_ms': asr.get('cpu_ms'),
                       'classify_ms': classify_ms, 'total_ms': elapsed,
                       'missing_data': missing_data, 'missing_audio': missing_audio,
+                      'missing_reasons': missing_reasons,
                       'topic_name': TOPICS[topic][1] if topic else '', 'audio_saved': False, 'log_consent_at':consent_at,
                       'request_owner':payload.owner, 'dialogue':dialogue_meta, 'answer_detail':answer_detail,
                       'spoken_text':' '.join(audible), 'answer_facts':rendered.get('answer_evidence',{}),
@@ -393,17 +489,20 @@ class LocalQuestions:
             if focus:
                 detail['race_focus'] = {key:value for key,value in focus.items() if key not in ('normal','short')}
                 detail['focus_signature'] = focus_signature
-            if topic and audible and (dialogue_meta['action'] != 'standalone' or topic in ('fuel_save','corner_repeat')):
+            if topic and audible and reason != 'data_unavailable' and (dialogue_meta['action'] != 'standalone' or topic in ('fuel_save','corner_repeat')):
                 from local_question_dialogue import rival
                 topics = list(dict.fromkeys([topic, *additional_topics]))
                 detail['playback_check'] = {'spoken':audible, 'topics':topics,
                                             'rivals':{item:rival(current,item) for item in topics}}
+            if topic == 'slip_recent' and audible and reason in ('prepared','prepared_partial','data_unavailable'):
+                detail['playback_check'] = {'spoken':audible,'slip_target':slip_question.playback_target(
+                    current,available=reason != 'data_unavailable')}
             context = {k: v for k, v in context.items() if k != 'recent'}
             context = {**context, 'local_question': detail, 'engineer': 'coach',
                        'backend_version': getattr(self.coach, 'app_version', None)}
             note = await asyncio.to_thread(self.coach.store.save, text, context, 'LOCAL_VOICE', payload.capture_id)
             note = await asyncio.to_thread(self.coach.store.update, note['id'], reply=' '.join(spoken),
-                                          reply_source='MEASURED' if spoken else 'LOCAL', service_error=warning)
+                                          reply_source='MEASURED' if topic and spoken and reason != 'data_unavailable' else 'LOCAL', service_error=warning)
             parent_id = dialogue_meta.get('parent_capture_id')
             if parent_id:
                 await asyncio.to_thread(self.coach.store.update, parent_id, local_question={
@@ -426,6 +525,52 @@ class LocalQuestions:
 def register(router, coach, buttons):
     service = LocalQuestions(coach, buttons)
 
+    def mapping_call(action, *args, **kwargs):
+        try:
+            return action(*args, **kwargs)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, '개인 매핑 저장소를 열지 못했습니다. 저장 경로와 쓰기 권한을 확인하세요.') from exc
+
+    @router.get('/local-speech/mappings')
+    def mappings():
+        return mapping_call(service.mappings.snapshot)
+
+    @router.get('/local-speech/mappings/history')
+    def mapping_history(search: str = Query(default='', max_length=500), unanswered: bool = False,
+                        tests: bool = False, unresolved: bool = False, all_records: bool = False,
+                        before_at: float | None = Query(default=None, ge=0, allow_inf_nan=False),
+                        before_id: str = Query(default='', max_length=100)):
+        return mapping_call(speech_history, coach.store.path, search=search, unanswered=unanswered,
+                            before_at=before_at, before_id=before_id, tests=tests, unresolved=unresolved, all_records=all_records,
+                            snapshot=mapping_call(service.mappings.snapshot, with_history=True))
+
+    @router.post('/local-speech/mappings/history/{note_id}/delete')
+    def delete_mapping_history(note_id: str):
+        note = mapping_call(coach.store.get, note_id, with_recent=False)
+        if (not note or note.get('source') != 'LOCAL_VOICE'
+                or not isinstance(note.get('context', {}).get('local_question'), dict)):
+            raise HTTPException(404, '삭제할 인식 기록이 없습니다.')
+        mapping_call(service.mappings.dismiss_history, note_id)
+        history = mapping_call(speech_history, coach.store.path, limit=1,
+                               snapshot=mapping_call(service.mappings.snapshot, with_history=True))
+        return {'deleted_id': note_id, 'stats': history['stats']}
+
+    @router.post('/local-speech/mappings/preview')
+    def preview_mapping(payload: MappingPreview):
+        result = mapping_call(service.mappings.preview, **payload.model_dump())
+        return {**result, 'topic_name': result['command']['name'] if result.get('command')
+                else TOPICS[result['topic']][1] if result.get('topic') else ''}
+
+    @router.post('/local-speech/mappings')
+    def save_mapping(payload: MappingSave):
+        return mapping_call(service.mappings.save, **payload.model_dump())
+
+    @router.post('/local-speech/mappings/{mapping_id}/delete')
+    def delete_mapping(mapping_id: str, payload: MappingDelete):
+        return mapping_call(service.mappings.delete, mapping_id, payload.revision)
+
     @router.get('/local-speech')
     def status():
         return service.runtime.status()
@@ -434,7 +579,7 @@ def register(router, coach, buttons):
     def questions():
         return {'questions': [{'id': key, 'name': TOPICS[key][1], 'group': TOPICS[key][0], 'examples': samples,
                                'includes': [TOPICS[item][1] for item in REPORTS.get(key, ())],
-                               'game': 'lmu' if key == 'energy_remaining' else 'iracing' if key == 'sof' else 'both'}
+                               'game': 'lmu' if key == 'energy_remaining' else 'iracing' if key in ('sof', 'slip_recent') else 'both'}
                               for key, samples in EXAMPLES.items()], 'commands':pit_voice_commands.COMMAND_EXAMPLES}
 
     @router.post('/local-speech/install')
@@ -478,6 +623,55 @@ def register(router, coach, buttons):
                 service.dialogue.clear()
         return {'ok': True}
 
+    @router.websocket('/local-speech/lease')
+    async def lease(socket: WebSocket):
+        origin = socket.headers.get('origin')
+        allowed = os.getenv('CORS_ORIGINS', DEFAULT_CORS_ORIGINS).split(',')
+        if origin and origin not in (address.strip() for address in allowed):
+            await socket.close(code=1008)
+            return
+        await socket.accept()
+        try:
+            payload = LocalOwner.model_validate(await asyncio.wait_for(socket.receive_json(), LEASE_ACK_TIMEOUT_S))
+            # A lease connection never creates or activates an ASR worker.
+            with service._runtime_lock:
+                runtime = service._runtime
+            if runtime is None or runtime.owner != payload.owner:
+                raise ValueError('마이크를 다시 준비하세요.')
+            while True:
+                nonce = secrets.token_hex(12)
+                await socket.send_json({'lease': nonce})
+                response = await asyncio.wait_for(socket.receive_json(), LEASE_ACK_TIMEOUT_S)
+                if response != {'lease': nonce}:
+                    raise ValueError('마이크 연결 확인을 완료하지 못했습니다.')
+                try:
+                    require_logs()
+                except HTTPException:
+                    await asyncio.to_thread(runtime.deactivate, payload.owner)
+                    raise
+                await asyncio.to_thread(runtime.heartbeat, payload.owner)
+                # Browser timers can be throttled while a game has focus. Only
+                # a response to this challenge renews the finite runtime lease;
+                # an open socket or a frozen page cannot keep it alive alone.
+                try:
+                    await asyncio.wait_for(socket.receive_json(), LEASE_INTERVAL_S)
+                except asyncio.TimeoutError:
+                    continue
+                raise ValueError('마이크 연결 확인 순서가 바뀌었습니다.')
+        except (ValueError, HTTPException) as exc:
+            try:
+                await socket.send_json({'error': exc.detail if isinstance(exc, HTTPException) else str(exc)})
+                await socket.close(code=1008)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass
+        except asyncio.TimeoutError:
+            try:
+                await socket.close(code=1001)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            pass
+
     @router.post('/local-speech/dialogue/ready')
     async def dialogue_ready(payload: DialogueEvent):
         return await service.dialogue_event('ready', payload)
@@ -519,6 +713,25 @@ def register(router, coach, buttons):
             from local_question_dialogue import rival
             current = await asyncio.to_thread(coach.live.context, include_recent=False)
             expected = detail['playback_check']
+            if expected.get('slip_target'):
+                valid = slip_question.playback_valid(expected['slip_target'],current)
+                if valid:
+                    try:
+                        if expected['slip_target']['available']:
+                            fresh = await asyncio.to_thread(render_question,'slip_recent',current,buttons,
+                                                            detail=detail.get('answer_detail','default'))
+                            spoken = fresh['spoken']
+                        else:
+                            from slip_audio import LINES,read
+                            await asyncio.to_thread(read,buttons,'slip_recent_unavailable')
+                            spoken = [LINES['slip_recent_unavailable'][1]]
+                        valid = spoken == expected['spoken']
+                    except (OSError,ValueError,KeyError):
+                        valid = False
+                latest = await asyncio.to_thread(coach.live.context,include_recent=False)
+                valid = bool(valid and slip_question.playback_valid(expected['slip_target'],latest)
+                             and service.runtime.owner == payload.owner and require_logs()==consent)
+                return {'valid':valid,'slip_target':expected['slip_target'] if valid else None}
             spoken = []
             for index, topic in enumerate(expected['topics']):
                 await asyncio.to_thread(enrich, topic, current, coach.live)
@@ -538,7 +751,7 @@ def register(router, coach, buttons):
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
         intent = await service.classify_audio(payload, result.get('text', ''), payload.game, result)
-        command = pit_voice_commands.parse(result.get('text', ''))
+        command = intent.get('command')
         if require_logs() != consent_at:
             raise HTTPException(403, '로그 보내기 설정이 바뀌어 테스트를 취소했습니다.')
         detail={**intent,'test':True,'model':payload.model,'engine':'sherpa-onnx' if payload.model=='sensevoice' else 'faster-whisper',
@@ -546,6 +759,8 @@ def register(router, coach, buttons):
                 'topic_name':command['name'] if command else TOPICS[intent['topic']][1] if intent['topic'] else '',
                 'command':command, 'classifier_version':VERSION, 'cpu_ms':result.get('cpu_ms'),
                 'total_ms':round((time.perf_counter()-start)*1000),'audio_saved':False,'log_consent_at':consent_at}
+        if command:
+            detail['command_parser_version'] = pit_voice_commands.VERSION
         await asyncio.to_thread(coach.store.save,result.get('text',''),{'game':payload.game,'local_question':detail},'LOCAL_VOICE')
         return {**result, **intent, 'audio_reason': result.get('reason'),
                 'topic_name': (command['name']+' · 테스트에서는 전송 안 함') if command else TOPICS[intent['topic']][1] if intent['topic'] else '',

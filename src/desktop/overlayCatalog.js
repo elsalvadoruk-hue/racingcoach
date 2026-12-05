@@ -109,6 +109,7 @@ export function initialConfig() { return {
   selected: Object.fromEntries(Object.entries(sessions).map(([id, s]) => [id, s.slots.filter(Boolean)])),
   modes: Object.fromEntries(Object.keys(sessions).map(id => [id, 'coach'])),
   graph: { throttle: true, brake: true, steering: false, gear: true, future: true, feedback: true, window: 10 },
+  slip: { border: true, card: true },
   source: 'auto', opacity: 90, contentOpacity: 100, width: 125, height: 105, x: 518, y: 387, fixed: true, autoShow: true,
   size: 'normal', auto: true, quiet: true, detail: 'standard', timing: 'pass', manual_session: 'practice',
 }; }

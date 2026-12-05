@@ -60,12 +60,15 @@ def defaults():
             'modes': {s: 'coach' for s in SESSIONS},
             'graph': {'throttle': True, 'brake': True, 'steering': False, 'gear': True,
                       'future': True, 'feedback': True, 'window': 10},
+            'slip': {'border': True, 'card': True},
             'source': 'auto', 'auto': True, 'quiet': True, 'size': 'normal',
             'detail': 'standard', 'timing': 'pass', 'manual_session': 'practice'}
 
 
 def normalize(value, game='iracing'):
     result = defaults()
+    if game != 'iracing':
+        result['slip'] = {'border': False, 'card': False}
     if not isinstance(value, dict):
         if game == 'lmu':
             result['source'] = 'personal'
@@ -97,6 +100,11 @@ def normalize(value, game='iracing'):
               and len(set(selected)) == len(selected)):
             result['selected'][session] = selected[:]
     graph = value.get('graph')
+    slip = value.get('slip')
+    if isinstance(slip, dict):
+        for name in result['slip']:
+            if type(slip.get(name)) is bool:
+                result['slip'][name] = slip[name]
     if isinstance(graph, dict):
         for name in result['graph']:
             if name == 'window':
@@ -121,6 +129,11 @@ class StudioStore:
                 value = json.loads(path.read_text(encoding='utf8'))
                 if isinstance(value, dict) and value.get('version') == 1:
                     config = normalize(value.get('config'), self.game)
+                    # The former demo default was off. Enable both real HUD
+                    # modes once; subsequent explicit choices remain intact.
+                    if (self.game == 'iracing' and value.get('slip_mode_version') != 1
+                            and config['slip'] == {'border': False, 'card': False}):
+                        config['slip'] = {'border': True, 'card': True}
                     # Upgrade untouched old recommendations only on read.
                     # Custom choices, empty selections and the file are kept.
                     for session in SESSIONS:
@@ -134,6 +147,9 @@ class StudioStore:
 
     def save(self, value, scope='car'):
         path = self.fallback if scope == 'game' else self.path
+        # An older screen must not erase preferences it cannot edit.
+        if isinstance(value, dict) and 'slip' not in value:
+            value = {**value, 'slip': self.load(scope)['slip']}
         config = normalize(value, self.game)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -141,7 +157,7 @@ class StudioStore:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf8', dir=path.parent,
                                              prefix='.studio-', suffix='.tmp', delete=False) as stream:
                 temporary = Path(stream.name)
-                json.dump({'version': 1, 'config': config}, stream, ensure_ascii=False, indent=2)
+                json.dump({'version': 1, 'slip_mode_version': 1, 'config': config}, stream, ensure_ascii=False, indent=2)
             os.replace(temporary, path)
         finally:
             if temporary:

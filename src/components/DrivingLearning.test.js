@@ -50,3 +50,39 @@ test('new categories have per-game defaults, migrate and filter held events',()=
   }
   expect(alertGroups('pitwall','iracing').flatMap(g=>g.items).filter(i=>i.id.startsWith('learned_'))).toHaveLength(3);
 });
+
+test('ordinary slip actions show measured values and connected outcome without strict learning wait',()=>{
+  const learning={state:'LEARNING',slip_coaching:{automatic_enabled:true,observed_candidates:[{
+    action:'throttle_later',window:'chain',members:['C1','C2'],kind:'corner',evaluation_scope:'connected_section',gain_s:.25,
+    comparison_evidence:[{field:'throttle_start_m',latest:-3,reference:4},
+      {field:'throttle_ramp_per_s',latest:1.5,reference:1.2},{field:'relifts',latest:0,reference:null}],
+  }]}};
+  const view=render(<DrivingLearning learning={learning} />);
+  expect(screen.getByText('가속 시작 조금 기다리기')).toBeInTheDocument();
+  expect(screen.getByText('연결 구간 전체 비교')).toBeInTheDocument();
+  expect(screen.getByText('-3.00 m')).toBeInTheDocument();
+  expect(screen.getByText('150.00 %p/s')).toBeInTheDocument();
+  expect(screen.getByText('0 회')).toBeInTheDocument();
+  expect(screen.getByText('미관측')).toBeInTheDocument();
+  expect(screen.queryByText(/최소 4쌍/)).not.toBeInTheDocument();
+  view.rerender(<DrivingLearning learning={learning} connected={false} />);
+  expect(screen.queryByText('가속 시작 조금 기다리기')).not.toBeInTheDocument();
+});
+
+test('rate-only evidence and unknown values do not become a spoken timing action',()=>{
+  render(<DrivingLearning learning={{state:'LEARNING',slip_coaching:{automatic_enabled:true,measured_comparisons:[{
+    reason:'RATE_CHANGED',members:['C3'],comparison_evidence:[{field:'brake_release_rate_per_s',latest:2,reference:NaN}],
+  }]}}} />);
+  expect(screen.getByText('페달 조작 속도도 달라, 시점만 바꾸라는 안내는 보류합니다.')).toBeInTheDocument();
+  expect(screen.getByText('200.00 %p/s')).toBeInTheDocument();
+  expect(screen.getByText('미관측')).toBeInTheDocument();
+  expect(screen.queryByText(/최소 4쌍/)).not.toBeInTheDocument();
+  expect(screen.queryByText('브레이크 조금 일찍 풀기')).not.toBeInTheDocument();
+});
+
+test('member action followup labels the entire connected result',()=>{
+  render(<DrivingLearning learning={{state:'LEARNING',assessment:{members:['C1'],evaluation_members:['C1','C2'],
+    evaluation_scope:'connected_section',state:'IMPROVED',compared_passes:3,delta_s:-.3}}} />);
+  expect(screen.getByRole('status')).toHaveTextContent('C1 안내 후 비교 · C1 → C2 전체 결과');
+  expect(screen.getByRole('status')).toHaveTextContent('-0.30초');
+});

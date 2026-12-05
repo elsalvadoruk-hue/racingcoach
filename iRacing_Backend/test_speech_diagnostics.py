@@ -83,6 +83,28 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(auto.status()['speech']['records'],105)
         self.assertEqual(self.sender.call_count,2)
 
+    def test_command_mapping_export_retains_original_correction_and_versions(self):
+        import pit_voice_commands as pit
+        auto.set_enabled(True,auto.CONSENT_VERSION,now=100)
+        raw = '피트 급 15 리터.'
+        self.note(text=raw)
+        note = self.store.list()[0]
+        command = pit.parse(raw)
+        self.store.update(note['id'], local_question={
+            **pit.recognition_fields(command, raw), 'classifier_version':15,
+            'command':command, 'result':'command_disabled', 'sent':[]})
+        self.uploader.run_once()
+        with zipfile.ZipFile(io.BytesIO(self.sender.call_args.args[2])) as archive:
+            row = json.loads(archive.read('local-speech.jsonl'))
+        self.assertEqual(row['text'], raw)
+        self.assertEqual(row['recognition']['normalized_text'], '피트 급유 15리터')
+        self.assertEqual(row['recognition']['classifier_version'], 15)
+        self.assertEqual(row['recognition']['command_parser_version'], 3)
+        self.assertTrue(row['recognition']['corrections'][0]['reason'])
+        self.assertEqual(row['command']['calls'], [[2,15]])
+        self.assertEqual(row['recognition']['sent'], [])
+        self.assertFalse(row['audio_saved'])
+
     def test_failure_keeps_watermark_and_off_stops_retry(self):
         auto.set_enabled(True,auto.CONSENT_VERSION,now=100);self.note()
         self.sender.side_effect=ValueError('offline')

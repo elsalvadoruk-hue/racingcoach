@@ -20,7 +20,7 @@ import test_local_speech as speech
 
 
 def packs(**selections):
-    return SimpleNamespace(selections=selections, is_builtin=lambda key: key == 'builtin-short')
+    return SimpleNamespace(selections=selections, is_builtin=lambda key: key == 'builtin-short', has=lambda *a: True)
 
 
 class QuestionRecordingTests(unittest.TestCase):

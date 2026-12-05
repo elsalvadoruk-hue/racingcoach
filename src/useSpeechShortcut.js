@@ -37,33 +37,52 @@ export default function useSpeechShortcut(apiBase, channel, enabled, onDown, onU
   },[refresh]);
   useEffect(() => {
     if(!enabled || !code) return undefined;
-    let socket,timer,closed=false,held=null;
+    let socket,timer,closed=false,held=null,nativeReady=false,pressed=false;
+    const press=down=>{
+      if(pressed===down)return;
+      pressed=down;
+      if(down)current.current.onDown?.();else current.current.onUp?.();
+    };
     function connect() {
       const url=new URL(apiBase+'/api/live-coach/speech-shortcuts/events/'+channel);
       url.protocol=url.protocol==='https:'?'wss:':'ws:';
-      socket=new WebSocket(url);
-      socket.onmessage=({data})=>{
+      const candidate=new WebSocket(url);
+      socket=candidate;
+      const valid=()=>!closed && socket===candidate;
+      candidate.onmessage=({data})=>{
+        if(!valid())return;
         const event=JSON.parse(data);
-        if(event.type==='ptt') event.down ? current.current.onDown?.() : current.current.onUp?.();
-        if(event.error) current.current.onError?.(event.error);
+        if(event.type==='ready')nativeReady=true;
+        if(event.type==='ptt'){
+          nativeReady=true;held=null;
+          press(event.down===true);
+        }
+        if(event.error){nativeReady=false;held=null;press(false);current.current.onError?.(event.error);}
       };
-      socket.onclose=()=>{current.current.onUp?.();if(!closed) timer=setTimeout(connect,2000);};
-      socket.onerror=()=>socket.close();
+      candidate.onclose=()=>{
+        if(!valid())return;
+        nativeReady=false;held=null;press(false);timer=setTimeout(connect,2000);
+      };
+      candidate.onerror=()=>candidate.close();
     }
     connect();
     function down(e) {
       if(e.defaultPrevented || /INPUT|TEXTAREA|SELECT/.test(e.target?.tagName) || e.target?.isContentEditable) return;
       const key=keyboardShortcut(e);
       if(key?.code!==current.current.binding?.code || held!==null) return;
-      e.preventDefault(); held=e.keyCode; current.current.onDown?.();
+      e.preventDefault();
+      // Native input receives this key even while another app has focus. Once
+      // connected, it owns both edges so DOM events/blur cannot cut it short.
+      if(nativeReady)return;
+      held=e.keyCode;press(true);
     }
     function up(e) {
       if(held!==e.keyCode) return;
-      e.preventDefault(); held=null;current.current.onUp?.();
+      e.preventDefault(); held=null;press(false);
     }
-    const blur=()=>{if(held!==null){held=null;current.current.onUp?.();}};
+    const blur=()=>{if(held!==null){held=null;press(false);}};
     window.addEventListener('keydown',down);window.addEventListener('keyup',up);window.addEventListener('blur',blur);
-    return ()=>{closed=true;clearTimeout(timer);socket?.close();window.removeEventListener('keydown',down);window.removeEventListener('keyup',up);window.removeEventListener('blur',blur);};
+    return ()=>{closed=true;clearTimeout(timer);socket?.close();press(false);window.removeEventListener('keydown',down);window.removeEventListener('keyup',up);window.removeEventListener('blur',blur);};
   },[apiBase,channel,enabled,code]);
   return {binding:config?.bindings?.[channel],save,refresh};
 }

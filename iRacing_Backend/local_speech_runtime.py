@@ -1,6 +1,7 @@
 """Optional speech runtime with bounded CPU, one owner and killable inference."""
 import atexit
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -14,6 +15,7 @@ import local_speech_enhancement as enhancement
 
 MODELS = ('sensevoice', 'base', 'small')
 FLAGS = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == 'nt' else 0
+logger = logging.getLogger(__name__)
 
 
 class LocalSpeechRuntime:
@@ -48,8 +50,10 @@ class LocalSpeechRuntime:
     def status(self):
         with self.lock:
             if self.owner and time.monotonic() > self.expires:
+                logger.info('Local speech lease expired before status refresh')
                 self._stop()
             if self.process and self.process.poll() is not None:
+                logger.info('Local speech worker exited before status refresh')
                 self._stop()
             running = bool(self.process and self.process.poll() is None)
             return {'installed': {name: self.installed(name) for name in MODELS},
@@ -193,12 +197,16 @@ class LocalSpeechRuntime:
                 if self.process is not process:
                     return
                 if time.monotonic() > self.expires:
+                    logger.info('Local speech lease expired without a client acknowledgement')
                     self._stop()
                     return
 
     def heartbeat(self, owner):
         with self.lock:
             if not self.owner or self.owner != owner or not self.process or self.process.poll() is not None:
+                reason = ('inactive' if not self.owner else 'owner_changed' if self.owner != owner
+                          else 'worker_missing' if not self.process else 'worker_exited')
+                logger.info('Local speech heartbeat rejected: %s', reason)
                 raise ValueError('마이크를 다시 준비하세요.')
             self.expires = time.monotonic() + 45
 

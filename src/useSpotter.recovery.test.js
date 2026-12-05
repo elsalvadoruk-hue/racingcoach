@@ -175,6 +175,23 @@ test('disabling radio also stops an idle connection notice that already started'
   utils.unmount();
 });
 
+test.each(['REPLAY', 'OFF_TRACK'])('explicit %s cancels an already playing connection notice', async linkState => {
+  const utils = await setup();
+  await act(async () => players[0].onended());
+  for (let i = 0; i < 33; i += 1) {
+    await act(async () => { send(sockets[0], frame(false)); jest.advanceTimersByTime(100); });
+  }
+  expect(players).toHaveLength(2);
+  expect(players[1].pause).not.toHaveBeenCalled();
+  await act(async () => {
+    send(sockets[0], { ...frame(false), link_state: linkState });
+    jest.advanceTimersByTime(300);
+  });
+  expect(players[1].pause).toHaveBeenCalledTimes(1);
+  expect(utils.result.current.spotter.enabled).toBe(true);
+  utils.unmount();
+});
+
 test('disabling radio cancels a pending failure retry', async () => {
   failMedia = true;
   const utils = await setup();

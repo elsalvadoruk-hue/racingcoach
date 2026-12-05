@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from speech_feedback import notify_recognition
 import base64
 import contextlib
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 import importlib.util
 import io
@@ -159,11 +161,21 @@ class RadioPreparationDiagnostics(BaseModel):
     http_status: int | None = Field(default=None, ge=100, le=599, strict=True)
 
 
+class RadioWindowDiagnostics(BaseModel):
+    model_config = {'extra': 'forbid'}
+    gate: Literal['strict', 'brief', 'immediate']
+    required_s: float | None = Field(default=None, ge=0, le=120, allow_inf_nan=False)
+    available_s: float | None = Field(default=None, ge=0, le=120, allow_inf_nan=False)
+    max_available_s: float | None = Field(default=None, ge=0, le=120, allow_inf_nan=False)
+    learned_laps: int | None = Field(default=None, ge=0, le=3, strict=True)
+
+
 class RadioQueueDiagnostics(BaseModel):
     """Bounded browser queue observations; no device/account identifiers."""
     model_config = {'extra': 'forbid'}
     scope: Literal['QUEUE_OBSERVATIONS']
     preparation: RadioPreparationDiagnostics | None = None
+    window: RadioWindowDiagnostics | None = None
     observations: int = Field(ge=1, le=65535, strict=True)
     elapsed_ms: float = Field(ge=0, le=120000, allow_inf_nan=False)
     reasons: dict[RadioWaitReason, Annotated[int, Field(ge=1, le=65535, strict=True)]] = Field(min_length=1, max_length=21)
@@ -412,9 +424,14 @@ class AudioPreparation:
     def items(self):
         if self._items is None:
             from public_audio_recovery import replacement
+            from slip_audio import is_fixed as slip_fixed
+            from local_question_audio import UNAVAILABLE
             packs = getattr(self.cache, 'custom_packs', None)
+            # Approved prepared-only recordings stay out of paid bulk synthesis
+            # and retries. They are installed through the voice assets instead.
             self._items = list(dict.fromkeys((role, replacement(role, text, packs))
-                for role, text in radio_phrases.catalog() + fixed_catalog()))
+                for role, text in radio_phrases.catalog() + fixed_catalog()
+                if not slip_fixed(role, text) and (role, text) != UNAVAILABLE))
         return self._items
 
     def running(self):
@@ -513,6 +530,16 @@ def control_question(text):
             and not any(word in upper for word in ('얼마', '몇', '현재값', '지금값')))
 
 
+@lru_cache(maxsize=16)
+def _prepared_clip_seconds(encoded):
+    """Measure the exact prepared bytes; changed packs/files get a new key."""
+    import soundfile as sf
+    payload = encoded.split(',', 1)[1] if encoded.startswith('data:') else encoded
+    raw = base64.b64decode(payload, validate=True)
+    seconds = sf.info(io.BytesIO(raw)).duration
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 class VoiceCoach:
     def __init__(self, live, store, ai_client=None, model='gemini-3.5-flash', speech=None):
         self.live, self.store, self.ai_client, self.model = live, store, ai_client, model
@@ -548,9 +575,24 @@ class VoiceCoach:
 
     def prepared_race_seconds(self, role, normal, short):
         from race_strategy_clips import prepared_seconds
+        from slip_audio import is_fixed
+        from driving_phrases import VARIANTS as driving_phrases
+        item=selected_race_event({'engineer':role,'speech_text':normal,'race_short_text':short},self.custom_packs)
+        driving = role == 'coach' and any(item['speech_text'] in choices for choices in driving_phrases.values())
+        if is_fixed(role, item['speech_text']) or driving:
+            # The driving catalog maps the source sentence to the selected
+            # short/private recording. Measure those exact bytes, not the
+            # source text's estimated speaking time or another voice's clip.
+            # A private or short pack missing its sentence cannot borrow the
+            # normal public recording to make this candidate eligible.
+            if driving and self.custom_packs.has_selection(role) and not self.custom_packs.has(role,item['speech_text']):
+                return None
+            try:
+                return _prepared_clip_seconds(self.fixed_audio.read_prepared(role, item['speech_text']))
+            except (OSError, RuntimeError, ValueError):
+                return None
         if self.custom_packs.has_selection(role) and not self.custom_packs.is_builtin(self.custom_packs.selections.get(role)):
             return None
-        item=selected_race_event({'engineer':role,'speech_text':normal,'race_short_text':short},self.custom_packs)
         return prepared_seconds(self.fixed_audio.directory,role,item['speech_text'],self.custom_packs)
 
     def report_notes(self):
@@ -757,6 +799,7 @@ class VoiceCoach:
                         raise ValueError('질문이나 메모를 입력하세요.')
                     text = await asyncio.to_thread(self.speech.recognize, payload.audio_base64)
                     source = 'VOICE'
+                    notify_recognition(self, text, context)
                 history = recent_conversation(self.store, context)
                 snapshot = context.get('snapshot') or {}
                 # A short follow-up may address an unsolicited engineer report.
@@ -1098,8 +1141,19 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
     from radio_buttons import register as register_radio_buttons
     spotter_audio = SpotterAudio(coach.speech, lambda: role_voice('spotter'))
     buttons = register_radio_buttons(router, coach, spotter_audio)
+    from slip_safety import server_idle_observation
+    coach.live.slip_server_idle = lambda run_id, game: server_idle_observation(coach, buttons, run_id, game)
     from local_speech import register as register_local_speech
     register_local_speech(router, coach, buttons)
+    from slip_safety import register as register_slip_safety
+    if getattr(coach.live, 'slip_safety', None) is not None:
+        register_slip_safety(router, coach.live.slip_safety,
+            lambda: {'run_id':coach.live.run_id, 'game':coach.live.game,
+                     'connected':coach.live.slip_shadow_enabled and coach.live.state == 'CONNECTED'})
+
+    @router.get('/slip-shadow')
+    def slip_shadow():
+        return coach.live.driving_learning.slip_shadow.view(details=True)
     from speech_shortcuts import register as register_speech_shortcuts
     register_speech_shortcuts(router, coach, buttons)
     coach.live.button_owns_f8 = buttons.owns_f8
@@ -1315,7 +1369,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         return coach.audio_preparation.status()
 
     @router.post('/spotter/radio/{identifier}/render')
-    async def render_radio(identifier: str):
+    async def render_radio(identifier: str, prepared: bool = False):
         def current_event():
             with coach.live.lock:
                 item = coach.live.radio.get(identifier, coach.live.clock())
@@ -1368,6 +1422,10 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                     'prepared_detail_omitted': bool(dropped)}
         # A cached mandatory sentence can play immediately during a cloud question.
         on_disk, cached_only = coach.radio_audio_mode(event)
+        # Background preparation may read existing audio only. It must never
+        # acquire the cloud lock or synthesize while another call is speaking.
+        if prepared and not on_disk:
+            return {'busy': True, 'prepared_unavailable': True}
         prepared_only = event.get('immediate') or event.get('prepared_only')
         if prepared_only and not on_disk:
             fallback = coach.prepared_lap_fallback(event)
@@ -1426,6 +1484,10 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         with coach.live.lock:
             return {'accepted': coach.live.radio.ack(identifier, coach.live.clock())}
 
+    @router.get('/spotter/link-health')
+    def spotter_link_health():
+        return coach.live.spotter_link_health()
+
     @router.websocket('/spotter/events')
     async def spotter_events(socket: WebSocket):
         await socket.accept()
@@ -1440,7 +1502,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         def should_publish(state):
             nonlocal serial, signature
             serial = state['serial']
-            current = (state['active'], state['raw_state'], state['state'], state['run_id'])
+            current = (state['active'], state['raw_state'], state['state'], state['run_id'], state.get('link_state'))
             if current != signature or state['events'] or time.monotonic() - sent_at >= .1:
                 signature = current
                 return True

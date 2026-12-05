@@ -18,6 +18,18 @@ beforeEach(() => {
 const renewal = () => { state = { ...state, reconsent_required: true, previous_consent_version: 3,
   consent_changes: ['포장 오벌 연습과 무음 진단 기록을 추가합니다.'] }; };
 
+test('notice explains mapping contents and next-drive timing; delivery status and errors are visible',async()=>{
+  state={...state,consent_version:7,mappings:{sent_at:1000001,error:'연결 실패',failures:1}};
+  render(<SessionLogAutoSend apiBase=""/>);
+  expect(await screen.findByText(/개인 단어 매핑 로그 전송/)).toBeInTheDocument();
+  expect(screen.getByRole('alert')).toHaveTextContent('단어 매핑 로그: 연결 실패');
+  fireEvent.click(screen.getByRole('switch'));
+  const dialog=await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent('함께 보내는 것 · 개인 단어 매핑');
+  expect(dialog).toHaveTextContent('등록·수정 뒤 다음 실제 주행을 마친 다음');
+  expect(dialog).toHaveTextContent('기존 등록분도 포함');
+});
+
 test('existing sender sees one renewal prompt and remains paused after deferring or remounting', async () => {
   const { LogSendSwitch } = require('../desktop/RuntimePreview');
   renewal();

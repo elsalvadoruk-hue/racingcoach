@@ -93,10 +93,23 @@ class LmuIbtReader:
                     return None
 
             gps = reader._channel(connection, tables, specs['gps time'].name) if 'gps time' in specs else None
-            if gps is None or len(gps) < 2 or not np.isfinite(gps[0]):
+            if gps is None or len(gps) < 2 or not np.isfinite(gps[0]) or not np.isfinite(gps[-1]):
                 raise LmuTelemetryFormatError('GPS Time이 없는 LMU 기록은 분석할 수 없습니다.')
+            gps_spec = specs['gps time']
+            if gps_spec.unit != 's':
+                raise LmuTelemetryFormatError('GPS Time의 초 단위를 확인할 수 없는 LMU 기록입니다.')
             start, end = float(gps[0]), float(gps[-1])
-            time = start + np.arange(int((end - start) * TICK_RATE) + 1) / TICK_RATE
+            duration = end - start
+            if not math.isfinite(duration) or duration <= 0:
+                raise LmuTelemetryFormatError('GPS Time의 시작·끝 시각이 올바르지 않습니다.')
+            if duration > (10_000_000 - 1) / TICK_RATE:
+                raise LmuTelemetryFormatError('LMU 시간 범위가 너무 커 분석 시간 축을 안전하게 만들 수 없습니다.')
+            clock_verified = bool(np.all(np.isfinite(gps)) and np.all(np.diff(gps) > 0)
+                and np.allclose(gps, start + np.arange(len(gps)) / gps_spec.frequency_hz, rtol=0, atol=1e-5))
+            if not clock_verified and summary.laps:
+                raise LmuTelemetryFormatError('GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다.')
+            sample_count = int(duration * TICK_RATE) + 1
+            time = start + np.arange(sample_count) / TICK_RATE
             sources = {name: native(name) for name in (
                 'Ground Speed', 'Throttle Pos', 'Brake Pos', 'Steering Pos', 'Engine RPM', 'Fuel Level',
                 'Lap Dist', 'GPS Latitude', 'GPS Longitude', 'Path Lateral', 'Track Edge',
@@ -197,6 +210,9 @@ class LmuIbtReader:
                         accel_source='DERIVED_GPS_SPEED', validity_source='LMU_TIMING_AND_TRACK_EDGE',
                         track_layout=layout, recording_time=metadata_in.get('recording_time'),
                         official_track_id=official_track_id(metadata_in.get('track_name'), layout))
+        # Clock-only/partial sources can still supply history diagnostics. They
+        # do not acquire valid comparison laps through uniform resampling.
+        metadata['analysis_clock_status'] = 'VERIFIED' if clock_verified else 'UNVERIFIED'
         from lmu_personal_reference import recording_conditions
         metadata['lmu_lap_conditions'] = recording_conditions(reader, summary)
         # The report must not mistake the 60 Hz interpolation grid for native

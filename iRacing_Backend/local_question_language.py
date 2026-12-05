@@ -6,11 +6,13 @@ remain explicit; this module never guesses an ASR word or emits a pit command.
 import re
 
 
-_PREFIX = re.compile(r'^(?:(?:야|저기요?|혹시|있잖아|있잖아요|음|어|코치야|그러니까|그러면|그럼|제발|좀)[\s,.!?]+)+')
+_PREFIX = re.compile(r'^(?:(?:야|저기요?|혹시|있잖아|있잖아요|음|어|아아|코치야|그러니까|그러면|그럼|제발|좀)[\s,.!?]+)+')
 _COMPACT_PREFIX = re.compile(r'^(?:야|저기요?|혹시|있잖아|코치야)(?=지금|현재|연료|기름|앞차|뒤차|이번|레이스|경기|내|나|피트|인시던트|끝까지)')
 _REQUEST = re.compile(r'(?:좀)?(?:알려(?:주실래|줄래|주세요|줘|주겠어|주시겠어|주실수있나|주실수있을까)|말해(?:주실래|줄래|주세요|줘|주시겠어|주실수있나|주실수있을까)|부탁해|부탁드립니다|알고싶어|궁금해)(?:요)?$')
 _STYLE = re.compile(r'(?P<style>짧게|간단하게|간단히|간략하게|자세하게|자세히|상세하게|상세히)(?=(?:좀)?(?:알려|말해|보고|설명|부탁)|$)')
 _TARGET_ALIASES = (
+    (re.compile(r'(앞차|뒤차)이랑'), r'\1랑'),
+    (re.compile(r'(앞차|뒤차)하고(?=간격|거리|시간차|몇초|얼마나차이)'), r'\1랑'),
     (re.compile(r'뒤(?:에서|에)(?:따라오는|쫓아오는|따라붙는|오는|달리는|붙어있는|있는)차(?:량)?'), '뒤차'),
     (re.compile(r'앞(?:에서|에)(?:달리는|가고있는|가는|있는)차(?:량)?'), '앞차'),
 )
@@ -29,7 +31,7 @@ _FUEL_NOUN = _FUEL + r'(?:으로|로|은|는|이|가|을|를|도)?'
 _LAPS = r'(?:몇|얼마나많은)(?:랩|바퀴)(?:이나|나|를|가|는|야)?'
 _AMOUNT = r'(?:몇리터|얼마나|얼마|어느정도)'
 _TIME = r'(?:최근|지난|직전|방금)(?:의)?'
-_GAP = r'(?:간격|거리|차이)(?:가|는|를|도)?'
+_GAP = r'(?:간격|거리|시간차|차이)(?:가|는|를|도)?'
 
 
 def _compile(*patterns):
@@ -61,6 +63,8 @@ _RULES = {
         _FUEL_NOUN + r'(?:갖고|가지고|남은걸로|이만큼갖고)' + _FINISH + _CAN,
     ),
     'fuel_add': _compile(
+        r'(?:(?:다음|이번)?피트(?:에서|에))?' + _FUEL_NOUN + _AMOUNT
+        + r'(?:를)?(?:더)?(?:넣어야|채워야)(?:될까|될까요|되나|되나요|하나|하나요|하죠|할까|할까요)',
         _FINISH + r'(?:는)?(?:' + _FUEL_NOUN + r')?' + _AMOUNT + r'(?:가)?(?:더)?(?:필요해|필요한데|필요하냐|필요할까|있어야돼|있어야해|넣어야돼|넣어야해|넣으면돼)',
         r'(?:(?:다음|이번)?피트(?:에서|에))?' + _FUEL_NOUN + _AMOUNT + r'(?:를)?(?:더)?(?:넣으면돼|넣어야돼|넣어야해|채워야돼|채워야해)',
         r'(?:다음|이번)?피트에서' + _AMOUNT + r'(?:더)?급유해야(?:해|돼)',
@@ -69,20 +73,33 @@ _RULES = {
         _FUEL_NOUN + _AMOUNT + r'(?:더)?(?:넣어야|있어야|채워야)(?:완주(?:하냐|해|할수있어)|끝까지(?:가냐|가|갈수있어))',
     ),
     'fuel_range': _compile(
-        _FUEL_NOUN + _LAPS + r'(?:더)?(?:버틸수있(?:어|냐)|갈수있(?:어|냐)|탈수있(?:어|냐)|달릴수있(?:어|냐)|남았(?:어|는데|냐))',
+        _FUEL_NOUN + _LAPS + r'(?:더)?(?:버틸수있(?:어|냐)|갈수있(?:어|냐)|탈수있(?:어|냐)|달릴수있(?:어|냐)|돌수있(?:어|냐)|남았(?:어|는데|냐))',
         _FUEL_NOUN + r'(?:떨어지기까지|다쓰기까지)' + _LAPS,
         _FUEL_NOUN + r'다쓰려면' + _LAPS + r'남았(?:어|는데|냐)',
     ),
     'fuel_average': _compile(
+        r'(?:평균|랩당)(?:연료|기름)?(?:소비량|연비)',
         r'(?:한바퀴에|한랩에|랩당|랩마다|한바퀴돌때)' + _FUEL_NOUN + _AMOUNT + r'(?:씩)?(?:쓰고있어|쓰냐|써|먹어|소비해|나가)',
         _FUEL_NOUN + r'(?:랩마다|한바퀴에|한랩에)' + _AMOUNT + r'(?:씩)?(?:쓰고있어|써|먹어|소비해|나가)',
         r'(?:랩당|한바퀴당)' + _FUEL_NOUN + r'소비(?:가|량은)?' + _AMOUNT,
     ),
-    'fuel': _compile(_FUEL_NOUN + r'(?:잔량(?:을|은|이)?|몇리터|얼마나들었냐|얼마나들어있어|얼마나가지고있어)'),
+    'fuel': _compile(_FUEL_NOUN + r'몇남았(?:어|냐|지)',
+                     _FUEL_NOUN + r'(?:잔량(?:을|은|이)?|몇리터|얼마나들었냐|얼마나들어있어|얼마나가지고있어)',
+                     r'(?:현재|지금)(?:연료|기름)(?:량|는|가|을|를)?',
+                     r'(?:남은|남아있는)(?:연료|기름)(?:량|는|가|을|를)?',
+                     _FUEL_NOUN + r'(?:얼마(?:나)?|몇리터)(?:나|정도)?남았(?:어|지|죠|나요|습니까|는지)'),
     'closing_behind': _compile(
+        r'뒤차(?:가|는)?(?:랩당|한바퀴에)(?:얼마나|몇초)(?:씩)?(?:좁혀|좁히고있어|줄이고있어)',
         r'뒤차(?:가|는)?(?:나보다|저보다|내차보다)?(?:랩당|한바퀴에)?(?:얼마나|몇초)(?:씩)?(?:더)?(?:빨라|빠른데|빠르냐|빨라졌어)',
         r'뒤차(?:랑|와)?간격(?:이|은|는)?(?:랩당|한바퀴에)(?:얼마나|몇초)(?:씩)?(?:줄어|좁혀져|줄고있어)',
     ),
+    'stops_behind': _compile(r'뒤차(?:가|는|랑|와|의)?피트(?:에)?몇번(?:했어|했나요|들어갔어|들어갔나요)',
+                             r'뒤차(?:랑|와|의)?(?:피트|정차)횟수'),
+    'stint_behind': _compile(r'뒤차(?:랑|와|의)?스틴트(?:몇랩째|얼마나탔어)',
+                             r'뒤차(?:랑|와|의)?(?:피트후|타이어)몇(?:랩|바퀴)(?:째|탔어|탔나요)'),
+    'stint_ahead': _compile(r'앞차(?:랑|와|의)?스틴트(?:몇랩째|얼마나탔어)',
+                            r'앞차(?:랑|와|의)?(?:피트후|타이어)몇(?:랩|바퀴)(?:째|탔어|탔나요)'),
+    'report_behind': _compile(r'뒤차(?:랑|와|의)?(?:상황|정보|종합)(?:보고|요약)(?:해줘|해주세요)?'),
     **{f'{side}_{metric}': _comparison(noun, metric)
        for side, noun in [('ahead', '앞차'), ('behind', '뒤차')]
        for metric in ('gain', 'loss')},
@@ -99,6 +116,7 @@ _RULES = {
         r'앞차(?:를)?(?:쫓아갈|따라갈|추격할)만(?:해|하냐|하겠어)',
     ),
     **{side: _compile(
+        noun + r'(?:랑|와)?몇초(?:차이)?',
         noun + r'(?:랑|와|까지|는|가)?(?:지금)?(?:몇초|얼마나)(?:차이(?:가)?나|떨어져있어|벌어졌는데|가까이왔는데|차이나는데|뒤에있어|앞에있어)',
         noun + r'(?:랑|와|까지|의)?(?:지금)?' + _GAP + r'(?:몇초|얼마나|얼마|어느정도)?',
     ) for side, noun in [('ahead', '앞차'), ('behind', '뒤차')]},
@@ -109,8 +127,11 @@ _RULES = {
     ),
     'best': _compile(
         r'(?:이번세션)?(?:내|내가)?(?:제일잘탄랩|가장잘탄랩|최고기록|최고랩기록)(?:이|은|는)?(?:몇초|얼마)?',
+        r'(?:이번세션)?(?:내|제)?베스트(?:랩(?:타임)?)?(?:은|는|기록)?(?:몇초|얼마)?',
     ),
-    'position': _compile(r'(?:지금)?(?:내클래스에서)?(?:몇번째로달리고있어|몇위|몇등)'),
+    'leader_lap': _compile(r'(?:클래스)?(?:선두|일등|1등)(?:의)?(?:최근|지난|방금)?(?:랩|랩타임)(?:은|몇초)?'),
+    'position': _compile(r'(?:지금)?(?:내클래스에서)?(?:몇번째로달리고있어|몇위|몇등)',
+                         r'(?:내|제)?(?:클래스)?순위(?:는|가|를)?'),
     'laps': _compile(_FINISH + _LAPS + r'(?:더)?(?:돌아야돼|돌아야해|남았어|남았는데)',
                      r'(?:이|이번)?(?:경기|레이스)끝나려면' + _LAPS + r'남았(?:어|는데|냐)'),
     'race_time': _compile(r'(?:경기|레이스|세션)끝나려면몇분(?:더)?(?:있어야해|남았어|남았는데)',
@@ -144,6 +165,79 @@ def _blocked(note='', reason='unsupported'):
     return {'topic': None, 'reason': reason, 'candidates': [], 'correction_note': note}
 
 
+def complete_phonetic_clause(text, topic):
+    """No keyword fallback when approving an anticipated phonetic repair."""
+    raw = _PREFIX.sub('', text.strip())
+    t = _COMPACT_PREFIX.sub('', re.sub(r'[^가-힣a-z0-9]', '', raw.lower()))
+    for pattern, target in _TARGET_ALIASES:
+        t = pattern.sub(target, t)
+    t = _REQUEST.sub('', _STYLE.sub('', t))
+    return any(pattern.fullmatch(t) for pattern in _RULES.get(topic, ()))
+
+
+def input_guidance(t):
+    """Whole recorded fragments only; this never selects a target or a command."""
+    messages = {
+        'target': '대상 차량이 분명하지 않습니다. 앞차인지 뒤차인지, 특정 순위 차량인지 포함해 전체 질문을 다시 말씀해 주세요.',
+        'fuel_unit': '급유 단위를 확인할 수 없습니다. 원하는 수량과 리터 단위를 포함한 전체 피트 급유 명령으로 다시 말씀해 주세요.',
+        'fuel_quantity': '급유 수량을 확인할 수 없습니다. 원하는 수량과 리터 단위, 급유 동작을 포함한 전체 피트 명령으로 다시 말씀해 주세요.',
+        'tire_kind': '타이어 종류와 동작을 확인할 수 없습니다. 웻 또는 슬릭과 교체 또는 취소를 포함한 전체 명령으로 다시 말씀해 주세요.',
+        'tire_target': '대상 타이어와 동작을 확인할 수 없습니다. 원하는 타이어와 교체 또는 취소를 포함한 전체 피트 명령으로 다시 말씀해 주세요.',
+        'pit_fragment': '피트 작업과 동작을 확인할 수 없습니다. 작업 대상과 교체 또는 취소를 포함한 전체 명령으로 다시 말씀해 주세요.',
+        'pit_cancel_target': '취소할 작업이 분명하지 않습니다. 급유인지 타이어 교체인지, 모든 피트 작업인지 포함해 전체 취소 명령을 다시 말씀해 주세요.',
+        'pit_trigger': '피트 명령 시작어가 없습니다. “피트”와 원하는 수량·리터 단위·급유 동작을 포함한 전체 명령으로 다시 말씀해 주세요.',
+        'fuel_action': '급유 설정인지 취소인지 확인할 수 없습니다. 수량을 넣은 “피트 급유 15리터” 또는 “피트 급유 취소”처럼 전체 명령으로 다시 말씀해 주세요.',
+        'tire_action': '교체인지 취소인지 확인할 수 없습니다. “피트 타이어 교체” 또는 “피트 타이어 교체 취소”처럼 전체 명령으로 다시 말씀해 주세요.',
+        'pit_tire_trigger': '타이어 작업을 요청하려면 “피트”와 대상 타이어, 교체 또는 취소를 포함한 전체 명령으로 다시 말씀해 주세요.',
+        'pit_command': '피트 작업을 확인할 수 없습니다. 급유를 요청하려면 “피트”와 원하는 수량·리터 단위·급유 동작을 포함한 전체 명령으로 다시 말씀해 주세요.',
+        'lap_metric': '어떤 랩 기록인지 확인할 수 없습니다. “지난 랩타임” 또는 “내 베스트 랩”처럼 전체 질문을 다시 말씀해 주세요.',
+        'question_time': '질문한 시점을 확인할 수 없습니다. 현재 순위라면 “지금 몇 등이야”처럼 전체 질문을 다시 말씀해 주세요.',
+    }
+    key = ('target' if re.fullmatch(r'2차(?:와의|와|의)?간격(?:알려줘|알려주세요)?', t) else
+           'fuel_unit' if re.fullmatch(r'피트\d{1,3}미터주유', t) else
+           'fuel_quantity' if t in ('피트연료시5리터주유', '피트급유시보리터', '피트급시보리터', '피트연료시보리터') else
+           'tire_kind' if t in ('히트레이엔타이어로바꿔죠', '키트슬리타이어교체', '히트레이타이어로교체', '키트슬립타이이어로교체') else
+           'tire_target' if t == '피트타이어선재교체' else
+           'pit_fragment' if t in ('코팁트사이교체체취', '피트') else
+           'pit_cancel_target' if t == '피트취소' else
+           'pit_trigger' if t == '급유의15리터' or re.fullmatch(r'\d{1,3}리터주유', t) else
+           'fuel_action' if re.fullmatch(r'피트(?:\d{1,3}리터주유치소|급유취소소)', t) else
+           'tire_action' if t in ('타이어교체취', '피트타이어의재취') else None)
+    # Guidance preserves the recognized phrase and never creates a command.
+    # Missing target words are not guessed as ahead/behind, and clipped amounts,
+    # units or cancellation syllables remain unresolved.
+    if key is None:
+        # These phrases already have an explicit confirmation in Dialogue.
+        # Preserve that established flow rather than replacing its pending state.
+        if re.fullmatch(r'(?:지금)?(?:차(?:와의|와|의)?)?(?:간격|차이)'
+                        r'(?:얼마야|얼마나나|몇초야|알려줘|알려주세요)?', t):
+            return None
+        gap = _REQUEST.sub('', t)
+        if (re.fullmatch(r'(?:지금|현재)?(?:차(?:량)?(?:와의|와|랑|의)?)?'
+                         r'(?:간격|거리|시간차)(?:는|가|를)?(?:얼마|얼마나|몇초)?' + _QUERY, gap)
+                or gap in ('사랑간격', '필한간격', '사랑거리', '사랑얼마나차이나',
+                           '이랑시간차', '피랑거리', '사랑시간차', '얼마차이나', '얼마나차이나')):
+            key = 'target'
+        elif t in ('드랩은', '스트랩알려줘'):
+            key = 'lap_metric'
+        elif re.fullmatch(r'(?:연료|급유)\d{1,3}리터(?:로)?(?:설정(?:해줘|해주세요)?)?', t):
+            key = 'pit_trigger'
+        elif re.fullmatch(r'(?:트)?타이어교체(?:취소)?', t):
+            key = 'pit_tire_trigger'
+        elif t == '피트타이이어교체취':
+            key = 'tire_action'
+        elif re.fullmatch(r'(?:피트|트)급유\d{1,3}(?:리|터)', t):
+            key = 'fuel_unit'
+        elif t == '급여리터로설정해줘':
+            key = 'fuel_quantity'
+        elif (re.fullmatch(r'(?:즉급유|(?:트)?급여)\d{1,3}리터', t)
+              or re.fullmatch(r'연료\d{1,3}리터로(?:설정이죠|설정정해줘)', t)):
+            key = 'pit_command'
+    if key:
+        return {**_blocked(messages[key]), 'input_guidance': {'kind': key, 'version': 1}}
+    return None
+
+
 def understand(text, game, legacy):
     """Return a full-clause match, or use the existing guarded classifier.
 
@@ -155,6 +249,9 @@ formatting wrappers and explicit equivalent target descriptions are removed.
     t = _COMPACT_PREFIX.sub('', t)
     for pattern, target in _TARGET_ALIASES:
         t = pattern.sub(target, t)
+    guidance = input_guidance(t)
+    if guidance:
+        return guidance
     # Restrict rival correction to an explicit source and replacement subject.
     # Bare "X 말고 Y" is left to the finite-lived dialogue state.
     corrected = re.match(r'^(앞차|뒤차)(?:가아니라|가아니고|말고)(앞차|뒤차)(.+)$', t)
@@ -170,6 +267,20 @@ formatting wrappers and explicit equivalent target descriptions are removed.
         return original if original.get('correction_note') else _blocked('이 질문의 정보 종류 또는 과거 시점은 아직 지원하지 않습니다.')
     if _MULTIPLE.search(t):
         return legacy(text, game)
+    if re.search(r'다음|내일', t) and re.search(r'랩타임|랩기록|베스트', t):
+        return _blocked('다음 랩의 기록을 현재나 지난 랩의 측정값으로 바꾸어 답하지 않습니다.')
+    if re.search(r'순위|몇등|몇위', t) and re.search(r'언제|다음랩|지난랩|방금|직전|내일|예전', t):
+        return {**_blocked('질문한 시점의 순위는 확인할 수 없습니다. 현재 순위라면 “지금 몇 등이야”처럼 전체 질문을 다시 말씀해 주세요.'),
+                'input_guidance': {'kind': 'question_time', 'version': 1}}
+    # Uncorrected lap/fuel fragments contain no quantity relationship.
+    # Observed whole-phrase corrections run upstream; other noun pairs must
+    # not infer range or consumption by dropping the missing relationship.
+    if re.fullmatch(r'(?:랩|바퀴)(?:은|는)?(?:연료|기름)|(?:연료|기름)(?:은|는)?(?:랩|바퀴)', t):
+        return _blocked('연료 잔량인지 주행 가능 랩 수인지 한 문장으로 다시 말씀해 주세요.')
+    # A damaged fuel noun outside the bounded correction must not drop out
+    # and turn its remaining lap words into a race-laps answer.
+    if '열료' in t:
+        return _blocked('연료 잔량인지 주행 가능 랩 수인지 한 문장으로 다시 말씀해 주세요.')
     if re.search(r'\d', t.replace('1등', '')):
         return _blocked('특정 수치를 가정한 질문을 현재 측정값에 대한 질문으로 바꾸어 답하지 않습니다.')
     if re.search(r'(?:두|둘|세|셋|네|넷|다섯|여섯|일곱|여덟|아홉|열)(?:번|랩|바퀴|리터).*(?:하면|넣으면|있으면|남았으면|일때|가정)', t):
@@ -192,7 +303,7 @@ formatting wrappers and explicit equivalent target descriptions are removed.
         return _blocked('앞차와의 랩당 속도 차이 질문은 아직 지원하지 않습니다. 현재 간격이나 앞차의 최근 랩 기록을 물어봐 주세요.')
     if re.search(r'(?:내가|나는|제가|저는|나|저)뒤차(?:한테|에게|를).*(?:좁히|줄이|따라잡|잡을|쫓)', t):
         return _blocked('질문한 비교 방향을 현재 지원하는 뒤차 추격 속도로 바꾸어 답하지 않습니다.')
-    if re.search(r'앞차|뒤차', t) and re.search(r'지난|직전|최근|방금', t) and re.search(r'간격|거리|차이', t):
+    if re.search(r'앞차|뒤차', t) and re.search(r'지난|직전|최근|방금|다음|이전|내일', t) and re.search(r'간격|거리|차이|시간차', t):
         return _blocked('최근 랩타임인지 현재 간격인지 한 가지로 다시 말씀해 주세요.')
     modes = [m['style'] for m in _STYLE.finditer(t)]
     style = ('explain' if modes and modes[-1].startswith(('자세', '상세')) else 'short') if modes else None

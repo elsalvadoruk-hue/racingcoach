@@ -127,6 +127,10 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
     def __init__(self, sdk_factory=None, clock=time.time, result_observer=None):
         self.clock = clock
         self.sdk_factory = sdk_factory
+        self.slip_shadow_enabled = os.getenv('IRACING_SLIP_SHADOW', '1') == '1'
+        from slip_safety import SlipSafety
+        self.slip_safety = SlipSafety(clock=self.clock)
+        self._slip_setup = None
         self.result_observer = result_observer
         self._result_read_at = -math.inf
         self.lock = threading.RLock()
@@ -171,6 +175,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.driving_audio_ready = lambda text: False
         self.radio.driving_valid = lambda token, now: self.driving_learning.valid(token,now)
         self.radio.driving_result_valid = lambda token, now: self.driving_learning.valid_result(token,now)
+        self.radio.corner_conflicts = lambda corner, cause, now: self.driving_learning.corner_conflicts(corner,cause,now)
         self.controls = ControlAdvisor()
         self.corner_controls = CornerControls()
         self.wheelspin = RaceWheelspin()
@@ -217,6 +222,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.race_options = {'reserve_laps': .5, 'pit_loss_s': None, 'fuel_save_mode': 'finish'}
         self._logged_failure = -math.inf
         self._link = None                     # last logged link state, so drops leave a trace
+        self._link_observation = (None, None)  # actual recent SDK state, independent of log deduplication
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -326,7 +332,18 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.identity = identity
                 self.spotter.configure_track(identity)
             self.last_clock = session_time
+            if isinstance(sample.get('slip_observation'), dict):
+                observation = dict(sample['slip_observation'], session_epoch=self.run_id)
+                previous = self.samples[-1] if self.samples else None
+                if previous and session_time < previous['session_time']:
+                    observation.update(supported=False, body_beta_deg=None, reason_codes=['SOURCE_RESET'])
+                sample['slip_observation'] = observation
             if self.samples and self.samples[-1]['session_time'] == session_time:
+                # LMU scoring can revoke an earlier lap without a new telemetry
+                # tick. Preserve lifecycle evidence without replaying fuel,
+                # audio, question, timing or other telemetry consumers.
+                if self.game == 'lmu':
+                    self._observe_slip(identity,sample,now)
                 return
             self.speech_windows.ingest(sample)
             sample = {**sample, **self.speech_windows.view(sample), 'speech_hold_s': self.speech_hold_s}
@@ -376,6 +393,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.formation_archive.submit(self.identity, now)
             self.race_result.ingest(sample, self.radio.metadata, self.run_id, now)
             self._coach_corners(identity, sample, now)
+            self._observe_slip(identity, sample, now)
             self.race_plan.ingest(self, sample, race, now)
             try:
                 expected = (self.drill.plan or {}).get('identity')
@@ -412,6 +430,53 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.state = 'CONNECTED'
             self.message = f'{GAME_NAMES.get(self.game, "iRacing")} 실시간 텔레메트리를 읽고 있습니다.'
 
+    def _observe_slip(self, identity, sample, now):
+        if not self.slip_shadow_enabled:
+            return
+        try:
+            from spotter_context import traffic_context
+            traffic = traffic_context(self.radio.metadata, sample.get('session_time'))
+            definitions = getattr(self.corners, 'definitions', [])
+            self.slip_safety.observe_telemetry(sample, run_id=self.run_id, game=self.game,
+                corner_zones=definitions, traffic_context=traffic, observed_at=now, now=now,
+                track_length_m=self.radio.metadata.get('track_length_m'))
+            if isinstance(sample.get('slip_observation'), dict) and self.game in ('iracing','lmu'):
+                self.driving_learning.observe_slip(identity, {**sample, 'traffic_context':traffic},
+                    self.run_id, definitions, self.radio.metadata.get('track_length_m'), now,
+                    setup=self._slip_setup, safety=self._slip_safety_context(self.run_id,self.game,now=now))
+        except Exception:
+            if not self._briefed.get('slip_shadow_failed'):
+                self._briefed['slip_shadow_failed'] = True
+                logger.exception('Slip diagnostics unavailable; telemetry and radio continue')
+
+
+    def observe_slip_reference(self, view):
+        """Accept server-enriched timing, then read safety under the live lock.
+
+        Called by the overlay after its reference lock is released. No SDK,
+        reference loader, controller call, or audio/coach lock is entered here.
+        """
+        from slip_safety import finite
+        with self.lock:
+            now = self.clock()
+            latest = self.samples[-1] if self.samples else None
+            at = finite(latest.get('wall_time')) if isinstance(latest, dict) else None
+            if (not self.slip_shadow_enabled or not isinstance(view, dict)
+                    or view.get('run_id') != self.run_id or not self.run_id
+                    or self.state != 'CONNECTED' or at is None or finite(now) is None
+                    or not 0 <= now-at < 1):
+                return dict(observed_at=None, source_fresh=False, reference_covered=False,
+                            reference_age_s=None, unknown_reasons=['REFERENCE_SCOPE_OR_SOURCE_CHANGED'],
+                            reason_codes=['REFERENCE_SCOPE_OR_SOURCE_CHANGED'])
+            accepted = self.slip_safety.observe_reference(view, game=self.game, now=now)
+            result = self._slip_safety_context(self.run_id, self.game, now=now)
+            if not accepted:
+                # An older overlay frame cannot borrow a later frame's stored
+                # positive observation. Keep that later state for its own frame.
+                reasons = list(dict.fromkeys((*result.get('reason_codes', ()), 'REFERENCE_WINDOW_NOT_ACCEPTED')))
+                result.update(reference_covered=False, reference_age_s=None,
+                              unknown_reasons=reasons, reason_codes=list(reasons))
+            return result
 
     # A straight this long is quiet enough for one status line; lines are this far apart at least.
     # Each further sentence of the same call needs three more seconds of straight.
@@ -424,11 +489,30 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
     QUALI_BRIEFS = ('corner', 'delta', 'theoretical')   # existing lap coaching in both kinds; open traffic has a separate measured advisor
 
 
+    def spotter_link_health(self):
+        """Read the existing source only; no SDK access, radio work or context copy."""
+        with self.lock:
+            now=self.clock()
+            sample=self.samples[-1] if self.samples else {}
+            observed=sample.get('wall_time')
+            age=now-observed if type(observed) in (int,float) and math.isfinite(observed) else None
+            if age is not None and (not math.isfinite(age) or age<0):age=None
+            link,at=self._link_observation
+            link=link if (link in ('DRIVING','OFF_TRACK','REPLAY','DISCONNECTED') and at is not None
+                          and 0<=now-at<1) else None
+            connected=bool(self.state=='CONNECTED' and age is not None and age<Spotter.FRESH_SECONDS)
+            return {'version':1,'checked_at':now,'state':self.state,'connected':connected,
+                    'link_state':link,'sample_age_s':round(age,4) if age is not None and age<=120 else None,
+                    'run_id':self.run_id if connected else None,'game':self.game if connected else None}
+
     def spotter_status(self, after=0, *, should_publish=None):
         # The fast event path does not copy the 180-second coaching buffer.
         with self.lock:
             now = self.clock()
             view = self.spotter.view(now, after, connected=self.state == 'CONNECTED')
+            link, observed_at = self._link_observation
+            view['link_state'] = (link if link in ('DRIVING', 'OFF_TRACK', 'REPLAY', 'DISCONNECTED')
+                                  and observed_at is not None and 0 <= now-observed_at < 1 else None)
             if should_publish is not None and not should_publish(view):
                 return None
             view['game'] = self.game if self.state == 'CONNECTED' else None
@@ -524,6 +608,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     'hotkey': 'F8', 'hotkey_supported': os.name == 'nt', 'hotkey_down': self.hotkey_down,
                     'hotkey_serial': self.hotkey_serial, 'hotkey_events': [e for e in self.hotkey_events if e['serial'] > after],
                     'buffer_seconds': self.BUFFER_SECONDS, 'sample_rate_target_hz': self.SAMPLE_RATE_HZ,
+                    'slip_safety': {**self.slip_safety.status(),
+                                    'available':self.slip_shadow_enabled and context['connected']},
                     'drive_lifecycle': self.drive_lifecycle.view()}
 
     def hotkey_state(self, after=0):
@@ -551,6 +637,12 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def _reset_live(self, reason):
         with self.lock:
+            self.slip_safety.reset(reason)
+            self.driving_learning.slip_live.reset()
+            self.driving_learning.slip_lmu.reset()
+            self.driving_learning.slip_coaching.reset()
+            self.driving_learning._slip_live_key = None
+            self.driving_learning.slip_shadow.reset()
             self.banter.reset()
             self.oval_procedures.reset()
             self._flush_timing()
@@ -576,6 +668,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             # Logic/read errors are not evidence that the driver left a game.
             with self.lock:
                 self.drive_lifecycle.observe_unknown()
+                self._link_observation = (None, None)
             raise
 
     def _observe_final_result(self, sdk, sample):
@@ -626,10 +719,32 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             # Least tread left on any part of any tyre; the sim only refreshes it in the pit stall.
             sample['tyre_tread_min'] = min(sdk[name] for name in TREAD_CHANNELS) if names.issuperset(TREAD_CHANNELS) else None
             self.game = getattr(sdk, 'game', 'iracing')
+            if self.slip_shadow_enabled:
+                from slip_live import frozen_observation
+                try:
+                    sample['slip_observation'] = frozen_observation(sdk, names, sample, self.game, time.monotonic())
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    sample['slip_observation'] = {'supported': False, 'coaching_eligible': False,
+                                                  'reason_codes': ['CHANNEL_UNAVAILABLE']}
             # Replay/spectator data must never masquerade as the driver's current car.
             if sample.get('is_replay') or not sample.get('on_track'):
-                self._note_link('REPLAY' if sample.get('is_replay') else 'OFF_TRACK', sdk)
+                link = ('REPLAY' if sdk_boolean(sample.get('is_replay')) is True else
+                        'OFF_TRACK' if sdk_boolean(sample.get('on_track')) is False
+                        and sdk_boolean(sample.get('is_replay')) is False else 'UNKNOWN')
+                self._note_link(link, sdk)
                 with self.lock:
+                    self.slip_safety.reset(link)
+                    if self.run_id and self.slip_shadow_enabled:
+                        # Replay positions are not the driver's live lap. The
+                        # radio clears its length/metadata below on every tick;
+                        # neither may reconfigure or erase the retained passes.
+                        try:
+                            self.driving_learning.pause_slip(self.run_id, link,
+                                self._slip_safety_context(self.run_id,self.game,now=self.clock()))
+                        except Exception:
+                            if not self._briefed.get('slip_shadow_failed'):
+                                self._briefed['slip_shadow_failed'] = True
+                                logger.exception('Slip pause unavailable; radio continues')
                     self.banter.reset()
                     self.oval_procedures.reset()
                 weekend = sdk['WeekendInfo'] or {}
@@ -661,7 +776,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.state = 'WAITING'
                 self.message = '실제 차량 탑승 대기 · 리플레이는 실시간 코칭에 사용하지 않습니다.'
             else:
-                self._note_link('DRIVING', sdk)
+                self._note_link('DRIVING' if sdk_boolean(sample.get('on_track')) is True
+                                and sdk_boolean(sample.get('is_replay')) is False else 'UNKNOWN', sdk)
                 weekend, drivers = sdk['WeekendInfo'] or {}, sdk['DriverInfo'] or {}
                 identity = session_identity(weekend, drivers)
                 identity['game'] = self.game
@@ -679,6 +795,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     self._setup_values=session_setup_values(setup) if self.game=='iracing' else {}
                     from driving_observations import digest
                     self._setup_fingerprint = digest(setup) if setup and self.game == 'iracing' else None
+                    self._slip_setup = setup if self.game == 'iracing' else None
                     self._setup_cache_key=setup_key;self._setup_read_at=self.clock()
                 sample.update(self._setup_values)
                 sample['setup_fingerprint'] = self._setup_fingerprint
@@ -714,6 +831,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
         Voice and overlay both stop on any of these, so a drive that flickers
         needs the reason in the log; LMU adds the frame fields behind it."""
+        self._link_observation = (link, self.clock())
         if link == self._link:
             return
         previous, self._link = self._link, link

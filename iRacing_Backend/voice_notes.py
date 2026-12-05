@@ -425,7 +425,13 @@ def review_notes(store, analyzer, result, request, max_notes=1000):
             if not note.get('context', {}).get('identity') or identity_compatible(note['context']['identity'], identity):
                 pending.append(public_note(note))
             continue
-        lap = next((lap for lap in telemetry.laps if lap.lap_number == match['lap_number']), None)
+        candidates = [lap for lap in telemetry.laps if lap.lap_number == match['lap_number']]
+        if type(match.get('index')) is int:
+            candidates = [lap for lap in candidates if lap.start_idx <= match['index'] <= lap.end_idx]
+        elif len(candidates) > 1:
+            pct = number(match.get('distance_pct'))
+            candidates = [lap for lap in candidates if pct is not None and lap.start_pct <= pct <= lap.end_pct]
+        lap = candidates[0] if len(candidates) == 1 else None
         if lap is None:
             pending.append(public_note(note))
             continue
@@ -440,7 +446,8 @@ def review_notes(store, analyzer, result, request, max_notes=1000):
                 'report_context': note.get('context', {}).get('pit_wall'), 'setup_candidates': [],
                 'setup_effect_confirmed': False, 'comparison_note': '당시 보고와 계산 근거를 저장한 기록입니다. 셋업 효과의 근거로 사용하지 않습니다.'})
             continue
-        if lap.lap_number not in measurements:
+        segment = (lap.lap_number, lap.start_idx, lap.end_idx)
+        if segment not in measurements:
             grid = analyzer._lap_grid(lap) if lap.valid else analyzer._coaching_grid(lap)
             definitions = analyzer._detect_corners(grid)
             # Measure the spoken-about lap, not whichever target happened to be selected.
@@ -453,8 +460,8 @@ def review_notes(store, analyzer, result, request, max_notes=1000):
                 if external.get('status') == 'READY' and external.get('corners'):
                     corners = external['corners']
                     comparison_note = '메모를 남긴 랩과 선택한 Garage61 기준 비교'
-            measurements[lap.lap_number] = (corners, comparison_note)
-        corners, comparison_note = measurements[lap.lap_number]
+            measurements[segment] = (corners, comparison_note)
+        corners, comparison_note = measurements[segment]
         corner, pct, origin = anchor_corner(note, match, corners)
         method = match['method']
         if method == 'MANUAL':

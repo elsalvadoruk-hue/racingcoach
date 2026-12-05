@@ -13,7 +13,7 @@ PROMPT_SECONDS = 45
 PROMPTS = {
     'remaining': ('경기 남은 시간 말씀이신가요?', 'race_time', ['race_time', 'laps', 'fuel']),
     'gap': ('앞차 간격 말씀이신가요?', 'ahead', ['ahead', 'behind']),
-    'lap': ('내 최근 랩타임 말씀이신가요?', 'last', ['last', 'ahead_lap', 'leader_lap']),
+    'lap': ('내 최근 랩타임 말씀이신가요?', 'last', ['last', 'best', 'ahead_lap', 'leader_lap']),
     'pace': ('완주할 연료가 충분한지 물으셨나요?', 'fuel_finish', ['fuel_finish', 'catch_ahead']),
 }
 YES = re.compile(r'^(?:응|어|네|예|넵|맞아|맞아요|맞습니다|그래|그래요|그렇지|그렇죠|그거야|그거요|응맞아|어맞아|네맞아요|맞아맞아)$')
@@ -36,7 +36,7 @@ def identity(owner, context, consent):
 
 def rival(context, topic):
     side = 'behind' if 'behind' in topic or topic == 'defend_time' else 'ahead' if 'ahead' in topic else None
-    return (context.get('pit_wall') or {}).get(side, {}).get('idx') if side else None
+    return ((context.get('pit_wall') or {}).get(side) or {}).get('idx') if side else None
 
 
 def result(topic=None, reason='matched', **extra):
@@ -69,12 +69,15 @@ class Dialogue:
 
     def offer(self, scope, capture_id, topic, *, prompt='', choices=(), context=None, detail='default'):
         kind = 'clarification' if prompt else 'followup'
-        losses = ((context or {}).get('corner_coach') or {}).get('last_lap', {}).get('losses') or []
+        losses = (((context or {}).get('corner_coach') or {}).get('last_lap') or {}).get('losses') or []
         self.state = {'id':str(uuid.uuid4()), 'scope':scope, 'capture_id':capture_id, 'topic':topic,
                       'kind':kind, 'prompt':prompt, 'choices':list(choices), 'detail':detail,
                       'rival':rival(context or {}, topic or ''), 'expires':self.clock()+PROMPT_SECONDS,
                       'corner':losses[0].get('id') if losses else None,
                       'ready':False, 'reservation':None, 'created':self.clock()}
+        if topic == 'slip_recent':
+            from slip_question import target
+            self.state['slip_target'] = target(context)
         return self.public()
 
     def ready(self, scope, dialogue_id):
@@ -118,11 +121,17 @@ class Dialogue:
             s = None
         meta = {'action':'standalone', 'parent_capture_id':s['capture_id'] if s else None,
                 'dialogue_id':s['id'] if s else None, 'parent_topic':s['topic'] if s else None, 'confirmed':None}
+        if initial.get('input_guidance'):
+            self.clear()
+            return initial, meta
         stripped = PREFIX.sub('', t)
         if s and s['kind']=='clarification' and '그리고' in t:
             clauses = t.split('그리고')
             if len(clauses)==2 and YES.fullmatch(clauses[0]):
                 extra = classify(clauses[1], scope[1])
+                if extra.get('topic') == 'slip_recent':
+                    self.clear()
+                    return result(reason='unsupported', correction_note='방금 코너 질문은 한 가지로 다시 말씀해 주세요.'), meta
                 if extra.get('topic'):
                     return result(s['topic'], additional_topics=[extra['topic']]), {**meta,'action':'confirmed_with_question','confirmed':True}
         if CANCEL.fullmatch(t):
@@ -140,7 +149,8 @@ class Dialogue:
             explicit = classify(stripped, scope[1])
             if explicit['topic']:
                 return explicit, {**meta,'action':'corrected' if t.startswith(('아니','아냐')) or '말고' in t else 'explicit_followup',
-                                  'confirmed':False if t.startswith(('아니','아냐')) else None, 'resolved_text':stripped}
+                                  'confirmed':False if t.startswith(('아니','아냐')) else None,
+                                  'resolved_text':explicit.get('normalized_text') or stripped}
         if s and not CONTEXT_BLOCK.search(stripped):
             topic = s['topic']
             if s['kind']=='clarification' and topic=='race_time':
@@ -150,6 +160,11 @@ class Dialogue:
                 'explain' if re.fullmatch(r'왜(?:그래|그런데|그런거야|그렇게생각해)?|(?:좀)?(?:자세히|자세하게|상세히)(?:말해줘|알려줘|설명해줘)?|이유(?:가뭐야|알려줘)?', stripped) else (
                 'repeat' if re.fullmatch(r'(?:다시|한번더)(?:말해줘|알려줘|들려줘|말해|말해줄래)|뭐라고(?:했어)?', stripped) else None))
             if mode and s['kind']=='followup':
+                if topic == 'slip_recent':
+                    from slip_question import target
+                    if not s.get('slip_target') or s['slip_target'] != target(context):
+                        self.clear()
+                        return result(reason='dialogue_target_changed'), {**meta, 'action':'target_changed'}
                 if s['rival'] is not None and s['rival'] != rival(context or {}, topic):
                     self.clear()
                     return result(reason='dialogue_target_changed'), {**meta,'action':'target_changed'}
@@ -166,7 +181,8 @@ class Dialogue:
             if s['kind']=='clarification':
                 choices = {'시간':'race_time','남은시간':'race_time','경기시간':'race_time',
                            '몇바퀴':'laps','바퀴':'laps','남은랩':'laps','연료':'fuel','기름':'fuel',
-                           '앞차':'ahead','뒤차':'behind','내랩':'last','내기록':'last','선두':'leader_lap'}
+                           '앞차':'ahead','뒤차':'behind','내랩':'last','내기록':'last','선두':'leader_lap',
+                           '베스트랩':'best','내베스트':'best','최고기록':'best'}
                 dest = choices.get(stripped)
                 if dest and dest in s['choices']:
                     return result(dest), {**meta,'action':'clarified','confirmed':dest==topic}
@@ -180,18 +196,30 @@ class Dialogue:
                     return result(reason='dialogue_target_changed'), {**meta,'action':'target_changed'}
                 return result('behind_loss'), {**meta,'action':'followup'}
             if topic in ('corner_loss','corner_repeat') and re.fullmatch(r'(?:계속|반복해서)?(?:거기서|그코너에서|그구간에서)?(?:잃는거야|손해보는거야)(?:이번만그런거야)?|이번만(?:그런거야|잃은거야)|계속그런거야', stripped):
-                losses = ((context or {}).get('corner_coach') or {}).get('last_lap', {}).get('losses') or []
+                losses = (((context or {}).get('corner_coach') or {}).get('last_lap') or {}).get('losses') or []
                 if not s['corner'] or not losses or losses[0].get('id') != s['corner']:
                     return result(reason='dialogue_target_changed'), {**meta,'action':'target_changed'}
                 return result('corner_repeat'), {**meta,'action':'followup'}
+        if re.fullmatch(r'방금(?:은)?어땠(?:어|나요|는지알려줘)', stripped):
+            if s and s['topic'] == 'slip_recent' and s['kind'] == 'followup':
+                from slip_question import target
+                if s.get('slip_target') and s['slip_target'] == target(context):
+                    return result('slip_recent'), {**meta, 'action':'followup'}
+                self.clear()
+                return result(reason='dialogue_target_changed'), {**meta, 'action':'target_changed'}
+            self.clear()
+            return {**initial, **result(reason='unsupported'),
+                    'correction_note':'방금 코너인지 최근 랩타임인지 대상을 포함한 전체 질문을 말씀해 주세요.',
+                    'input_guidance':{'kind':'recent_target', 'version':1}}, meta
         # The defaults are only for genuinely incomplete quantities. Fuel health defaults to finish.
-        key = ('remaining' if re.fullmatch(r'(?:지금|현재)?(?:얼마나|얼마|몇개)남았(?:어|지|냐|나요)?', t) else
-               'gap' if re.fullmatch(r'(?:지금)?(?:차(?:와의|와|의)?)?(?:간격|차이)(?:얼마야|얼마나나|몇초야|알려줘|알려주세요)?', t) else
-               'lap' if t=='랩타임' else
-               'pace' if re.fullmatch(r'(?:지금|현재|이)?페이스로끝까지(?:갈수있어|가능해|되겠어)', t) else None)
+        clarification_text = normalize(initial.get('normalized_text') or text)
+        key = ('remaining' if re.fullmatch(r'(?:지금|현재)?(?:얼마나|얼마|몇개)남았(?:어|지|냐|나요)?', clarification_text) else
+               'gap' if re.fullmatch(r'(?:지금)?(?:차(?:와의|와|의)?)?(?:간격|차이)(?:얼마야|얼마나나|몇초야|알려줘|알려주세요)?', clarification_text) else
+               'lap' if clarification_text in ('랩타임','랩기록','내기록') else
+               'pace' if re.fullmatch(r'(?:지금|현재|이)?페이스로끝까지(?:갈수있어|가능해|되겠어)', clarification_text) else None)
         if key and not initial.get('topic'):
             prompt, topic, choices = PROMPTS[key]
-            return result(reason='clarification_needed', prompt=prompt, proposed_topic=topic, choices=choices), {**meta,'action':'clarification'}
+            return {**initial, **result(reason='clarification_needed', prompt=prompt, proposed_topic=topic, choices=choices)}, {**meta,'action':'clarification'}
         if not initial.get('topic') and re.fullmatch(r'(?:그럼|그러면)?(?:왜|뒤차는|앞차는|다시말해줘|짧게말해줘)', t):
             return result(reason='dialogue_expired' if old else 'dialogue_missing'), {**meta,'action':'orphan_response'}
         return initial, meta

@@ -18,7 +18,7 @@ import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from '../components/
 import { AudioPreferences, VoicePreview } from './RuntimePreview';
 import { Field, FieldLabel } from '../components/ui/field';
 import { Switch } from '../components/ui/switch';
-import { GameSettingsNotice } from '../lib/gameContext';
+import { GameSettingsNotice, useGame } from '../lib/gameContext';
 
 export const workspaceLabels = { driver: '드라이버 리포트', summary: '주행 요약', corners: '코너 비교', laps: '랩 분석', expert: '전문가 보기', setup: '셋업 실험', live: '음성 코치', overlay: '오버레이', history: '기록', settings: '설정', guide: '사용 가이드' };
 
@@ -50,6 +50,7 @@ function ReferenceSettings({ workspace: w }) {
 }
 
 export default function UtilityWorkspace({ workspace, runtime, onNavigate, analysisWorkspace = {}, onOpenCorner }) {
+  const { selectedGame } = useGame();
   const w = analysisWorkspace, analysis = w.analysis, apiBase = runtime.apiBase;
   // Keep legacy section ids intact; the desktop navigation table also preserves their anchors.
   const navigate = onNavigate;
@@ -64,7 +65,7 @@ export default function UtilityWorkspace({ workspace, runtime, onNavigate, analy
       {analysis && <ExistingPanel id="voice-review-panel" title="대화로 남긴 코너" collapsible description="분석한 랩·코너에 메모를 연결하고 인식된 문장을 수정할 수 있습니다."><VoiceReview review={analysis.voice_review} filename={analysis.file?.name || w.selectedFile} laps={analysis.laps || []}
         corners={analysis.performance?.corners?.length ? analysis.performance.corners : analysis.coaching?.clean_segment_corners || []} apiBase={apiBase}
         onRefresh={() => w.runAnalysis?.({ includeAI: false })} onNavigate={navigate} onOpenCorner={onOpenCorner} /></ExistingPanel>}
-      <ExistingPanel title="로컬 음성 인식 기록" collapsible><Button variant="outline" onClick={runtime.host.refreshNotes}>기록 새로고침</Button><LocalSpeechHistory notes={runtime.host.notes}/></ExistingPanel>
+      <ExistingPanel title="로컬 음성 인식 기록" collapsible><Button variant="outline" onClick={runtime.host.refreshNotes}>기록 새로고침</Button><LocalSpeechHistory notes={runtime.host.notes} apiBase={apiBase} game={selectedGame}/></ExistingPanel>
       <ExistingPanel title="음성 답변·코너 메모" collapsible><VoiceNotes runtime={runtime} /></ExistingPanel>
       <ExistingPanel title="실시간 코너 비교"><CornerCoach coach={runtime.host.status?.corner_coach} controls={runtime.host.status?.controls} connected={!!runtime.host.status?.connected} /></ExistingPanel>
       <ExistingPanel title="음성 전달 진단"><RadioDiagnostics apiBase={apiBase} /></ExistingPanel>

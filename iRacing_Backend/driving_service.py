@@ -9,6 +9,11 @@ import time
 from statistics import median
 from driving_learning import DrivingHistory, applicable, comparable, finite, learn
 from driving_observations import FRAME_CHANNELS, digest, observation, scope, windows
+from slip_runtime import SlipJob, SlipPipeline
+from slip_live_passes import SlipLivePassProducer
+from slip_lmu_passes import SlipLmuPassProducer
+from slip_shadow import SlipShadow, SlipShadowJob
+from slip_practical_coaching import PracticalSlipCoaching
 
 logger = logging.getLogger('iRacingLive')
 GROUPS = ('technique', 'settings', 'chains', 'impacts')
@@ -20,9 +25,18 @@ def public_view(result):
 
 
 class DrivingLearningService:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, slip_path=None, slip_replay_enabled=False):
         self.history = DrivingHistory(path)
         self.queue = queue.Queue(maxsize=2)
+        self.slip_queue = queue.Queue(maxsize=1)
+        self.slip = SlipPipeline(slip_path)
+        self.slip_live = SlipLivePassProducer()
+        self.slip_lmu = SlipLmuPassProducer()
+        self._slip_producer = self.slip_live
+        self.slip_shadow = SlipShadow()
+        self.slip_coaching = PracticalSlipCoaching()
+        self._slip_live_key = None
+        self.slip_replay_enabled = slip_replay_enabled is True
         self.stop_event = threading.Event()
         self.thread = None
         self.results = {}
@@ -31,6 +45,15 @@ class DrivingLearningService:
         self.reset()
 
     def reset(self):
+        self.slip_coaching.reset()
+        self._slip_audio_ready = None
+        self._slip_audio_seconds = None
+        self.slip.reset()
+        self.slip_live.reset()
+        self.slip_lmu.reset()
+        self._slip_producer = self.slip_live
+        self.slip_shadow.reset()
+        self._slip_live_key = None
         self.frames = deque(maxlen=3300)
         self.key = None
         self.definitions = []
@@ -70,11 +93,23 @@ class DrivingLearningService:
 
     def _work(self):
         while not self.stop_event.is_set():
+            source_queue = self.queue
             try:
                 job = self.queue.get(timeout=.2)
             except queue.Empty:
-                continue
+                source_queue = self.slip_queue
+                try:
+                    job = self.slip_queue.get_nowait()
+                except queue.Empty:
+                    continue
             try:
+                if isinstance(job, SlipShadowJob):
+                    self.slip_shadow.process(job)
+                    self.slip_coaching.process(self.slip_shadow, self._slip_producer, self.definitions, now=time.time())
+                    continue
+                if isinstance(job, SlipJob):
+                    self.slip.process(job)
+                    continue
                 identity, run, lap, length, setup, frames, definitions = job
                 added, reasons = [], {}
                 for definition in definitions:
@@ -92,10 +127,90 @@ class DrivingLearningService:
                 self.completed_passes.extend(added)
                 self.failure = None
             except Exception:
-                self.failure = 'PROFILE_UNAVAILABLE'
-                logger.exception('Driving learning unavailable; telemetry continues')
+                if isinstance(job, SlipShadowJob):
+                    self.slip_shadow.failed(job)
+                    logger.exception('Slip diagnostics unavailable; driving learning continues')
+                elif isinstance(job, SlipJob):
+                    self.slip._publish(job, None, 'SLIP_PROCESSING_FAILED')
+                    logger.exception('Slip replay unavailable; driving learning continues')
+                else:
+                    self.failure = 'PROFILE_UNAVAILABLE'
+                    logger.exception('Driving learning unavailable; telemetry continues')
             finally:
-                self.queue.task_done()
+                source_queue.task_done()
+
+    def submit_slip_replay(self, rows=(), *, invalidate_lap=None):
+        """Explicit developer replay only; ingest() does not call this method."""
+        if not self.slip_replay_enabled or self.stop_event.is_set():
+            return False
+        job = self.slip.job(rows, invalidate_lap=invalidate_lap)
+        if job is None:
+            return False
+        try:
+            self.slip_queue.put_nowait(job)
+        except queue.Full:
+            self.slip.dropped += 1
+            return False
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
+            self.thread.start()
+        return True
+
+    def observe_slip(self, identity, sample, run, definitions, length, now, *, setup=None, safety=None, received_now=None):
+        """Use the existing worker; no fitting, disk I/O or new SDK reads on tick."""
+        if self.stop_event.is_set():
+            return
+        lmu = identity.get('game') == 'lmu'
+        producer = self.slip_lmu if lmu else self.slip_live
+        if (finite(length) is None and producer.run_id == run
+                and getattr(producer,'length',None) is not None):
+            # On a quick return from replay, radio metadata may not have been
+            # refreshed yet. Hold samples until observed metadata returns.
+            self.pause_slip(run,'UNKNOWN',safety or {})
+            return
+        source = sample.get('slip_observation')
+        source = source if isinstance(source,dict) else {}
+        source_key = (source.get('source'), source.get('source_session_key'), source.get('player_id')) if lmu else None
+        key = (identity.get('game'), run, source_key, sample.get('setup_fingerprint'), length,
+               tuple((d.get('id'),d.get('entry_pct'),d.get('apex_pct'),d.get('exit_pct')) for d in definitions))
+        if key != self._slip_live_key:
+            if lmu:
+                producer.configure(identity, run, definitions, length, setup=setup,
+                    source_key=source.get('source_session_key'),player_id=source.get('player_id'))
+            else:
+                producer.configure(identity, run, definitions, length, setup=setup)
+            self.slip_shadow.reset()
+            self._slip_live_key = key
+        self._slip_producer = producer
+        batch = producer.ingest(sample, now=time.monotonic() if received_now is None else received_now,
+                                      occurred_at=now)
+        job = self.slip_shadow.job(run, batch, safety or {}, producer.status())
+        self.slip_coaching.observe(self.slip_shadow, safety or {})
+        self._submit_slip_shadow(job)
+
+    def pause_slip(self, run, reason, safety):
+        """Preserve diagnostics when radio metadata disappears after leaving the car."""
+        producer = self._slip_producer
+        if self.stop_event.is_set() or producer.run_id != run:
+            return
+        batch = producer.pause(reason)
+        if batch is None:
+            return
+        job = self.slip_shadow.job(run, batch, safety, producer.status())
+        self.slip_coaching.observe(self.slip_shadow, safety)
+        self._submit_slip_shadow(job)
+
+    def _submit_slip_shadow(self, job):
+        if job is None:
+            return
+        try:
+            self.slip_queue.put_nowait(job)
+        except queue.Full:
+            self.slip_shadow.dropped += 1
+            return
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
+            self.thread.start()
 
     def ingest(self, identity, sample, run, definitions, length, now):
         if identity.get('game') != 'iracing' or not run or finite(length) is None:
@@ -148,12 +263,15 @@ class DrivingLearningService:
                     traffic=frame.get('traffic_context'), metrics={'time_s':1.})
 
     def _assess_completed(self):
+        self.slip_coaching.assess(self.assessment)
         while self.completed_passes:
             row = self.completed_passes.popleft()
             assessment = self.assessment
             if not assessment or assessment['state'] != 'OBSERVING':
                 continue
             model = assessment['_model']
+            if model.get('_slip'):
+                continue
             if (row.get('run') != model['_run'] or row.get('window') != model['window']
                     or row.get('lap', -1) < model['_lap'] or row['id'] in assessment['_seen']):
                 continue
@@ -201,16 +319,29 @@ class DrivingLearningService:
         from radio_policy import quiet_window
         if not quiet_window(frame):
             return False
-        if not applicable(model,self._probe(model)):
+        if self.slip_coaching.conflicts(model, self.current, now):
+            return False
+        if model.get('_slip'):
+            if (not self.slip_coaching.applicable(model,self.current,now)
+                    or not self.slip_coaching.audio_valid(model,self._slip_audio_ready,self._slip_audio_seconds)):
+                return False
+            from radio_policy import information_fits, speech_ok, speech_seconds
+            required = (model['_prepared_seconds'] if model.get('_slip_practical')
+                        else max(speech_seconds(model['_speech']),model['_prepared_seconds']))+.5
+            if not speech_ok(frame) or not information_fits(frame,required):
+                return False
+        elif not applicable(model,self._probe(model)):
             return False
         pct, speed = finite(frame.get('distance_pct')), finite(frame.get('speed_mps'))
         if pct is None or speed is None or speed < 5:
             return False
         distance = ((model['entry_pct']-pct)%1)*self.key[2]
         from live_corners import call_seconds
-        return call_seconds(model['_speech'])+1.5 < distance/speed < 14
+        duration = (model['_prepared_seconds'] if model.get('_slip_practical')
+                    else max(call_seconds(model['_speech']),model.get('_prepared_seconds',0)))
+        return duration+1.5 < distance/speed < 14
 
-    def choose(self, now, phrases):
+    def choose(self, now, phrases, *, audio_ready=None, audio_seconds=None):
         if self.current is None or not self.definitions:
             return None
         identity, frame, run = self.current
@@ -227,11 +358,18 @@ class DrivingLearningService:
         if self.result_pending(now):
             return None
         result = self.results.get(scope(identity,'LIVE'),{})
+        self._slip_audio_ready = audio_ready
+        self._slip_audio_seconds = audio_seconds
         # A connected outcome takes priority over advice for one of its members.
         candidates = [m for k in ('chains','technique','impacts') for m in result.get(k,[])]
+        slip_candidates = self.slip_coaching.candidates(self.current,self.definitions,now,audio_ready,audio_seconds)
+        phrases = dict(phrases, **{m['action']:m['_prepared_speech'] for m in slip_candidates})
+        candidates.extend(slip_candidates)
         active = {d['id'] for d in self.definitions}
         candidates = [m for m in candidates if m.get('window') in active and m.get('action') in phrases
-                      and finite(m.get('entry_pct')) is not None and applicable(m,self._probe(m))]
+                      and finite(m.get('entry_pct')) is not None
+                      and (self.slip_coaching.applicable(m,self.current,now) if m.get('_slip') else applicable(m,self._probe(m)))]
+        candidates = self.slip_coaching.reconcile(candidates, self.current, now)
         # Connected outcomes supersede their individual members before ranking,
         # otherwise a stronger member could be selected and then vetoed forever.
         chains = [m for m in candidates if m.get('kind') == 'chain']
@@ -263,11 +401,10 @@ class DrivingLearningService:
                 continue
             if nearest is None or item.get('members',[None])[0] != nearest['members'][0]:
                 continue
-            if item['kind'] == 'corner' and any(item.get('members',[None])[0] in chain.get('members',[])
-                    and applicable(chain,self._probe(chain)) for chain in result.get('chains',[])):
-                continue
             token = digest([run,lap_key,item['window'],action,item['evidence_ids']])
             self.calls[token] = dict(item,_run=run,_lap=frame.get('lap_number'),_speech=phrases[action])
+            if item.get('_slip'):
+                self.calls[token]['_slip_token'] = token
             if self.valid(token,now):
                 return dict(item,token=token,speech=phrases[action])
             self.calls.pop(token,None)
@@ -279,12 +416,14 @@ class DrivingLearningService:
 
     def queued(self, event, token):
         self.pending_calls[event['id']] = dict(token=token, expires_at=event['expires_at'])
-        self.receipts[event['id']] = dict(model=deepcopy(self.calls[token]), completed=False)
+        self.receipts[event['id']] = dict(model=deepcopy(self.calls[token]), completed=False, token=token)
         while len(self.receipts)>8:
             del self.receipts[next(iter(self.receipts))]
 
     def delivery(self, identifier, status, dropped_parts=0):
         result_token = self.result_receipts.get(identifier)
+        if result_token and (self.assessment or {}).get('_model',{}).get('_slip_practical'):
+            self.slip_coaching.assess(self.assessment)
         result = (self.assessment or {}).get('_result')
         if result_token and result and result['token'] == result_token:
             if status == 'completed' and not dropped_parts:
@@ -296,25 +435,43 @@ class DrivingLearningService:
         model = receipt['model'] if receipt else None
         if not model or receipt['completed'] or self.current is None or model['_run'] != self.current[2]:
             return
+        if self.slip_coaching.conflicts(model, self.current, self.updated_at):
+            self.pending_calls.pop(identifier, None)
+            return
+        if model.get('_slip') and not self.slip_coaching.receipt_current(model,self.current):
+            self.pending_calls.pop(identifier,None)
+            return
         if status == 'started':
             self.announced = {(model['_run'],model['_lap'])}
+            if model.get('_slip'):
+                self.slip_coaching.claim_cue(model)
+                if receipt.get('token') in self.calls:
+                    self.calls[receipt['token']]['_slip_cue_claimed'] = True
         if status in ('completed','failed','cancelled','expired','interrupted'):
             self.pending_calls.pop(identifier, None)
             if status == 'completed' and not dropped_parts:
                 receipt['completed'] = True
                 self.announced = {(model['_run'],model['_lap'])}
+                if model.get('_slip'):
+                    self.slip_coaching.claim_cue(model)
+                    model['_delivered_at'] = self.updated_at
                 if self.assessment and self.assessment['_model']['_lap'] >= model['_lap']:
                     return
                 self.assessment = dict(state='OBSERVING', window=model['window'], members=model.get('members',[]),
+                                       evaluation_scope=model.get('evaluation_scope'),
+                                       evaluation_members=model.get('evaluation_members',model.get('members',[])),
                                        action=model['action'], text=model['text'], compared_passes=0, excluded_passes=0,
                                        causal=False, _delivery_id=identifier, _model=deepcopy(model), _seen=set(), _deltas=[], _followed=[], _safe=[], _errors=[])
 
     def result_pending(self, now):
         from precision_audio import RESULT_LINES, wording
         assessment = self.assessment
+        self.slip_coaching.assess(assessment)
         if not assessment or assessment['state'] not in RESULT_LINES or self.current is None:
             return False
         model = assessment['_model']
+        if model.get('_slip') and assessment['state'] == 'CONDITIONS_CHANGED':
+            return False  # Withheld automatic slip comparisons stay silent.
         if self.current[2] != model['_run']:
             return False
         result = assessment.get('_result')
@@ -334,6 +491,12 @@ class DrivingLearningService:
         result = self.assessment['_result']
         if token != result['token']:
             return False
+        from radio_policy import speech_ok, information_fits, speech_seconds
+        required = speech_seconds(result['text'])+.5
+        if (self.assessment['_model'].get('_slip_practical')
+                and not self.slip_coaching.result_safe(self.assessment['_model'],self.current,now,
+                                                      token=token,required_s=required)):
+            return False
         frame = self.current[1]
         if (frame.get('on_track') is not True or frame.get('on_pit_road') is not False
                 or frame.get('is_replay') is not False or frame.get('traffic_context') != 'SOLO'
@@ -341,8 +504,7 @@ class DrivingLearningService:
                 or frame.get('engine_warnings') != 0 or frame.get('pit_repair_left_s') != 0
                 or frame.get('car_left_right') != 1 or (finite(frame.get('speed_mps')) or 0) < 5):
             return False
-        from radio_policy import speech_ok, information_fits, speech_seconds
-        return speech_ok(frame) and information_fits(frame, speech_seconds(result['text'])+.5)
+        return speech_ok(frame) and information_fits(frame, required)
 
     def result_call(self, now):
         if not self.result_pending(now):
@@ -369,12 +531,25 @@ class DrivingLearningService:
         result = self.results.get(scope(self.current[0],'LIVE'),{})
         active = {d['id'] for d in self.definitions}
         return any(item['window'] in active and corner_id in item.get('members',[]) and applicable(item,self._probe(item))
+                   and not self.slip_coaching.conflicts(item, self.current, self.updated_at)
                    for kind in ('chains','technique') for item in result.get(kind,[]))
+
+    def corner_conflicts(self, corner_id, cause, now):
+        # The older focus says acceleration was late; suppress that implication
+        # when current measured slip/outcome supports waiting before throttle.
+        if cause != 'throttle_late':
+            return False
+        window = next((item for item in self.definitions if item.get('kind') == 'corner'
+                       and item.get('members') == [corner_id]), None)
+        return bool(window and self.slip_coaching.conflicts(
+            dict(window=window['id'],action='throttle_earlier'), self.current, now))
 
     def view(self):
         if self.current is None:
             return {'state':'WAITING','observations':0,'eligible':0}
         result = self.results.get(scope(self.current[0],'LIVE'), {'state':'LEARNING','observations':0,'eligible':0})
         return dict(public_view(result), dropped_windows=self.dropped, failure=self.failure,
+                    slip_coaching=(self.slip_coaching.status(self.current,time.time())
+                        if isinstance(self.slip_coaching,PracticalSlipCoaching) else self.slip_coaching.status()),
                     automatic_focus={'window':self.focus[0], 'action':self.focus[1]} if self.focus else None,
                     assessment={k:deepcopy(v) for k,v in self.assessment.items() if not k.startswith('_')} if self.assessment else None)

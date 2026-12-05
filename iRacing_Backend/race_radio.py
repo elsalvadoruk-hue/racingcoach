@@ -1200,7 +1200,8 @@ class RaceRadio:
             pct = num(s.get('distance_pct'))
             # The browser may already hold this event when new geometry clears the coach.
             return (pct is not None and value[1] < (value[0] - pct) % 1 < .25
-                    and (len(value) == 2 or value[2] == self.corner_revision))
+                    and (len(value) == 2 or value[2] == self.corner_revision)
+                    and (len(value) < 5 or not getattr(self,'corner_conflicts',lambda *_:False)(value[3],value[4],now)))
         if kind == 'pit_box':
             box = self.pit_box.view()
             return (self.pit_box_enabled and s.get('on_pit_road') is True and box['ready']
@@ -1238,6 +1239,7 @@ class RaceRadio:
         return {'events': events, 'quiet': calm or speech_ok(self.latest), 'brief_quiet': calm or speech_ok(self.latest, brief=True), 'serial': self.serial, 'run_id': self.run_id,
                 'speech_window_s': self.latest.get('speech_window_s'), 'speech_learned_laps': self.latest.get('speech_learned_laps', 0),
                 'workload_in_s': self.latest.get('workload_in_s'), 'speech_hold_s': self.latest.get('speech_hold_s'),
+                **({'brief_workload_in_s': self.latest['brief_workload_in_s']} if 'brief_workload_in_s' in self.latest else {}),
                 'session_time': self.latest.get('session_time'), 'lap_number': self.latest.get('lap_number'), 'distance_pct': self.latest.get('distance_pct'),
                 'connected': self.last_sample is not None and 0 <= now - self.last_sample < .5,
                 'history': list(self.history), 'capabilities': self.capabilities(),

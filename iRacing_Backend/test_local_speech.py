@@ -14,7 +14,7 @@ import zipfile
 
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from local_question_intents import EXAMPLES, classify
+from local_question_intents import EXAMPLES, classify, VERSION
 from local_speech import LocalQuestion, LocalQuestions, register
 from local_speech_runtime import LocalSpeechRuntime
 from local_speech_worker import decode_audio
@@ -70,12 +70,12 @@ class IntentTests(unittest.TestCase):
                      '피트 후 예상 복귀 수리 시간', '피트 후 예상 복귀 수 그리고 연료',
                      '뒤차 간결하게 설명해줘', '뒤차간결 말고 앞차',
                      '앞착 간격 그리고 뒤차', '클래스 선도 랩타임 말고 연료',
-                     '뒤차가 랩담 얼마나 좋지?', '공기.', '.', '너.']:
+                     '앞차가 랩담 얼마나 좋지?', '공기.', '.', '너.']:
             with self.subTest(text=text):
                 result = classify(text)
                 self.assertNotEqual(result['correction_status'], 'corrected')
         for text in ['뒤차 간결하게 설명해줘', '피트 후 예상 복귀 수리 시간',
-                     '방금 레타임 알려주지 마', '뒤차가 랩담 얼마나 좋지?']:
+                     '방금 레타임 알려주지 마', '앞차가 랩담 얼마나 좋지?']:
             self.assertIsNone(classify(text)['topic'])
 
     def test_lap_time_only_does_not_guess_player_when_subject_was_lost(self):
@@ -89,7 +89,7 @@ class IntentTests(unittest.TestCase):
         for topic, samples in EXAMPLES.items():
             for text in samples:
                 with self.subTest(text=text):
-                    self.assertEqual(classify(text, 'iracing' if topic=='sof' else 'lmu')['topic'], topic)
+                    self.assertEqual(classify(text, 'iracing' if topic in ('sof', 'slip_recent') else 'lmu')['topic'], topic)
 
     def test_natural_variants(self):
         cases = {
@@ -155,7 +155,7 @@ class IntentTests(unittest.TestCase):
                      '기차 간격 말고 연료', '기차와 앞차 간격', '앞차 기차 피트 몇 번 했어',
                      '뒤차 기차 간격', '기차 간격 그리고 순위', '기차 간격 알려주지 마',
                      '뒷차 연료 얼마나 남았어', '뒷차 랩타임 몇 초야', '앞차 뒷차 간격',
-                     '하필이 알려줘', '너무넬료', '연랩 더 달릴 수 있을까?', '기차 타이어 공기압',
+                     '하필이 알려줘', '앞차 너무넬료', '어제 연랩 더 달릴 수 있을까?', '기차 타이어 공기압',
                      '기차 시간표 간격', '기차 도착까지 몇 초야', '선두 기차 간격', '기차가방 간격',
                      '기차 순위와 간격', '기차 간격 피트 횟수', '기차 코너 간격', '기차 시간표 알려줘']:
             with self.subTest(text=text):
@@ -263,6 +263,15 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
     def payload(self, **kw):
         return LocalQuestion(owner='test-owner', capture_id='capture-one', **kw)
 
+    async def test_raw_recognition_reaches_hud_even_when_question_is_unsupported(self):
+        from unittest.mock import Mock
+        self.coach.recognition_listener=Mock(return_value=True)
+        self.runtime.recognize=lambda *args:{'text':'타이이어 얼룰루','asr_ms':10}
+        result=await self.service.ask(self.payload(audio_base64=wav()))
+        self.assertEqual(self.coach.recognition_listener.call_args.args[0],'타이이어 얼룰루')
+        self.assertEqual(result['note']['text'],'타이이어 얼룰루')
+        self.assertIsNone(result['note']['context']['local_question']['topic'])
+
     async def test_recorded_word_links_preserve_original_and_route_measured_answers(self):
         cases = [('남은 열요.', 'fuel'), ('등기 상황 보고 해 줘.', 'report_race'),
                  ('앞차 지난 몇 초 나왔어.', 'ahead_lap')]
@@ -272,7 +281,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
             note = result['note']
             self.assertEqual(note['text'], text)
             self.assertEqual(note['context']['local_question']['topic'], topic)
-            self.assertEqual(note['context']['local_question']['classifier_version'], 12)
+            self.assertEqual(note['context']['local_question']['classifier_version'], VERSION)
             self.assertTrue(result['audio_parts'])
             self.assertNotIn('간격', result['spoken_text'] if topic == 'ahead_lap' else '')
             if topic != 'ahead_lap':
@@ -283,8 +292,10 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.ask(self.payload(text='현재 타이어 암력.'))
         self.assertIn('실측', result['warning'])
         self.assertIn('지원하지', result['note']['service_error'])
-        self.assertFalse(result['audio_parts'])
-        self.assertFalse(result['note']['reply'])
+        self.assertTrue(result['audio_parts'])
+        self.assertEqual(result['note']['reply'], '원하는 정보를 다시 말씀해 주세요.')
+        self.assertEqual(result['note']['reply_source'], 'LOCAL')
+        self.assertNotIn('180', result['spoken_text'])
         self.assertNotIn('180', result['warning'])
 
     async def test_recognition_routes_to_prepared_voice_and_persists_details(self):
@@ -366,7 +377,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         note=self.store.get('capture-one')
         self.assertEqual(note['text'],text)
         self.assertEqual(note['context']['local_question']['topic'],'ahead_gain')
-        self.assertEqual(note['context']['local_question']['classifier_version'],12)
+        self.assertEqual(note['context']['local_question']['classifier_version'],VERSION)
 
     async def test_incident_limit_comes_from_current_session_metadata(self):
         self.live.radio = SimpleNamespace(metadata={'incident_limit':17})
@@ -424,8 +435,9 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.buttons, 'render', side_effect=AssertionError('must not render')):
             result = await self.service.ask(self.payload(text='기차 연료 얼마나 남았어'))
         self.assertEqual(result['note']['context']['local_question']['correction_status'], 'withheld')
-        self.assertFalse(result['audio_parts'])
-        self.assertFalse(result['note']['reply'])
+        self.assertTrue(result['audio_parts'])
+        self.assertEqual(result['note']['reply'], '원하는 정보를 다시 말씀해 주세요.')
+        self.assertEqual(result['note']['reply_source'], 'LOCAL')
 
     async def test_offline_test_returns_and_saves_raw_and_corrected_text(self):
         app, router = FastAPI(), APIRouter()
@@ -454,9 +466,11 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('뒤차 간격 알려줘' in reports, include)
             self.assertEqual('correction_status' in reports, include)
 
-    async def test_unknown_questions_are_logged_without_audio(self):
+    async def test_unknown_questions_are_logged_with_guidance_audio(self):
         result = await self.service.ask(self.payload(text='앞차 타이어랑 비교해줘'))
-        self.assertFalse(result['audio_parts'])
+        self.assertTrue(result['audio_parts'])
+        self.assertEqual(result['spoken_text'], '원하는 정보를 다시 말씀해 주세요.')
+        self.assertEqual(result['note']['reply_source'], 'LOCAL')
         self.assertEqual(result['note']['context']['local_question']['result'], 'unsupported')
         self.assertEqual(result['note']['text'], '앞차 타이어랑 비교해줘')
 

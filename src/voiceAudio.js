@@ -2,8 +2,12 @@ export function speechFits(windowSeconds, text) {
   return windowSeconds == null || windowSeconds >= Math.max(2, [...(text || '').replace(/\s/g, '')].length / 4.5 + 1);
 }
 
-export function informationFits(sample, required) {
-  const ahead = sample?.workload_in_s;
+export function informationWindow(sample, brief = false) {
+  return brief && sample && Object.hasOwn(sample, 'brief_workload_in_s') ? sample.brief_workload_in_s : sample?.workload_in_s;
+}
+
+export function informationFits(sample, required, brief = false) {
+  const ahead = informationWindow(sample, brief);
   return !Number.isFinite(required) || !Number.isFinite(ahead) || sample?.speech_hold_s < 0
     || sample?.on_pit_road === true || ahead >= required;
 }
@@ -62,7 +66,7 @@ export class VoiceRecorder {
       this.node.port.onmessage = ({ data }) => {
         if (data?.type === 'stopped') {
           if (data.id === this.finishId) this.completeFinish?.();
-        } else if (this.recording && data instanceof Float32Array) this.chunks.push(data);
+        } else if (data instanceof Float32Array) this.receiveChunk(data);
       };
       this.source.connect(this.node); this.node.connect(this.silent); this.silent.connect(this.context.destination);
       for (const track of this.stream.getAudioTracks?.() || []) track.enabled = false;
@@ -82,10 +86,28 @@ export class VoiceRecorder {
   }
   async start() {
     if (!this.context || !this.stream?.active) throw new Error('마이크 연결이 끊겼습니다. 다시 준비하세요.');
+    const stream=this.stream,context=this.context,generation=this.captureGeneration;
     for (const track of this.stream.getAudioTracks?.() || []) track.enabled = true;
     await this.context.resume();
+    if(this.stream!==stream || this.context!==context || generation!==this.captureGeneration)throw new Error('녹음 준비를 취소했습니다.');
     this.chunks = []; this.recording = true;
+    const ready=new Promise((resolve,reject)=>{
+      const done=error=>{
+        clearTimeout(this.startTimer);this.completeStart=null;this.cancelStart=null;
+        if(error){this.recording=false;for(const track of stream.getAudioTracks?.()||[])track.enabled=false;context.suspend?.().catch(()=>{});reject(error);}
+        else resolve();
+      };
+      this.completeStart=()=>done();
+      this.cancelStart=()=>done(new Error('녹음 준비를 취소했습니다.'));
+      this.startTimer=setTimeout(()=>done(new Error('마이크 입력 준비를 확인하지 못했습니다. 다시 시도하세요.')),1500);
+    });
     this.node.port.postMessage?.({ recording: true });
+    await ready;
+  }
+  receiveChunk(chunk) {
+    if(!this.recording || !chunk.length)return;
+    this.chunks.push(chunk);
+    this.completeStart?.();
   }
   finish({ tailMs = 0, maxSeconds = 45 } = {}) {
     if (this.finishing) return this.finishing;
@@ -120,6 +142,8 @@ export class VoiceRecorder {
     return this.finishing;
   }
   close() {
+    this.captureGeneration=(this.captureGeneration || 0)+1;
+    this.cancelStart?.();
     this.cancelFinish?.();
     this.recording = false; this.chunks = [];
     this.stream?.getTracks().forEach((track) => track.stop());

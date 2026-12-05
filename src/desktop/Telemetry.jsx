@@ -76,7 +76,7 @@ export function TelemetryChart({ channel, rows, position, onPosition, ghost, gho
     const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left - plotLeft) / (plotRight - plotLeft)));
     return range[0] + fraction * (range[1] - range[0]);
   };
-  const referenceKey = key => ({ speed: 'referenceSpeed', brake: 'referenceBrake', throttle: 'referenceThrottle', steering: 'referenceSteering', gear: 'referenceGear' }[key]);
+  const referenceKey = key => ({ speed: 'referenceSpeed', brake: 'referenceBrake', throttle: 'referenceThrottle', steering: 'referenceSteering', gear: 'referenceGear', rearSlip: 'referenceRearSlip', bodyBeta: 'referenceBodyBeta' }[key]);
   const chartNotes = notes.filter(note => (note.channel === channel.key || (pedals && ['brake', 'throttle'].includes(note.channel))) &&
     (annotationRange(note, range, length) || (finite(note.jumpAt ?? note.at) && (note.jumpAt ?? note.at) * length >= range[0] && (note.jumpAt ?? note.at) * length <= range[1])));
   const lanes = [-Infinity, -Infinity];
@@ -95,7 +95,7 @@ export function TelemetryChart({ channel, rows, position, onPosition, ghost, gho
         onPointerUp={e => { const start = drag.current; drag.current = null; setSelection(null); if (!start || Math.abs(e.clientX - start.x) < 8) return; if (e.clientX < start.x) onZoomBack?.(Math.min(1, Math.abs(e.clientX - start.x) / Math.max(1, plotRight - plotLeft))); else if (at(e) - start.from >= 10) onRange?.([start.from, at(e)], true); }}
         onPointerCancel={() => { drag.current = null; setSelection(null); }} aria-label={`${channel.label} 거리별 비교 그래프`} role="img">
         {[0, .2, .4, .6, .8, 1].map(t => <line key={t} x1={plotLeft + (plotRight - plotLeft) * t} x2={plotLeft + (plotRight - plotLeft) * t} y1="5" y2={plotBottom + 4} className="chart-grid" />)}
-        {ticks.map((tick, index) => <g key={index}><line data-testid={steering && tick === 0 ? 'steering-zero-guide' : undefined} x1={plotLeft} x2={plotRight} y1={y(tick)} y2={y(tick)} className="chart-grid" /><text x={plotLeft - 8} y={y(tick) + 4} textAnchor="end" className="axis-label">{tick.toFixed(channel.key === 'delta' ? 2 : 0)}</text></g>)}
+        {ticks.map((tick, index) => <g key={index}><line data-testid={steering && tick === 0 ? 'steering-zero-guide' : undefined} x1={plotLeft} x2={plotRight} y1={y(tick)} y2={y(tick)} className="chart-grid" /><text x={plotLeft - 8} y={y(tick) + 4} textAnchor="end" className="axis-label">{tick.toFixed(channel.key === 'delta' ? 2 : channel.digits ?? 0)}</text></g>)}
         {channel.domain && [25, 75].map(tick => <line key={tick} data-testid="pedal-quarter-guide" data-value={tick} x1={plotLeft} x2={plotRight} y1={y(tick)} y2={y(tick)} className="chart-quarter-grid" />)}
         {showAbs && <g data-control-kind="abs" data-control-side="reference" className="control-events control-reference" pointerEvents="none">
             <title>ABS · 기준 · {controlStatus(controls.abs?.reference, range[0] / length, range[1] / length)}</title>
@@ -153,7 +153,7 @@ export function TelemetryChart({ channel, rows, position, onPosition, ghost, gho
       </svg>
       <InputHover host={canvasRef} rows={rows} channelKey={channel.key} unit={channel.unit} range={range} width={size.width} height={size.height} />
     </div>
-    <div className="channel-value">{pedals ? <><strong className="brake-value">{number(current?.brake, 0)}<small>{number(reference?.referenceBrake, 0)}</small></strong><strong className="throttle-value">{number(current?.throttle, 0)}<small>{number(reference?.referenceThrottle, 0)}</small></strong></> : <><strong>{channel.key === 'delta' ? signed(current?.delta) : number(current?.[channel.key], 0)}</strong>{channel.reference && <span>{number(reference?.[channel.reference], 0)}</span>}</>}</div>
+    <div className="channel-value">{pedals ? <><strong className="brake-value">{number(current?.brake, 0)}<small>{number(reference?.referenceBrake, 0)}</small></strong><strong className="throttle-value">{number(current?.throttle, 0)}<small>{number(reference?.referenceThrottle, 0)}</small></strong></> : <><strong>{channel.key === 'delta' ? signed(current?.delta) : number(current?.[channel.key], channel.digits ?? 0)}</strong>{channel.reference && <span>{number(reference?.[channel.reference], channel.digits ?? 0)}</span>}</>}</div>
   </div>;
 }
 

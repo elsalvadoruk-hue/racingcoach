@@ -5,7 +5,7 @@ import useSpeechShortcut from './useSpeechShortcut';
 import useSpeechDialogue from './useSpeechDialogue';
 import {VoiceRecorder} from './voiceAudio';
 
-export default function useLocalRadio({apiBase,game,standby,inputDevice,status,cloudBusy,onResult,stopAudio}) {
+export default function useLocalRadio({apiBase,game,standby,inputDevice,status,cloudBusy,onResult,stopAudio,onReady}) {
   const [error,setError]=useState(''),[phase,setPhase]=useState('idle'),[testResult,setTestResult]=useState(null);
   const [speak,setSpeak]=useState(true);
   const [pitCommands,setPitCommandsValue]=useState(()=>{
@@ -24,7 +24,7 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
     `${game}:${inputDevice}:${status?.connected===true}:${status?.snapshot?.run_id || ''}`,engine.active && !standby);
   const current=useRef({}),capture=useRef(null),epoch=useRef(0),timer=useRef(),mounted=useRef(true),waiting=useRef(false),state=useRef('idle');
   const testing=useRef(false);
-  current.current={engine,status,cloudBusy,onResult,stopAudio,speak,inputDevice,echoCancellation,pitCommands,dialogue};
+  current.current={engine,status,cloudBusy,onResult,stopAudio,onReady,speak,inputDevice,echoCancellation,pitCommands,dialogue};
   const setPitCommands=value=>{
     if(state.current!=='idle')return;
     setPitCommandsValue(value===true);
@@ -37,7 +37,7 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
     try{localStorage.setItem('iracing.local-speech.echo-cancellation.v1',String(enabled));}catch{/* Optional browser preference. */}
   };
   const change=value=>{state.current=value;if(mounted.current)setPhase(value);};
-  const closeCapture=()=>{clearTimeout(timer.current);capture.current?.recorder.close();capture.current=null;};
+  const closeCapture=()=>{clearTimeout(timer.current);capture.current?.readyCue?.pause();capture.current?.recorder.close();capture.current=null;};
   const stop=useCallback(()=>{
     current.current.dialogue.cancel('state_changed');
     epoch.current++;closeCapture();change('idle');current.current.stopAudio?.('local_microphone_off');
@@ -60,9 +60,12 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
       mic.getTracks().forEach(track=>track.stop());
       if(ticket!==epoch.current)return;
       await engine.activate();
-      if(ticket!==epoch.current){await engine.stop();return;}
+      if(ticket!==epoch.current || !mounted.current)return;
       return true;
-    }catch(e){setError(e.message);await engine.stop();return false;}
+    }catch(e){
+      if(ticket!==epoch.current || !mounted.current)return;
+      setError(e.message);await engine.stop();return false;
+    }
     finally{if(ticket===epoch.current)change('idle');}
   };
   const prepareRef=useRef(prepare);prepareRef.current=prepare;
@@ -82,6 +85,8 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
   useEffect(()=>{if(logsRequired && logAuto.state?.enabled){setLogsRequired(false);prepareRef.current();}},[logsRequired,logAuto.state?.enabled]);
   useEffect(()=>{if(logAuto.state && !logAuto.state.enabled && (engine.active || state.current==='arming'))stop();},[logAuto.state,engine.active,stop]);
   const finish=async()=>{
+    capture.current?.readyCue?.pause();
+    if(capture.current)capture.current.readyCue=null;
     if(state.current==='starting'){waiting.current=true;return;}
     if(state.current!=='recording')return;
     const ticket=epoch.current, turn=capture.current;
@@ -137,6 +142,8 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
       // position snapshot so a slow metadata request cannot discard speech.
       await recorder.start();turn.startedAt=performance.now();
       if(ticket!==epoch.current){recorder.close();return;}
+      if(!waiting.current)turn.readyCue=current.current.onReady?.(()=>ticket===epoch.current && capture.current===turn
+        && current.current.engine.active && !waiting.current && ['starting','recording'].includes(state.current));
       if(!test){
         const response=await fetch(apiBase+'/api/live-coach/captures',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
         const value=await response.json();if(!response.ok)throw Error(value.detail);

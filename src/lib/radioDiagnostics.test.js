@@ -1,4 +1,4 @@
-import { createRadioWait, observeRadioWait, snapshotRadioWait } from './radioDiagnostics';
+import { createRadioWait, observeRadioWait, snapshotRadioWait, observeRadioWindow } from './radioDiagnostics';
 
 test('queue observations are sampled counts with bounded values and detached snapshots', () => {
   const summary = createRadioWait('lap_time', 100);
@@ -23,4 +23,18 @@ test('only lap and personal best calls carry optional waiting diagnostics', () =
   expect(createRadioWait('black', 0)).toBeUndefined();
   expect(snapshotRadioWait(undefined)).toBeUndefined();
   expect(snapshotRadioWait(createRadioWait('lap_time', 0))).toBeUndefined();
+});
+
+test('window diagnostics retain only finite bounded gate values and detached maxima', () => {
+  const wait = createRadioWait('rank', 0, 4);
+  observeRadioWait(wait, 'short_window', 50);
+  observeRadioWindow(wait, 'brief', 4, 2, 3);
+  const first = snapshotRadioWait(wait);
+  observeRadioWindow(wait, 'brief', 5, 6, 3);
+  expect(first.window).toEqual({ gate: 'brief', required_s: 4, available_s: 2, max_available_s: 2, learned_laps: 3 });
+  expect(snapshotRadioWait(wait).window).toEqual({ gate: 'brief', required_s: 5, available_s: 6, max_available_s: 6, learned_laps: 3 });
+  observeRadioWindow(wait, 'strict', Infinity, null, NaN);
+  expect(snapshotRadioWait(wait).window).toEqual({ gate: 'strict', required_s: null, available_s: null, max_available_s: null, learned_laps: null });
+  observeRadioWindow(wait, 'strict', 999, 999, 999);
+  expect(snapshotRadioWait(wait).window).toEqual({ gate: 'strict', required_s: 120, available_s: 120, max_available_s: 120, learned_laps: 3 });
 });

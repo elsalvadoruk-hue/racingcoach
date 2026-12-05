@@ -3,6 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import threading
 import unittest
+from local_question_intents import VERSION
 from unittest.mock import Mock, patch
 
 import pit_voice_commands as pit
@@ -14,6 +15,30 @@ from local_speech import register
 
 
 class PitParserTests(unittest.TestCase):
+    def test_recorded_cancellation_keeps_explicit_cancel_and_all_tires(self):
+        for text in ('히트 다이어 교체체 취소.', '피트 타이어 교체체 취소', '키트 다이어 교체 취소'):
+            with self.subTest(text=text):
+                command = pit.parse(text)
+                self.assertEqual(command['id'], 'clear_tires')
+                self.assertEqual(command['calls'], [(7,0)])
+                self.assertEqual(command['normalized_text'], '피트 타이어 교체 취소')
+                self.assertTrue(command['corrections'])
+        for text in ('히트 다이어 교체체 취', '히트 다이어 교체체', '히트 다이어 교체체 취소하지 마',
+                     '히트 다이어 교체체 취소?', '히트 앞 다이어 교체체 취소',
+                     '히트 다이어 교체체 취소 그리고 급유', '피트 다이어 교체'):
+            self.assertFalse((pit.parse(text) or {}).get('calls'), text)
+
+    def test_abbreviated_fueling_keeps_exact_amount_unit_and_guards(self):
+        for liters in (1,15,45,150):
+            command = pit.parse(f'피트 급 {liters} 리터.')
+            self.assertEqual(command['calls'], [(2,liters)])
+            self.assertEqual(command['fuel'], liters)
+            self.assertTrue(command['corrections'])
+        for text in ('피트 급 1 5리터', '피트 급 1,5리터', '피트 급 151리터', '피트 급 0리터',
+                     '피트 급 시보리터', '피트 급 15미터', '피트 급 15', '피트 급 15리터?',
+                     '피트 급 15리터 말고 45리터', '피트 급 15리터 취소'):
+            self.assertFalse((pit.parse(text) or {}).get('calls'), text)
+
     def test_split_digits_cannot_turn_into_a_different_quantity(self):
         for number in ('1 5', '1,5', '1, 5', '1!5', '１ ５', '1좀5'):
             with self.subTest(number=number):
@@ -234,6 +259,56 @@ class PitServiceTests(unittest.IsolatedAsyncioTestCase):
         self.context.update(game='iracing');self.live.game='iracing'
         self.context['snapshot'].update(on_track=True,is_replay=False,pit_sv_flags=0,pit_sv_fuel=0)
 
+    async def test_recorded_command_mappings_keep_receipt_amount_and_parser_version(self):
+        self.connected()
+        for index, (raw, canonical, calls) in enumerate([
+            ('히트 다이어 교체체 취소.', '피트 타이어 교체 취소', [(7,0)]),
+            ('피트 급 15 리터.', '피트 급유 15리터', [(2,15)]),
+        ]):
+            capture = f'command-mapping-{index}'
+            def execute(command, *args):
+                detail = self.store.get(capture)['context']['local_question']
+                self.assertEqual(detail['result'], 'command_pending')
+                self.assertEqual(command['calls'], calls)
+                self.assertEqual(detail['command_parser_version'], 3)
+                return {'result':'command_unconfirmed', 'sent':[], 'message':'검증용 무전송'}
+            with self.subTest(text=raw), patch.object(pit, 'execute', side_effect=execute) as dispatch, \
+                    patch.object(pit, 'send_sdk') as send:
+                payload = LocalQuestion(owner='test-owner',capture_id=capture,text=raw,allow_pit_commands=True)
+                reply = await self.service.ask(payload)
+                detail = self.store.get(capture)['context']['local_question']
+                self.assertEqual(reply['note']['text'], raw)
+                self.assertEqual(detail['normalized_text'], canonical)
+                self.assertEqual(detail['classifier_version'], VERSION)
+                self.assertEqual(detail['correction_status'], 'corrected')
+                self.assertTrue(detail['corrections'][0]['reason'])
+                self.assertEqual(detail['sent'], [])
+                self.assertTrue((await self.service.ask(payload))['reused'])
+                dispatch.assert_called_once()
+                send.assert_not_called()
+
+    async def test_corrected_commands_stay_disabled_and_test_mode_never_sends(self):
+        self.connected()
+        app,router = FastAPI(),APIRouter()
+        service = register(router,self.coach,self.buttons);service._runtime = self.runtime
+        app.include_router(router)
+        with patch.object(pit,'execute') as execute, patch.object(pit,'send_sdk') as send, TestClient(app) as client:
+            for index, raw in enumerate(('히트 다이어 교체체 취소.', '피트 급 15 리터.')):
+                reply = await self.service.ask(LocalQuestion(owner='test-owner',capture_id=f'disabled-map-{index}',text=raw))
+                self.assertEqual(reply['command_result']['result'], 'command_disabled')
+                self.runtime.recognize = lambda *args: {'text':raw}
+                response = client.post('/local-speech/test',json={'owner':'test-owner','audio_base64':local_tests.wav()})
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body['text'], raw)
+                self.assertEqual(body['command_parser_version'], 3)
+                self.assertEqual(body['correction_status'], 'corrected')
+                self.assertIn('전송 안 함', body['topic_name'])
+                saved = next(note for note in self.store.list() if note['context']['local_question'].get('test') and note['text']==raw)
+                self.assertEqual(saved['context']['local_question']['normalized_text'], body['normalized_text'])
+                self.assertEqual(saved['context']['local_question']['command_parser_version'], 3)
+            execute.assert_not_called();send.assert_not_called()
+
     async def test_split_quantity_is_saved_and_blocked_before_retry_or_sdk(self):
         self.connected()
         for index, text in enumerate(('피트 급유 1 5리터', '피트 공기압 26. 5psi 설정')):
@@ -302,12 +377,15 @@ class PitServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['spoken_text'],'피트 설정 반영을 확인하지 못했습니다.')
         self.assertNotIn('15',result['spoken_text'])
 
-    async def test_clipped_cancellation_asks_again_and_never_sends(self):
+    async def test_promoted_typo_still_requires_a_known_tire_compound_before_sending(self):
         self.connected()
         with patch.object(pit,'send_sdk') as send:
             result=await self.service.ask(self.payload(text='히트 타이어 교체체취',allow_pit_commands=True))
         send.assert_not_called()
-        self.assertEqual(result['spoken_text'],'교체인지 취소인지 다시 말씀해 주세요.')
+        self.assertEqual(result['spoken_text'],'피트 명령을 적용하지 못했습니다.')
+        detail=result['note']['context']['local_question']
+        self.assertEqual(detail['command']['id'],'tires_set')
+        self.assertEqual(detail['builtin_mapping']['status'],'applied')
 
     async def test_changed_setting_during_readback_preparation_cancels_success_audio(self):
         self.connected()

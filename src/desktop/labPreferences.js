@@ -1,14 +1,20 @@
 import { readGameItem } from '../lib/gameStorage';
 export const CHANNEL_ORDER_KEY = 'iracing.ui-lab.channel-order.v1';
 export const DEFAULT_CHANNEL_ORDER = ['delta', 'speed', 'brake', 'throttle', 'pedals', 'steering', 'gear'];
+export const OPTIONAL_CHANNEL_ORDER = ['rearSlip', 'bodyBeta'];
 
 export function normalizeChannelOrder(value) {
-  return [...new Set([...(Array.isArray(value) ? value : []), ...DEFAULT_CHANNEL_ORDER])].filter(key => DEFAULT_CHANNEL_ORDER.includes(key));
+  return [...new Set([...(Array.isArray(value) ? value : []), ...DEFAULT_CHANNEL_ORDER])].filter(key => [...DEFAULT_CHANNEL_ORDER, ...OPTIONAL_CHANNEL_ORDER].includes(key));
+}
+export function availableChannels(order, catalog, rows) {
+  const available = catalog.filter(channel => !channel.optional || rows.some(row => Number.isFinite(row[channel.key]) || Number.isFinite(row[channel.reference])));
+  return [...new Set([...order, ...OPTIONAL_CHANNEL_ORDER])].map(key => available.find(channel => channel.key === key)).filter(Boolean);
 }
 export function readChannelOrder(game = 'iracing') {
   try { return normalizeChannelOrder(JSON.parse(readGameItem(CHANNEL_ORDER_KEY, game))); } catch { return [...DEFAULT_CHANNEL_ORDER]; }
 }
 export function moveChannel(order, from, to) {
+  if (OPTIONAL_CHANNEL_ORDER.includes(from) || OPTIONAL_CHANNEL_ORDER.includes(to)) order = [...new Set([...order, ...OPTIONAL_CHANNEL_ORDER])];
   if (from === to || !order.includes(from) || !order.includes(to)) return order;
   const next = order.filter(key => key !== from);
   next.splice(order.indexOf(to), 0, from);

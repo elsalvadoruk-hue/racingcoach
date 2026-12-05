@@ -1,5 +1,31 @@
 import { VoiceRecorder } from '../voiceAudio';
 
+test('recording readiness waits for its first captured frame and retains that frame',async()=>{
+ const recorder=new VoiceRecorder(),track={enabled:false};
+ recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[]};
+ recorder.context={resume:jest.fn(async()=>{}),suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{})};
+ recorder.node={port:{postMessage:jest.fn()},disconnect(){}};
+ let ready=false;
+ const pending=recorder.start().then(()=>{ready=true;});
+ await Promise.resolve();await Promise.resolve();
+ expect(ready).toBe(false);expect(track.enabled).toBe(true);
+ // The opened recorder dispatches the audio worklet's first frame here.
+ recorder.receiveChunk(new Float32Array([.2,.3]));
+ await pending;
+ expect(ready).toBe(true);expect(recorder.chunks[0]).toEqual(new Float32Array([.2,.3]));
+ recorder.close();
+});
+
+test('closing before the first captured frame cancels microphone readiness',async()=>{
+ const recorder=new VoiceRecorder(),track={enabled:false};
+ recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[{stop:jest.fn()}]};
+ recorder.context={resume:jest.fn(async()=>{}),suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{})};
+ recorder.node={port:{postMessage:jest.fn()},disconnect(){}};
+ const pending=recorder.start();const rejected=expect(pending).rejects.toThrow('취소');
+ await Promise.resolve();recorder.close();await rejected;
+ expect(recorder.recording).toBe(false);
+});
+
 test('echo-off comparison changes only echo cancellation and rejects unknown profiles before opening mic', async () => {
   const getUserMedia = jest.fn(async () => { throw new Error('capture-requested'); });
   Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
@@ -38,6 +64,7 @@ test('prepared recorder suspends audio processing until a press and stops it aft
     createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
     createGain: () => ({ gain: {}, connect() {} }) };
   const port = { postMessage: jest.fn(message => {
+    if(message.recording)queueMicrotask(()=>port.onmessage({data:new Float32Array(128)}));
     if (message.type === 'finish') queueMicrotask(() => {
       port.onmessage({ data: new Float32Array(128).fill(.5) });
       port.onmessage({ data: { type: 'stopped', id: message.id } });
@@ -63,7 +90,7 @@ test('prepared recorder suspends audio processing until a press and stops it aft
     port.onmessage({ data: new Float32Array(8000) });
     const encoded = await recorder.finish();
     // The queued final worklet buffer must be retained before its stop ack.
-    expect(atob(encoded).length).toBe(44 + (8000 + 128) * 2);
+    expect(atob(encoded).length).toBe(44 + (128 + 8000 + 128) * 2);
     expect(track.enabled).toBe(false);expect(context.suspend).toHaveBeenCalledTimes(2);
   } finally { recorder.close();window.AudioContext=oldContext;global.AudioWorkletNode=oldNode; }
   expect(track.stop).toHaveBeenCalled();

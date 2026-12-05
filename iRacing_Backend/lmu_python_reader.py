@@ -15,6 +15,7 @@ import uuid
 from lmu_shared_memory import (_platform_check, _unavailable, LmuLiveUnavailable,
                                resolve_sdk_dir, sdk_configuration)
 from lmu_sdk_layout import load_layout, LayoutUnsupported, LayoutUnstable, REQUIRED_FIELDS, EVENT_NAMES
+from lmu_sdk_layout import OPTIONAL_SLIP_FIELDS
 
 LOCK_DIR = Path(__file__).with_name('lmu_lock')
 LOCK_SOURCE = Path(__file__).with_name('lmu_lock.c')
@@ -60,7 +61,7 @@ def load_lock_dll(folder=None, *, source=None, existing=None):
 
 class _Decoder:
     """Compile needed scalar fields into one unpack operation per SDK record."""
-    def __init__(self, typ, only=None):
+    def __init__(self, typ, only=None, optional=None):
         leaves = []
         def tree(current, offset, expected=None):
             if current.kind in ('struct', 'union'):
@@ -68,6 +69,10 @@ class _Decoder:
                 if required is None:
                     raise LayoutUnsupported('no decoder requirements: '+current.name)
                 requirements = {n:kind for kind,fields in required.items() for n in fields.split()}
+                for name, (kind, width) in (optional or {}).get(current.name, {}).items():
+                    member = current.fields.get(name)
+                    if member is not None and member.type.kind == kind and member.type.size == width:
+                        requirements[name] = kind
                 names = set(requirements)
                 if current is typ and only is not None:
                     names &= set(only)
@@ -159,8 +164,9 @@ def _valid_orientation(rows):
 
 class FrameProcessor:
     """Stateful port of the released bridge; also accepts offline frame bytes."""
-    def __init__(self, layout, *, pid=0, process_identity=0):
+    def __init__(self, layout, *, pid=0, process_identity=0, include_slip=False):
         self.layout=layout
+        self.include_slip = include_slip
         self.pid,self.process_identity=pid,process_identity
         self.output_type=layout.types['SharedMemoryObjectOut']
         self.copy=bytearray(self.output_type.size)
@@ -178,7 +184,7 @@ class FrameProcessor:
         self._size_offset=self.output_type.find('scoring.scoringStreamSize').offset
         self._si_decoder=_Decoder(self._types['ScoringInfoV01'])
         self._vs_decoder=_Decoder(self._types['VehicleScoringInfoV01'])
-        self._ti_decoder=_Decoder(self._types['TelemInfoV01'])
+        self._ti_decoder=_Decoder(self._types['TelemInfoV01'], optional=OPTIONAL_SLIP_FIELDS if include_slip else None)
         self._traffic_decoder=_Decoder(self._types['TelemInfoV01'],only=('mID','mElapsedTime','mPos'))
         self._header_fields={name:self.output_type.find('telemetry.'+name) for name in ('activeVehicles','playerVehicleIdx','playerHasVehicle')}
         self._events=self.output_type.find('generic.events')
@@ -478,6 +484,29 @@ class FrameProcessor:
                 'flat':bool(wheel.mFlat) if wheel else None,'detached':bool(wheel.mDetached) if wheel else None,
                 'temperature_c':[_number(value-273.15) if value>0 else None for value in wheel.mTemperature[:3]] if wheel else [None]*3})
         out['wheels']=wheels
+        if self.include_slip:
+            from slip_inputs import lmu_dynamics
+            dynamics = lmu_dynamics(t.mLocalVel if t else None, t.mLocalRot if t else None,
+                                    t.mElapsedTime if t else None)
+            dynamics.update(session_epoch=out['session_id'], player_id=out['vehicle_id'],
+                            channel_timestamps_s=dict(telemetry=out['telemetry_et'],scoring=out['scoring_et'],
+                                warning=out['telemetry_et'] if t else None,wheel=out['telemetry_et'] if t else None),
+                            scoring_aligned=aligned, realtime=out['realtime'] if aligned else None,
+                            paused=out['paused'] if aligned else None, control_code=out['control_code'],
+                            last_impact_et_raw=_number(t.mLastImpactET) if t else None,
+                            wheels=[])
+            names = dict(lateral_ground_mps='mLateralGroundVel', longitudinal_ground_mps='mLongitudinalGroundVel',
+                         lateral_patch_mps='mLateralPatchVel', longitudinal_patch_mps='mLongitudinalPatchVel',
+                         sliding_patch_fraction='mGripFract', load_n='mTireLoad', toe_rad='mToe')
+            for i, position in enumerate(('LF', 'RF', 'LR', 'RR')):
+                wheel = t.mWheel[i] if t else None
+                fields = {key: _number(getattr(wheel, name)) if wheel is not None and hasattr(wheel, name) else None
+                          for key, name in names.items()}
+                dynamics['wheels'].append(dict(position=position, **fields,
+                                               timestamp_s=out['telemetry_et'] if wheel else None,
+                                               flat=bool(wheel.mFlat) if wheel else None,
+                                               detached=bool(wheel.mDetached) if wheel else None))
+            out['slip_observation'] = dynamics
         out['traffic']=self.traffic(t)
         out['scoring_cars']=self.scoring_cars(aligned)
         return out
@@ -650,7 +679,8 @@ class PythonSharedMemorySource:
                 self._busy=ctypes.cast(lock_view+self._layout.lock.find('busy').offset,ctypes.POINTER(ctypes.c_long))
                 self._waiters=ctypes.cast(lock_view+self._layout.lock.find('waiters').offset,ctypes.POINTER(ctypes.c_long))
                 self._view,self._lock_event,self._hold,self._data=view,lock_event,hold,data
-                self._processor=FrameProcessor(self._layout,pid=pids[0],process_identity=identity)
+                self._processor=FrameProcessor(self._layout,pid=pids[0],process_identity=identity,
+                                               include_slip=os.getenv('IRACING_SLIP_SHADOW', '1') == '1')
                 self._connection_id=uuid.uuid4().hex
                 self._handle=process
                 return {**diagnostics,'state':'CONNECTED','attached':True}

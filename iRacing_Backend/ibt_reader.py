@@ -66,6 +66,8 @@ class IBTReader:
         self.file_size = path.stat().st_size
 
     def parse(self, *, requested_channels=None) -> ParsedTelemetry:
+        initial_signature = file_signature(self.path)
+        self.file_size = initial_signature[1]
         with self.path.open("rb") as handle:
             header = handle.read(self.HEADER_SIZE)
             if len(header) < self.HEADER_SIZE:
@@ -86,12 +88,18 @@ class IBTReader:
 
             if version <= 0 or tick_rate <= 0 or buffer_len <= 0 or num_vars <= 0:
                 raise IBTFormatError("IBT header contains invalid dimensions")
+            if session_offset < 0 or session_len < 0 or session_offset + session_len > self.file_size:
+                raise IBTFormatError("IBT 세션 정보의 위치 또는 길이가 파일 범위를 벗어납니다.")
+            variable_end = var_header_offset + num_vars * self.VAR_HEADER_SIZE
+            if var_header_offset < 0 or variable_end > self.file_size:
+                raise IBTFormatError("IBT 채널 정보 표가 잘렸거나 파일 범위를 벗어납니다.")
 
             data_offset = self._detect_data_offset(
                 header=header,
                 session_offset=session_offset,
                 session_len=session_len,
                 buffer_len=buffer_len,
+                minimum_offset=variable_end,
             )
 
             handle.seek(session_offset)
@@ -131,6 +139,8 @@ class IBTReader:
         setup = session_info.get("CarSetup", {}) if isinstance(session_info, dict) else {}
         laps = self._build_lap_segments(channels, tick_rate)
         signature = file_signature(self.path)
+        if signature != initial_signature:
+            raise TelemetryFileBusy(self.path)
 
         return ParsedTelemetry(
             path=self.path,
@@ -154,8 +164,9 @@ class IBTReader:
         session_offset: int,
         session_len: int,
         buffer_len: int,
+        minimum_offset: int = 0,
     ) -> int:
-        session_end = session_offset + session_len
+        session_end = max(session_offset + session_len, minimum_offset)
         candidates = list(struct.unpack("<18i", header[40:112]))
         valid: list[tuple[int, int]] = []
         for candidate in candidates:
@@ -185,12 +196,14 @@ class IBTReader:
         for _ in range(num_vars):
             raw = handle.read(self.VAR_HEADER_SIZE)
             if len(raw) < self.VAR_HEADER_SIZE:
-                break
+                raise IBTFormatError("IBT 채널 정보 표가 완전히 기록되지 않았습니다.")
             var_type, var_offset, count, count_as_time = struct.unpack("<4i", raw[:16])
             name = raw[16:48].decode("latin-1", errors="ignore").rstrip("\x00").strip()
             description = raw[48:112].decode("latin-1", errors="ignore").rstrip("\x00").strip()
             unit = raw[112:144].decode("latin-1", errors="ignore").rstrip("\x00").strip()
             if name:
+                if name in variables:
+                    raise IBTFormatError(f"IBT 채널 이름이 중복되어 구분할 수 없습니다: {name}")
                 variables[name] = VariableHeader(
                     var_type=var_type,
                     offset=var_offset,
@@ -217,6 +230,13 @@ class IBTReader:
             if not header or header.var_type not in IRSDK_DTYPES or header.count < 1:
                 continue
             dtype = IRSDK_DTYPES[header.var_type]
+            if header.offset < 0 or header.offset + dtype.itemsize * header.count > buffer_len:
+                raise IBTFormatError(f"IBT 채널의 위치 또는 길이가 한 샘플의 범위를 벗어납니다: {name}")
+            if header.count != 1:
+                # Arrays and high-rate sub-samples need their own clock adapter;
+                # exposing only element zero would falsely claim a scalar trace.
+                logger.warning("Skipping non-scalar analysis channel %s (count=%s)", name, header.count)
+                continue
             try:
                 view = np.ndarray(
                     shape=(record_count,),

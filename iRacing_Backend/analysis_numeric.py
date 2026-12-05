@@ -85,6 +85,13 @@ def comparison_input_channels(target: dict[str, Any], reference: Optional[dict[s
         for name, channel, digits, degrees in (("brake", "Brake", 3, False), ("throttle", "Throttle", 3, False), ("steering_deg", "SteeringWheelAngle", 1, True), ("gear", "Gear", 0, False)):
             output[f"{prefix}_{name}"] = value(grid, channel, digits, degrees)
     output.update(brake=output["target_brake"], throttle=output["target_throttle"], steering_deg=output["target_steering_deg"])
+    for name, channel in (('body_beta_deg', 'SlipBodyBeta'), ('rear_slip_deg', 'SlipRearBody')):
+        if channel in target or (reference is not None and channel in reference):
+            for prefix, grid in (("target", target), ("reference", reference)):
+                output[f'{prefix}_{name}'] = value(grid, channel, 3)
+                # The row remains truthful for an external reference with no such channel.
+                output[f'{prefix}_{name}_reason'] = (None if output[f'{prefix}_{name}'] is not None else
+                                                     'INVALID_INTERVAL' if grid is not None and channel in grid else 'CHANNEL_UNAVAILABLE')
     return output
 
 
@@ -193,7 +200,7 @@ def visualization_indices(target: dict[str, Any], reference: Optional[dict[str, 
     for grid in (target, reference):
         if grid is None:
             continue
-        for key in ("speed_kph", "Brake", "Throttle", "SteeringWheelAngle", "Gear", "BrakeABSactive", "time_s"):
+        for key in ("speed_kph", "Brake", "Throttle", "SteeringWheelAngle", "Gear", "BrakeABSactive", "time_s", "SlipBodyBeta", "SlipRearBody"):
             if key not in grid:
                 continue
             values = np.asarray(grid[key], dtype=float)

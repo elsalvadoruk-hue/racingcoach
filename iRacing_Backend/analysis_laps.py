@@ -15,6 +15,10 @@ from setup_analysis import extract_setup_summary
 from setup_profiles import vehicle_setup_capabilities
 from reference_conditions import telemetry_reference_conditions
 from corner_events import raw_lap
+from slip_inputs import iracing_native
+from slip_angle import project_observed
+from slip_auxiliary import VERSION as AUXILIARY_VERSION, native_auxiliary
+from analysis_lap_identity import lap_key,grid_lap,clean_windows_for
 
 
 # Only these native channels feed corner events and handling comparisons.
@@ -23,16 +27,47 @@ _CORNER_RAW_CHANNELS = ('Speed', 'SteeringWheelAngle', 'YawRate', 'LatAccel', 'B
 
 
 class LapAnalysis:
-    def _raw_lap_for(self, grid):
-        number = grid.get('_lap_number')
+    def _auxiliary_lap_for(self, grid):
         registered = getattr(self, '_grid_ids', {}).get(id(grid))
-        if number is None or registered is None or registered[0] is not grid or registered[1][0] != 'lap':
+        if registered is None or registered[0] is not grid or registered[1][0] != 'lap':
+            return None
+        lap = grid_lap(self,grid)
+        if lap is None:
+            return None
+        cache = getattr(self, '_slip_auxiliary_cache', None)
+        if cache is None:
+            self._slip_auxiliary_cache = cache = {}
+        key = (AUXILIARY_VERSION, lap.lap_number, lap.start_idx, lap.end_idx)
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.pop(next(iter(cache)))
+            cache[key] = native_auxiliary(self.telemetry, lap)
+        return cache[key]
+
+    def _slip_for_lap(self, lap):
+        if not hasattr(self, '_slip_trace_cache'):
+            self._slip_trace_cache = {}
+        key=lap_key(lap)
+        if key not in self._slip_trace_cache:
+            self._slip_trace_cache[key] = iracing_native(self.telemetry, lap)
+        return self._slip_trace_cache[key]
+
+    def _slip_lap_for(self, grid):
+        registered = getattr(self, '_grid_ids', {}).get(id(grid))
+        if registered is None or registered[0] is not grid or registered[1][0] != 'lap':
+            return None
+        lap = grid_lap(self,grid)
+        return self._slip_for_lap(lap) if lap else None
+
+    def _raw_lap_for(self, grid):
+        lap=grid_lap(self,grid)
+        if lap is None:
             return None
         cache = self._raw_lap_cache
-        if number not in cache:
-            lap = next((lap for lap in self.telemetry.laps if lap.lap_number == number), None)
-            cache[number] = raw_lap(self, lap, requested=_CORNER_RAW_CHANNELS) if lap is not None else None
-        return cache[number]
+        key=lap_key(lap)
+        if key not in cache:
+            cache[key] = raw_lap(self, lap, requested=_CORNER_RAW_CHANNELS)
+        return cache[key]
 
     def _clean_context(self) -> dict[str, Any]:
         if not hasattr(self, "_clean_segment_context"):
@@ -40,12 +75,13 @@ class LapAnalysis:
         return self._clean_segment_context
 
     def _coaching_grid(self, lap: LapSegment) -> dict[str, Any]:
-        cached = self._grid_cache.get(lap.lap_number)
-        if cached is not None and self._grid_ids.get(id(cached), (None, (None,)))[1][0] == "clean":
+        key=('clean',*lap_key(lap))
+        cached = self._grid_cache.get(key)
+        if cached is not None:
             return cached
-        grid = mask_grid_to_clean_windows(self._lap_grid(lap), self._clean_context()["lap_windows"].get(lap.lap_number, []))
-        self._grid_cache[lap.lap_number] = grid
-        self._grid_ids[id(grid)] = (grid, ("clean", lap.lap_number))
+        grid = mask_grid_to_clean_windows(self._lap_grid(lap), clean_windows_for(lap,self._clean_context()))
+        self._grid_cache[key] = grid
+        self._grid_ids[id(grid)] = (grid, key)
         return grid
 
     def _session_summary(self) -> dict[str, Any]:
@@ -369,15 +405,18 @@ class LapAnalysis:
         rows: list[dict[str, Any]] = []
         for lap in self.telemetry.laps:
             delta = lap.lap_time_s - best if best and lap.lap_time_s and lap.valid else None
-            profile = profile_by_lap.get(lap.lap_number, {})
+            profile = profile_by_lap.get(lap.lap_number, {}) if lap.valid else {}
             roles: list[str] = []
-            if (lap_selection or {}).get("target_lap") == lap.lap_number:
+            if ((lap_selection or {}).get("target_lap") == lap.lap_number
+                    and (lap_selection or {}).get('target_sample_range',[lap.start_idx,lap.end_idx])==[lap.start_idx,lap.end_idx]):
                 roles.append("TARGET")
-            if (lap_selection or {}).get("reference_lap") == lap.lap_number:
+            if ((lap_selection or {}).get("reference_lap") == lap.lap_number
+                    and (lap_selection or {}).get('reference_sample_range',[lap.start_idx,lap.end_idx])==[lap.start_idx,lap.end_idx]):
                 roles.append("REFERENCE")
             rows.append(
                 {
                     "lap_number": lap.lap_number,
+                    "sample_range": [lap.start_idx,lap.end_idx],
                     "status": lap.status,
                     "lap_time_s": round_or_none(lap.lap_time_s, 4),
                     "lap_time": format_lap_time(lap.lap_time_s),
@@ -406,11 +445,12 @@ class LapAnalysis:
     ) -> tuple[Optional[LapSegment], Optional[LapSegment], dict[str, Any]]:
         if not self.valid_laps:
             windows = self._clean_context()["lap_windows"]
-            eligible = [lap for lap in self.telemetry.laps if lap.lap_number in windows]
+            eligible = [lap for lap in self.telemetry.laps if clean_windows_for(lap,self._clean_context())]
             if eligible:
-                target = next((lap for lap in eligible if lap.lap_number == requested_target), None)
+                requested=[lap for lap in eligible if lap.lap_number==requested_target]
+                target = max(requested,key=lambda lap:sum(w['distance_m'] for w in clean_windows_for(lap,self._clean_context()))) if requested else None
                 if target is None:
-                    target = max(eligible, key=lambda lap: sum(window["distance_m"] for window in windows[lap.lap_number]))
+                    target = max(eligible, key=lambda lap: sum(window['distance_m'] for window in clean_windows_for(lap,self._clean_context())))
                 return replace(target, lap_time_s=None), None, {
                     "strategy": "CLEAN_SEGMENT_COACHING", "valid_lap_count": 0,
                     "target_lap": target.lap_number, "target_time_s": None, "reference_lap": None,
@@ -532,7 +572,8 @@ class LapAnalysis:
         return float(np.min(valid)) if len(valid) else None
 
     def _lap_grid(self, lap: LapSegment) -> dict[str, np.ndarray[Any, Any]]:
-        cached = self._grid_cache.get(lap.lap_number)
+        key=('lap',*lap_key(lap))
+        cached = self._grid_cache.get(key)
         if cached is not None:
             return cached
 
@@ -605,12 +646,22 @@ class LapAnalysis:
             elapsed = session_time - source_origin + origin_offset
             output["time_s"] = elapsed
 
+        slip = self._slip_for_lap(lap)
+        if slip is not None:
+            output['_slip'] = slip.provenance
+            for name, values in (('SlipBodyBeta', slip.beta_deg), ('SlipRearBody', slip.rear_deg)):
+                # Unsupported geometry leaves beta available, without an empty rear channel.
+                if np.any(np.isfinite(values)):
+                    output[name] = project_observed(slip.time_s, slip.distance_pct, values, grid,
+                                                    nominal_hz=slip.nominal_hz,
+                                                    max_distance_gap=25./self.track_length_m,
+                                                    segments=slip.direction if name == 'SlipRearBody' else None)
         if "Speed" in output:
             output["speed_kph"] = output["Speed"] * 3.6
         output["_coverage"] = np.isfinite(output["time_s"]) & np.isfinite(output.get("speed_kph", np.full(len(grid), np.nan)))
         output["_channel_support"] = {key: np.isfinite(value) for key, value in output.items() if isinstance(value, np.ndarray) and key != "distance_pct" and not key.startswith("_")}
-        self._grid_cache[lap.lap_number] = output
-        self._grid_ids[id(output)] = (output, ("lap", lap.lap_number))
+        self._grid_cache[key] = output
+        self._grid_ids[id(output)] = (output, key)
         return output
 
     def _comparison(

@@ -37,6 +37,7 @@ import { Alert, AlertDescription } from '../components/ui/alert';
 import './overlayStudio.css';
 import { GraphControls, GraphExtras } from './OverlayInputGraph';
 import OverlayNativePreview from './OverlayNativePreview';
+import OverlaySlipPreview from './OverlaySlipPreview';
 
 const SESSION_IDS = Object.keys(sessions);
 const sessionIcons = { practice: Target, qualify: Timer, race: Flag, formation: Route };
@@ -180,7 +181,8 @@ export default function OverlayStudio({ apiBase = API_BASE, fetcher = fetch }) {
   const save = async () => {
     if (!view || saving.current) return;
     const epoch = generation.current, savedGame = game;
-    const content = {...Object.fromEntries(['formation_items','slots','selected','modes','graph','source','auto','quiet','size','detail','timing'].map(key => [key, config[key]])), manual_session: session};
+    const content = {...Object.fromEntries(['formation_items','slots','selected','modes','graph','slip','source','auto','quiet','size','detail','timing'].map(key => [key, config[key]])), manual_session: session};
+    if (view.slip_preview_version !== 1) delete content.slip;
     saving.current = true; setBusy(true); setNotice('');
     try {
       const data = await request('', 'PUT', {config: content, scope, target: {game, car_key: view.settings_target?.car_key || null}});
@@ -203,6 +205,8 @@ export default function OverlayStudio({ apiBase = API_BASE, fetcher = fetch }) {
         <div className="context-actions"><Button variant="outline" size="sm" disabled={busy || !view} onClick={preset}><RotateCcw data-icon="inline-start"/>현재 세션 추천 구성</Button><Button size="sm" disabled={busy || !view} onClick={save}><Save data-icon="inline-start"/>{busy ? '저장 중…' : '저장·적용'}</Button></div></div>
       <div className="common-settings" data-open={commonOpen}><Button variant="ghost" className="common-toolbar" aria-expanded={commonOpen} aria-controls={commonId} onClick={() => setCommonOpen(open => !open)}><Settings2 data-icon="inline-start"/><span className="common-heading"><b>창·표시 설정</b><small>자동 표시 · 위치 · 크기 · 불투명도 · 고정</small></span><span className="common-disclosure">{commonOpen ? '설정 접기' : '설정 열기'}<ChevronDown aria-hidden="true"/></span></Button><div id={commonId} className="common-body" hidden={!commonOpen}><OverlaySettings apiBase={apiBase} fetcher={fetcher} visible={commonOpen} compact /></div></div>
       <TireOverlaySettings key={game} game={game} apiBase={apiBase} fetcher={fetcher}/>
+      <OverlaySlipPreview key={`${target}:${view?.settings_target?.car_key || ''}`} {...{ game, config, appearance, apiBase, fetcher }}
+        disabled={busy || !view} supported={view?.slip_preview_version === 1} capabilities={view?.slip_capabilities} onChange={slip => patch({slip})}/>
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {notice && <p role="status" className="save-notice"><Check aria-hidden="true"/>{notice}</p>}
       <ContentReadiness view={error ? null : view}/>

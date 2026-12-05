@@ -43,6 +43,10 @@ def positive(value):
 
 
 def confirmed_position(race, snapshot, race_at):
+    return position_status(race, snapshot, race_at)['class_position']
+
+
+def position_status(race, snapshot, race_at):
     """Corroborate iRacing scoring with current progress; never invent a rank.
 
     Scoring can lag for most of a long lap. Unseen active cars contribute an
@@ -51,15 +55,31 @@ def confirmed_position(race, snapshot, race_at):
     """
     own = next((c for c in race.get('cars', []) if c.get('idx') == race.get('player_idx')), {})
     rank = positive(own.get('class_position'))
+    result = dict(class_position=None, observed_class_position=rank, reason_code=None,
+                  progress_rank_min=None, progress_rank_max=None, unknown_cars=None, age_s=None)
+    def withheld(reason):
+        return dict(result, reason_code=reason)
     if race.get('game') != 'iracing':
-        return rank
-    at = numeric(snapshot.get('session_time'))
-    if (at is None or race_at is None or not 0 <= at-race_at <= 2
-            or own.get('class_id') is None or rank != positive(snapshot.get('class_position'))):
-        return None
+        return dict(result, class_position=rank, reason_code='NATIVE_SCORING' if rank else 'SCORING_POSITION_MISSING')
+    if not own:
+        return withheld('PLAYER_SCORING_MISSING')
+    if rank is None:
+        return withheld('SCORING_POSITION_MISSING')
+    at, source_at = numeric(snapshot.get('session_time')), numeric(race_at)
+    if at is None or source_at is None:
+        return withheld('SCORING_TIME_MISSING')
+    result['age_s'] = at-source_at
+    if at < source_at:
+        return withheld('SCORING_CLOCK_ORDER')
+    if at-source_at > 2:
+        return withheld('SCORING_STALE')
+    if own.get('class_id') is None:
+        return withheld('CLASS_UNKNOWN')
+    if rank != positive(snapshot.get('class_position')):
+        return withheld('SCALAR_DISAGREEMENT')
     lap, pct = numeric(own.get('lap_completed')), numeric(own.get('distance_pct'))
     if lap is None or lap < 0 or pct is None or not 0 <= pct <= 1 or own.get('track_surface') == -1:
-        return None
+        return withheld('PLAYER_PROGRESS_MISSING')
     progress, ahead, unknown = lap+pct, 0, 0
     for car in race.get('cars', []):
         if (car.get('idx') == own.get('idx') or car.get('is_pace_car')
@@ -85,7 +105,12 @@ def confirmed_position(race, snapshot, race_at):
                 ahead += 1
         else:
             unknown += 1
-    return rank if not unknown and rank == ahead+1 else None
+    result.update(progress_rank_min=ahead+1, progress_rank_max=ahead+unknown+1, unknown_cars=unknown)
+    if unknown:
+        return withheld('PROGRESS_UNCERTAIN')
+    if rank != ahead+1:
+        return withheld('SCORING_PROGRESS_DISAGREEMENT')
+    return dict(result, class_position=rank, reason_code='SCORING_PROGRESS_CHECKED')
 
 
 def limit_value(value):
@@ -464,7 +489,8 @@ class RaceEngineer:
         if state == 5 and fresh and player_progress is not None:
             own_progress = player_progress
         observed_position = positive(own.get('class_position')) if own else None
-        position = confirmed_position(race, snapshot, self.race_at)
+        position_evidence = position_status(race, snapshot, self.race_at)
+        position = position_evidence['class_position']
         rivals = [c for c in race.get('cars', []) if own and own.get('class_id') is not None
                   and c.get('class_id') == own.get('class_id') and positive(c.get('class_position'))]
         def describe(car):
@@ -667,6 +693,7 @@ class RaceEngineer:
                 'fuel_evidence': fuel_evidence,
                 'finish_state_pending': finish_pending,
                 'flags': race.get('flags'), 'class_position': position, 'observed_class_position': observed_position,
+                'position_status': position_evidence,
                 'position_source': ('SCORING_PROGRESS_CHECKED' if position else 'UNCONFIRMED') if race.get('game') == 'iracing' else race.get('position_source'),
                 'time_remaining_s': 0 if state == 5 else race.get('time_remaining_s'), 'pace_s': own_pace,
                 'pace_samples': len(self.paces.get(own['idx'], [])) if own else 0,
@@ -997,7 +1024,7 @@ class RaceEngineer:
                 continue
             if level == 'important' and report['priority'] < 2:
                 continue
-            if fit_audio and not information_fits(snapshot, report_speech_budget(report)):
+            if fit_audio and not information_fits(snapshot, report_speech_budget(report), brief=cached_audio):
                 continue
             if cached_audio:
                 if report['priority'] < 3 and not report_window(snapshot, report.get('spoken_text') or report['text'], brief=True):
