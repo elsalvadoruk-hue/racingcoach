@@ -102,10 +102,12 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     const choices = voiceSelections(applied.current);
     if (!Object.keys(choices).length) return undefined;
     const controller = new AbortController(); setSettingsBusy(true);
-    trackSelection(() => fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT', signal: controller.signal,
+    // Strict Mode replays mount effects. Let its discarded setup cancel before
+    // starting a shared selection operation or sending a settings request.
+    Promise.resolve().then(() => controller.signal.aborted ? undefined : trackSelection(() => fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT', signal: controller.signal,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...applied.current, voice_packs: choices }) })
       .then(async response => { const v = await response.json(); if (!response.ok) throw Error(typeof v.detail === 'string' ? v.detail : '저장한 목소리를 적용하지 못했습니다.'); })
-    )
+    ))
       .catch(e => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setSettingsBusy(false); });
     return () => controller.abort();
