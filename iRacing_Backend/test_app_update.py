@@ -152,6 +152,22 @@ class StageAndApplyTests(unittest.TestCase):
         built = (self.root / "build" / "index.html").stat().st_mtime
         self.assertGreaterEqual(built, (self.root / "src" / "App.js").stat().st_mtime)
 
+    def test_line_ending_only_changes_do_not_request_dependency_reinstallation(self):
+        for before, after in [('fastapi\nsoundfile\n', 'fastapi\r\nsoundfile\r\n'),
+                              ('fastapi\r\nsoundfile\r\n', 'fastapi\nsoundfile\n')]:
+            with self.subTest(before=repr(before)):
+                (self.root/'iRacing_Backend/requirements_core.txt').write_bytes(before.encode())
+                self.stage(program('1.5.0', **{'iRacing_Backend/requirements_core.txt':after}))
+                result=app_update.apply_staged(self.root,log=lambda _:None)
+                self.assertFalse(result['requirements_changed'])
+                self.assertEqual((self.root/'iRacing_Backend/requirements_core.txt').read_bytes(),after.encode())
+
+    def test_a_real_dependency_version_change_is_detected_with_mixed_line_endings(self):
+        (self.root/'iRacing_Backend/requirements_core.txt').write_bytes(b'fastapi==1.0\r\n')
+        self.stage(program('1.5.0', **{'iRacing_Backend/requirements_core.txt':'fastapi==2.0\n'}))
+        result=app_update.apply_staged(self.root,log=lambda _:None)
+        self.assertTrue(result['requirements_changed'])
+
     def test_a_release_whose_program_has_another_version_is_refused(self):
         with self.assertRaisesRegex(ValueError, "1.4.9"):
             self.stage(program("1.4.9"))

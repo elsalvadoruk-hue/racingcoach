@@ -237,7 +237,9 @@ def _same(staged: Path, target: Path, sha: str | None, known: list | None) -> bo
 
 def _requirements(root: Path) -> dict[str, str]:
     folder = root / "iRacing_Backend"
-    return {path.name: digest(path) for path in folder.glob("requirements*.txt")} if folder.is_dir() else {}
+    # Git checkouts and ZIP tools may change CRLF/LF without changing packages.
+    return {path.name: hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            for path in folder.glob("requirements*.txt")} if folder.is_dir() else {}
 
 
 def apply_staged(root: Path = ROOT, log: Callable[[str], None] = print) -> dict | None:
