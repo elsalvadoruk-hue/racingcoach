@@ -30,7 +30,8 @@ def frozen_observation(sdk, names, sample, game, received_at):
         diagnostic_channels = (*required, 'SessionTick', 'SessionNum', 'Lap', 'LapDistPct',
                                'LatAccel', 'LongAccel', 'SteeringWheelAngle', 'Speed',
                                'VertAccel', 'LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl',
-                               'Brake', 'Throttle', 'FuelLevel', 'TrackTempCrew', 'TrackTemp',
+                               'Brake', 'Throttle', 'BrakeRaw', 'ThrottleRaw', 'Gear', 'PitchRate', 'RollRate',
+                               'FuelLevel', 'TrackTempCrew', 'TrackTemp',
                                'PlayerTireCompound', 'TireCompound', 'TrackWetness',
                                'dcBrakeBias', 'dcABS', 'dcTractionControl', 'PlayerCarMyIncidentCount',
                                'PlayerIncidents')

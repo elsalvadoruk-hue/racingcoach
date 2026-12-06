@@ -19,6 +19,8 @@
 !/postcss.config.js
 !/설치.bat
 !/실행.bat
+!/LMU 슬립 테스트 시작.bat
+!/LMU 슬립 테스트 종료.bat
 !/처음 실행.txt
 !/src/
 !/public/
@@ -96,6 +98,7 @@
 !/scripts/read_timing_log.py
 !/scripts/read_traffic_log.py
 !/scripts/replay_lmu_live.py
+!/scripts/lmu_slip_test.py
 !/scripts/find_python.bat
 !/scripts/overlay_sample.py
 !/scripts/tire_overlay.py

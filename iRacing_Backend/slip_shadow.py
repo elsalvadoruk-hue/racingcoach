@@ -11,7 +11,8 @@ from time import monotonic
 
 from slip_history import clean_pass
 from slip_events import build_exit_feedback, build_feedback, clean_exit_observation
-from slip_live_passes import analyze_live_pass
+from slip_live_passes import analyze_live_pass, LiveSlipAttempt, LiveSlipWindow, corner_key, VERSION as SOURCE_VERSION
+from slip_history import digest
 from slip_lmu_passes import LmuSlipWindow, analyze_lmu_pass
 from slip_question_context import completed_packet
 from slip_question_comparison import SlipQuestionComparison
@@ -42,6 +43,8 @@ class SlipShadow:
             self.generation += 1
             self.run_id = None
             self.rows = {}
+            self.attempts = {}
+            self.attempt_revision = 0
             self.invalidated = set()
             self.completed = set()
             self.recent = deque(maxlen=64)
@@ -61,6 +64,30 @@ class SlipShadow:
             self.producer = dict(producer)
             self.safety = deepcopy(safety)
             windows = tuple(batch.get('jobs', ()))
+            attempts = tuple(batch.get('attempts', ()))
+            if not attempts:
+                # Internal replay callers may pass completed windows directly.
+                attempts = tuple(LiveSlipAttempt(w.run_id,w.generation,w.session,w.lap,
+                    corner_key(w.corner,w.window),digest([SOURCE_VERSION,w.window]),w.practical_stint_id,
+                    w.frames[-1]['session_time']) for w in windows if isinstance(w,LiveSlipWindow)
+                    and w.kind == 'outcome' and w.frames and
+                    type(w.frames[-1].get('session_time')) in (int,float))
+            if attempts:
+                updated = dict(self.attempts)
+                for item in attempts[:384]:
+                    if (not isinstance(item,LiveSlipAttempt) or item.run_id != run_id
+                            or item.generation != producer.get('generation')):
+                        continue
+                    key = item.session,item.corner,item.window,item.stint_id
+                    value = dict(session=item.session,corner=item.corner,window=item.window,
+                                 stint_id=item.stint_id,lap=item.lap,source_time_s=item.source_time_s)
+                    old = updated.get(key)
+                    if old is None or (item.lap,item.source_time_s) > (old['lap'],old['source_time_s']):
+                        updated[key] = value
+                updated = dict(sorted(updated.items(),key=lambda p:(p[1]['source_time_s'],p[1]['lap']))[-384:])
+                if updated != self.attempts:
+                    self.attempts = updated  # Immutable snapshots shared with the source owner.
+                    self.attempt_revision += 1
             invalidated = tuple(batch.get('invalidate_laps', ()))
             completed = tuple(batch.get('completed_laps', ()))
             # Lifecycle evidence must survive a full worker queue. Invalidation
@@ -75,7 +102,7 @@ class SlipShadow:
                 self.rows = {key:self._quality(row) for key,row in self.rows.items()}
             for name in ('invalidated','completed'):
                 setattr(self,name,set(sorted(getattr(self,name),key=lambda p:p[1])[-256:]))
-            if not windows and not invalidated and not completed:
+            if not windows and not invalidated and not completed and not attempts:
                 # Persist missing-corner/source/safety reasons even before the
                 # first complete window, at most once per five seconds.
                 if monotonic()-self.diagnostic_at < 5:
@@ -209,7 +236,8 @@ class SlipShadow:
             packet = self.question
             matches = (packet is not None and position.get('lap') == packet['lap']
                        and position.get('corner_id') == packet['corner_id'])
-            scope = dict(run_id=self.run_id, game='iracing', generation=self.generation,
+            game = 'lmu' if self.producer.get('source') == 'LMU_PYTHON' else 'iracing'
+            scope = dict(run_id=self.run_id, game=game, generation=self.generation,
                          producer_generation=self.producer.get('generation'),
                          practical_stint_id=self.producer.get('practical_stint_id'),
                          lap=position.get('lap'), corner_id=position.get('corner_id'),
@@ -236,7 +264,8 @@ class SlipShadow:
             safety=self.safety, latest=self.recent[-1] if self.recent else None,
             live_enabled=False, learning_eligible=False)
         if details:
-            value.update(recent=list(self.recent), passes=list(self.rows.values()))
+            value.update(recent=list(self.recent), passes=list(self.rows.values()),
+                         attempts=list(self.attempts.values()),attempt_revision=self.attempt_revision)
         return value
 
     def _save(self, value):

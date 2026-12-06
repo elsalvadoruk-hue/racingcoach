@@ -12,6 +12,7 @@ class FileMetadataIndex:
     """Signature-keyed metadata, separate from personal learning records."""
 
     VERSION = 5  # 5: iRacing laps are invalid on incidents, not on brief off-track samples (2026-10-21).
+    LMU_VERSION = 6  # Native GPS validation now preserves only the verified continuous prefix.
 
     def __init__(self, path):
         self.path = Path(path)
@@ -32,12 +33,15 @@ class FileMetadataIndex:
 
     def get(self, signature):
         with self._connect() as connection:
-            row = connection.execute("SELECT payload FROM files WHERE path=? AND size=? AND modified=? AND version=?", (*signature, self.VERSION)).fetchone()
+            row = connection.execute("SELECT payload FROM files WHERE path=? AND size=? AND modified=? AND version=?", (*signature, self._version(signature))).fetchone()
         return json.loads(row[0]) if row else None
 
     def put(self, signature, payload):
         with self._connect() as connection:
-            connection.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", (*signature, self.VERSION, json.dumps(payload, ensure_ascii=False)))
+            connection.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", (*signature, self._version(signature), json.dumps(payload, ensure_ascii=False)))
+
+    def _version(self, signature):
+        return max(self.VERSION, self.LMU_VERSION) if Path(signature[0]).suffix.casefold() == '.duckdb' else self.VERSION
 
 
 class JsonCache:

@@ -184,7 +184,8 @@ def test_native_sources_agree_without_mutation_or_eligibility_claims():
     result = measure_inputs(raw, corner, window)
     assert result == measure_inputs(replace(raw, source='IRACING_LIVE'), corner, window)
     assert result['version'] == VERSION
-    assert set(result) == {'version','turnin_method','stability_method','metrics','turnin','metric_reasons','reason_codes'}
+    assert set(result) == {'version','turnin_method','stability_method','metrics','turnin','metric_reasons','reason_codes','body_motion','measurement_basis','pedal_method'}
+    assert result['body_motion']['angular_state']=='not_observed'
     np.testing.assert_array_equal(before.time_s, raw.time_s)
     np.testing.assert_array_equal(before.pct, raw.pct)
     for key in before.channels:

@@ -19,6 +19,8 @@ def sample(index, *, lap=1, pct=None, stamp=None, incidents=0):
     pct = index/400 if pct is None else pct
     units = {**CORE,**{name:values[0] for name,values in OPTIONAL_UNITS.items()},
              'PlayerIncidents':'irsdk_IncidentFlags'}
+    for name in ('ThrottleRaw','BrakeRaw','PitchRate','RollRate','Gear'):
+        units.pop(name,None)  # This fixture predates these optional source observations.
     obs = dict(source='IRACING_LIVE',coordinate_version='iracing_forward_left_v1',source_contract_version=1,
                channel_units=units,unit_counts=dict.fromkeys(units,1),timestamp_s=stamp,
                distance_pct=pct,lap=lap,session_epoch='run-live',received_monotonic_s=stamp+1000,
@@ -76,15 +78,14 @@ class LivePassTests(unittest.TestCase):
         self.assertEqual(invalid,[])
         self.assertEqual(complete,[(value.session,2)])
 
-    def test_unknown_incidents_and_gap_or_incident_never_complete_lap(self):
-        for failure in ('unknown','incident','gap','single_missing_tick','off_track','surface_unknown','grass'):
+    def test_unknown_incidents_and_long_gap_or_incident_never_complete_lap(self):
+        for failure in ('unknown','incident','gap','off_track','surface_unknown','grass'):
             with self.subTest(failure=failure):
                 value=producer(); frames=[sample(i,lap=1+i//400,pct=(i%400)/400) for i in range(801)]
                 if failure=='unknown': frames[500]['incidents']=None
                 elif failure=='incident':
                     for frame in frames[500:]: frame['incidents']=1
-                elif failure=='gap': frames=frames[:500]+frames[504:]
-                elif failure=='single_missing_tick': frames=frames[:500]+frames[501:]
+                elif failure=='gap': frames=frames[:500]+frames[506:]
                 elif failure=='surface_unknown': frames[500]['track_surface']=None
                 elif failure=='grass': frames[500]['track_surface']=0
                 else: frames[500]['on_track']=False

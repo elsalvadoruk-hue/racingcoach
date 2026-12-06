@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT / "iRacing_Backend"))
 import app_settings  # noqa: E402
 
 # Only what is listed here is copied; a new personal file can never slip in by default.
-ROOT_FILES = ("실행.bat", "설치.bat", "패치 노트.txt", "README.md", "package.json", "package-lock.json", "jsconfig.json", "components.json",
+ROOT_FILES = ("실행.bat", "설치.bat", "LMU 슬립 테스트 시작.bat", "LMU 슬립 테스트 종료.bat", "패치 노트.txt", "README.md", "package.json", "package-lock.json", "jsconfig.json", "components.json",
               "tailwind.config.js", "postcss.config.js", ".gitignore", "log-upload-url.txt")
 ROOT_FOLDERS = ("src", "public", "build", "manual")
 BACKEND_SKIP = ("gcp-key.json", "garage61_api_token.txt")
@@ -44,7 +44,7 @@ SCRIPTS = ("launch_app.py", "install_ui.py", "serve_ui.py", "prepare_radio_audio
            "tire_overlay.py", "overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
            "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py",
            "overlay_slip_replay.py", "replay_slip_pipeline.py", "replay_slip_feedback.py",
-           "capture_slip_source.py", "check_slip_capture.py", "import_slip_passes.py", "review_slip_pair.py")
+           "capture_slip_source.py", "check_slip_capture.py", "import_slip_passes.py", "review_slip_pair.py", "lmu_slip_test.py")
 REQUIRED_OVERLAY_SCRIPTS = ("overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
                             "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py")
 DATA_FILES = ("corner-definitions.json", "pit-knowledge.json")

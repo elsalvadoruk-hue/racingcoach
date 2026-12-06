@@ -94,5 +94,15 @@ class LmuInputTests(unittest.TestCase):
         self.assertEqual(value['channel_timestamps_s']['scoring'],24.9)
         self.assertFalse(value['live_validated'])
 
+    def test_zero_wheel_fields_are_not_relabelled_as_measured_grip_or_verified_contact(self):
+        raw=self.raw()
+        for wheel in raw['slip_observation']['wheels']:wheel.update(load_n=0.,sliding_patch_fraction=0.)
+        value=normalise_lmu_slip(raw)
+        self.assertEqual(value['wheel_quality']['load_state'],'ALL_ZERO_UNCONFIRMED')
+        self.assertEqual(value['wheel_quality']['sliding_fraction_state'],'ALL_ZERO_UNCONFIRMED')
+        self.assertFalse(value['wheel_quality']['positive_load_observed'])
+        self.assertEqual([w['load_n'] for w in value['wheels']],[0.]*4)
+        self.assertFalse(value['coaching_eligible'])
+
 
 if __name__=='__main__':unittest.main()

@@ -38,7 +38,7 @@ class DriverHistoryInputsTests(unittest.TestCase):
         self.assertTrue(current_inputs({'input_version': INPUT_VERSION}))
         self.assertFalse(current_inputs({'input_version': INPUT_VERSION, 'driving': {
             'reason_codes': ['METRICS_EXTRACTION_FAILED']}}))
-        self.assertEqual(INPUT_VERSION, 'driver-inputs-v2')
+        self.assertEqual(INPUT_VERSION, 'driver-inputs-v3')
 
     def test_outdated_sources_and_source_lookup_use_compact_snapshot_only(self):
         snapshot = self.store.report_snapshot('iracing')

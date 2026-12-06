@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from slip_history import digest, finite
+from lmu_slip_quality import wheel_quality
 
 POSITIONS = ('LF', 'RF', 'LR', 'RR')
 WHEEL_FIELDS = ('lateral_ground_mps', 'longitudinal_ground_mps', 'lateral_patch_mps',
@@ -61,6 +62,7 @@ def normalise_lmu_slip(raw, *, live=True):
         last_impact_magnitude=finite(raw.get('last_impact_magnitude')),
         front_compound=integer(raw.get('front_tyre_compound'),255),
         rear_compound=integer(raw.get('rear_tyre_compound'),255),wheels=clean_wheels,
+        wheel_quality=wheel_quality(clean_wheels),
         origin_verified=False,axis_verified=False,wheel_coordinates_verified=False,
         live_validated=False,coaching_eligible=False,
         capabilities=dict(body_beta_observation=True,rear_body_estimate=False,wheel_angle=False),

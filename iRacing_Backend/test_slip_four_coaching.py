@@ -214,10 +214,9 @@ class FourCoachingTests(unittest.TestCase):
         fixture=add_chain(action_fixture());rows=deepcopy(fixture[3])
         rows=rows[:-1]
         fixture=publish(fixture,rows)
-        model=candidates(fixture)[0]
-        self.assertNotIn('_chain_context',model)
-        self.assertEqual(model['evaluation_scope'],'corner')
-        self.assertAlmostEqual(model['gain_s'],.4)
+        self.assertEqual(candidates(fixture),[])
+        self.assertEqual(fixture[0]._published['vetoes'][0]['conflict_reason'],
+                         'CONNECTED_SECTION_UNAVAILABLE')
 
     def test_new_chain_context_revokes_queued_member_only_receipt(self):
         fixture=action_fixture();old=candidates(fixture)[0]

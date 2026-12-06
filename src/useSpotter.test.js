@@ -341,7 +341,7 @@ test('a stale socket cannot announce stopped guidance when the source health is 
   jest.useFakeTimers();
   const fallback=global.fetch;
   global.fetch=jest.fn(async (url,...args)=>url.endsWith('/spotter/link-health')
-    ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,run_id:'run'})}
+    ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'})}
     :fallback(url,...args));
   const recordDelivery=jest.fn();
   const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
@@ -395,7 +395,7 @@ test('repeated minute-scale socket stalls stay silent while fresh source health 
   jest.useFakeTimers();
   const fallback=global.fetch,recordDelivery=jest.fn();
   global.fetch=jest.fn(async(url,...args)=>url.endsWith('/spotter/link-health')
-    ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,run_id:'run'})}
+    ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'})}
     :fallback(url,...args));
   global.WebSocket=jest.fn(()=>{
     const socket={close:jest.fn(()=>socket.onclose?.())};sockets.push(socket);return socket;
@@ -417,7 +417,7 @@ test('repeated minute-scale socket stalls stay silent while fresh source health 
   expect(recordDelivery.mock.calls.filter(([,status,reason])=>status==='cancelled' && reason==='source_still_live')).toHaveLength(3);
 });
 
-test('an unresponsive source-health read aborts and preserves one genuine-loss notice',async()=>{
+test('an unresponsive source-health read aborts and stays silent',async()=>{
   jest.useFakeTimers();let signal;
   const fallback=global.fetch;
   global.fetch=jest.fn((url,options,...args)=>url.endsWith('/spotter/link-health')
@@ -428,9 +428,9 @@ test('an unresponsive source-health read aborts and preserves one genuine-loss n
   expect(audio.play).not.toHaveBeenCalled();expect(signal.aborted).toBe(false);
   await act(async()=>jest.advanceTimersByTime(1100));
   expect(signal.aborted).toBe(true);
-  expect(audio.play.mock.calls.map(call=>call[0])).toEqual(['unavailable']);
+  expect(audio.play).not.toHaveBeenCalled();
   await act(async()=>jest.advanceTimersByTime(10000));
-  expect(audio.play).toHaveBeenCalledTimes(1);
+  expect(audio.play).not.toHaveBeenCalled();
 });
 
 test('fresh explicit pause from source health cancels the pending loss notice',async()=>{
@@ -451,7 +451,7 @@ test('a healthy source observation expires if transport never recovers and a lat
   const fallback=global.fetch;
   global.fetch=jest.fn(async(url,...args)=>url.endsWith('/spotter/link-health')
     ?{ok:true,json:async()=>++checks===1
-      ?{version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,run_id:'run'}
+      ?{version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'}
       :{version:1,connected:false,state:'WAITING',link_state:'DISCONNECTED',sample_age_s:null}}
     :fallback(url,...args));
   const {result}=renderHook(()=>useSpotter('http://test',audio));
@@ -460,14 +460,17 @@ test('a healthy source observation expires if transport never recovers and a lat
   expect(checks).toBe(1);expect(audio.play).not.toHaveBeenCalled();
   for(let tick=0;tick<31;tick+=1)await act(async()=>jest.advanceTimersByTime(100));
   expect(checks).toBe(2);
-  expect(audio.play.mock.calls.map(call=>call[0])).toEqual(['unavailable']);
+  expect(audio.play).not.toHaveBeenCalled();
 });
 
 test('a fresh source-loss frame after verified transport trouble starts a new source grace period',async()=>{
   jest.useFakeTimers();
+  let checks=0;
   const fallback=global.fetch;
   global.fetch=jest.fn(async(url,...args)=>url.endsWith('/spotter/link-health')
-    ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,run_id:'run'})}
+    ?{ok:true,json:async()=>++checks===1
+      ?{version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'}
+      :{version:1,connected:false,state:'WAITING',link_state:'DISCONNECTED',sample_age_s:null}}
     :fallback(url,...args));
   const {result}=renderHook(()=>useSpotter('http://test',audio));
   await enable(result);send(sockets[0],radioFrame([]));
@@ -477,10 +480,10 @@ test('a fresh source-loss frame after verified transport trouble starts a new so
   for(let tick=0;tick<29;tick+=1){disconnected();await act(async()=>jest.advanceTimersByTime(100));}
   expect(audio.play).not.toHaveBeenCalled();
   for(let tick=0;tick<3;tick+=1){disconnected();await act(async()=>jest.advanceTimersByTime(100));}
-  expect(audio.play.mock.calls.map(call=>call[0])).toEqual(['unavailable']);
+  expect(audio.play).not.toHaveBeenCalled();
 });
 
-test('a sustained loss announces once with the original session and closes the frozen socket once', async () => {
+test('a sustained loss records once with the original session and closes the frozen socket once', async () => {
   jest.useFakeTimers();
   const recordDelivery = jest.fn();
   const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
@@ -489,37 +492,39 @@ test('a sustained loss announces once with the original session and closes the f
   act(() => jest.advanceTimersByTime(3600));
   expect(audio.play).not.toHaveBeenCalled();
   await act(async () => jest.advanceTimersByTime(200));
-  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['unavailable']);
-  expect(recordDelivery).toHaveBeenCalledWith(expect.objectContaining({ run_id: 'run', key: 'unavailable' }), 'started', '');
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(recordDelivery).toHaveBeenCalledWith(expect.objectContaining({ run_id: 'run', key: 'unavailable' }), 'cancelled', 'connection_notice_suppressed');
   act(() => jest.advanceTimersByTime(5000));
   expect(sockets[0].close).toHaveBeenCalledTimes(1);
-  expect(audio.play).toHaveBeenCalledTimes(1);
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(recordDelivery).toHaveBeenCalledTimes(1);
 });
 
-test('a loss notice rearms only after sustained fresh data and stops when the radio recovers', async () => {
+test('silent loss diagnosis rearms only after sustained fresh data', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const recordDelivery=jest.fn();
+  const { result } = renderHook(() => useSpotter('http://test', audio,{recordDelivery}));
   await enable(result);
   send(sockets[0], radioFrame([]));
-  const remainDisconnected = () => {
+  const remainDisconnected = async () => {
     for (let i = 0; i < 38; i += 1) {
       send(sockets[0], frame(null, null, { active: false, radio: { connected: false, events: [] } }));
-      act(() => jest.advanceTimersByTime(100));
+      await act(async () => jest.advanceTimersByTime(100));
     }
   };
-  remainDisconnected();
-  expect(audio.play).toHaveBeenCalledTimes(1);
-  const noticeValid = audio.play.mock.calls[0][2].valid;
+  await remainDisconnected();
+  expect(recordDelivery).toHaveBeenCalledTimes(1);
   send(sockets[0], frame(null, null, { active: false, radio: { connected: true, run_id: 'run', events: [] } }));
-  expect(noticeValid()).toBe(false);
-  remainDisconnected();
-  expect(audio.play).toHaveBeenCalledTimes(1);
+  await remainDisconnected();
+  expect(recordDelivery).toHaveBeenCalledTimes(1);
   for (let i = 0; i < 32; i += 1) {
     send(sockets[0], radioFrame([]));
     act(() => jest.advanceTimersByTime(100));
   }
-  remainDisconnected();
-  expect(audio.play).toHaveBeenCalledTimes(2);
+  await remainDisconnected();
+  expect(recordDelivery).toHaveBeenCalledTimes(2);
+  expect(recordDelivery.mock.calls.every(([,status,reason])=>status==='cancelled' && reason==='connection_notice_suppressed')).toBe(true);
+  expect(audio.play).not.toHaveBeenCalled();
 });
 
 test('inactive telemetry gets a grace period but a connected pit-lane radio needs no loss notice', async () => {
@@ -539,9 +544,9 @@ test('inactive telemetry gets a grace period but a connected pit-lane radio need
   expect(audio.play).not.toHaveBeenCalled();
   for (let i = 0; i < 32; i += 1) {
     send(sockets[0], frame(null, null, { active: false, radio: { connected: false, events: [] } }));
-    act(() => jest.advanceTimersByTime(100));
+    await act(async () => jest.advanceTimersByTime(100));
   }
-  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['unavailable']);
+  expect(audio.play).not.toHaveBeenCalled();
   expect(sockets[0].close).not.toHaveBeenCalled();
 });
 
@@ -563,13 +568,13 @@ test.each(['REPLAY', 'OFF_TRACK'])('explicit %s stays silent and resumes safety 
   expect(result.current.enabled).toBe(true);
   send(sockets[0], frame(2, null, { type: 'ready', current_key: 'left', serial: 2, link_state: 'DRIVING' }));
   expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
-  // A real loss after resuming still invalidates directions and announces once.
+  // A real loss after resuming still invalidates directions silently.
   await act(async () => jest.advanceTimersByTime(3800));
-  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left', 'unavailable']);
+  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
   expect(sockets[0].close).toHaveBeenCalledTimes(1);
 });
 
-test.each([undefined, 'UNKNOWN', 'DISCONNECTED'])('%s cannot suppress a genuine inactive-source warning', async linkState => {
+test.each([undefined, 'UNKNOWN', 'DISCONNECTED'])('%s keeps inactive directions disabled without a voice notice', async linkState => {
   jest.useFakeTimers();
   const { result } = renderHook(() => useSpotter('http://test', audio));
   await enable(result);
@@ -577,9 +582,10 @@ test.each([undefined, 'UNKNOWN', 'DISCONNECTED'])('%s cannot suppress a genuine 
   for (let i = 0; i < 35; i += 1) {
     send(sockets[0], frame(null, null, { active: false, link_state: linkState,
       radio: { connected: false, events: [] } }));
-    act(() => jest.advanceTimersByTime(100));
+    await act(async () => jest.advanceTimersByTime(100));
   }
-  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['unavailable']);
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(result.current.view.active).toBe(false);
 });
 
 test('a delayed packet invalidates old warnings without forcing a reconnect', async () => {

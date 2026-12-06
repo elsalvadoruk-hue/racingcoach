@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Optional
 import numpy as np
+from coaching_evidence import compatible_pedal_metrics
 from telemetry_types import LapSegment
 from analysis_models import AnalyzeRequest, SessionMode, session_policy
 
@@ -556,17 +557,17 @@ class ExternalAnalysis:
             consensus = corner.get("reference_consensus", {}) or {}
             if float(consensus.get("loss_agreement_ratio") or 0.0) < 0.60:
                 continue
-            target = corner.get("target") or {}
-            reference = corner.get("reference") or {}
+            target,reference=compatible_pedal_metrics(corner.get("target") or {},corner.get("reference") or {})
             correction_excess = int(target.get("steering_corrections") or 0) - int(reference.get("steering_corrections") or 0)
-            relift_excess = int(target.get("throttle_relifts") or 0) - int(reference.get("throttle_relifts") or 0)
+            relifts = (target.get("throttle_relifts"),reference.get("throttle_relifts"))
+            relift_excess = int(relifts[0])-int(relifts[1]) if all(v is not None for v in relifts) else None
             yaw_target = target.get("avg_abs_yaw_rate")
             yaw_reference = reference.get("avg_abs_yaw_rate")
             yaw_excess = (
                 yaw_target is not None and yaw_reference is not None
                 and float(yaw_target) > float(yaw_reference) * 1.08
             )
-            if correction_excess >= 1 or relift_excess >= 1 or yaw_excess:
+            if correction_excess >= 1 or relift_excess is not None and relift_excess >= 1 or yaw_excess:
                 risks.append(
                     {
                         "corner": corner.get("label"),
@@ -729,8 +730,7 @@ class ExternalAnalysis:
             agreement = float(consensus.get("loss_agreement_ratio") or 0.0)
             if delta < 0.03 or agreement < 0.60:
                 continue
-            target = corner.get("target") or {}
-            reference = corner.get("reference") or {}
+            target,reference=compatible_pedal_metrics(corner.get("target") or {},corner.get("reference") or {})
             steer_excess = (target.get("avg_abs_steer_deg") or 0.0) - (reference.get("avg_abs_steer_deg") or 0.0)
             target_eff = target.get("steering_efficiency")
             reference_eff = reference.get("steering_efficiency")
@@ -738,8 +738,8 @@ class ExternalAnalysis:
                 target.get("full_throttle_pct"), reference.get("full_throttle_pct"), self.track_length_m
             )
             min_speed_deficit = (reference.get("min_speed_kph") or 0.0) - (target.get("min_speed_kph") or 0.0)
-            target_relifts = int(target.get("throttle_relifts") or 0)
-            ref_relifts = int(reference.get("throttle_relifts") or 0)
+            relifts = (target.get("throttle_relifts"),reference.get("throttle_relifts"))
+            more_relifts = all(v is not None for v in relifts) and int(relifts[0])>int(relifts[1])
             target_corr = int(target.get("steering_corrections") or 0)
             ref_corr = int(reference.get("steering_corrections") or 0)
 
@@ -759,10 +759,10 @@ class ExternalAnalysis:
             traction_deficit = (
                 full_throttle_delay is not None
                 and full_throttle_delay >= 8.0
-                and (corner.get("issue_type") == "EXIT" or target_relifts > ref_relifts)
+                and (corner.get("issue_type") == "EXIT" or more_relifts)
             )
             unstable_rotation = target_corr > ref_corr and (
-                target_relifts > ref_relifts
+                more_relifts
                 or (
                     target.get("avg_abs_yaw_rate") is not None
                     and reference.get("avg_abs_yaw_rate") is not None

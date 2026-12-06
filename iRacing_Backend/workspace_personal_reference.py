@@ -33,7 +33,7 @@ def _game(telemetry):
 
 
 # Raise when what is stored per lap changes, so older index rows are read again.
-INDEX_VERSION = {'IRACING': '', 'LMU': 'lmu-model-1'}
+INDEX_VERSION = {'IRACING': '', 'LMU': 'lmu-clock-prefix-2'}
 
 
 def _conditions(telemetry, lap):
@@ -132,11 +132,16 @@ def select_personal_reference(services, telemetry, target_lap=None):
             other = services.get_repository().load(path)
             if identity(other.metadata) == key:
                 index_telemetry(other, index)
+                indexed.add(str(path.resolve()))
         except (OSError, ValueError, KeyError):
             continue
     for candidate in index.candidates(game, key):
         resolved = resolve(candidate['filename'])
         if resolved is None or Path(resolved).resolve() != Path(candidate['path']).resolve():
+            continue
+        if game == 'LMU' and str(Path(candidate['path']).resolve()) not in indexed:
+            # An older parser's eligible row cannot survive a failed re-read
+            # under the current native-clock validation contract.
             continue
         match = _compatibility(game, current, candidate['conditions'], Path(candidate['path']).resolve() == telemetry.path.resolve())
         if match['compatible']:

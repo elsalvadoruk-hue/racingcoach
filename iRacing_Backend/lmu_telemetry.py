@@ -6,7 +6,7 @@ Bounded laps are diagnostics, not claims about the game's lap validity.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -50,6 +50,10 @@ class LmuTelemetryUnavailable(RuntimeError):
 
 class LmuTelemetryFormatError(ValueError):
     """The file does not have a readable native LMU schema."""
+
+
+class LmuTelemetryClockError(LmuTelemetryFormatError):
+    """Declared native samples cannot share their original frequency axis."""
 
 
 @dataclass(frozen=True)
@@ -224,6 +228,10 @@ class LmuTelemetryReader:
         columns = {col.casefold() for col in tables[table]}
         if "value" not in columns or "ts" in columns:
             raise LmuTelemetryFormatError(f"일반 채널 형식이 아닙니다: {name}")
+        count, first, last = connection.execute(
+            f"SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM {_quote(table)}").fetchone()
+        if count and (first != 0 or last != count-1):
+            raise LmuTelemetryClockError(f"채널 샘플의 원본 행 순서가 끊겨 시간 축을 확인할 수 없습니다: {name}")
         rows = connection.execute(f"SELECT value FROM {_quote(table)} ORDER BY rowid").fetchall()
         return np.asarray([_number(row[0]) for row in rows], dtype=float)
 
@@ -260,6 +268,42 @@ class LmuTelemetryReader:
     def read_events(self, name: str):
         with self._connection() as connection:
             return self._events(connection, self._tables(connection), name)
+
+    @staticmethod
+    def verified_clock_prefix(gps, frequency_hz):
+        """Retain the original uniform prefix, stopping at the first bad tick.
+
+        Later samples never rejoin, even if the clock returns to its old phase.
+        This does not sort, adjust, bridge, or resample the native GPS channel.
+        """
+        prefix = 0
+        ordered = bool(len(gps) >= 2 and np.all(np.isfinite(gps)) and np.all(np.diff(gps) > 0))
+        storage_end = None
+        if len(gps) and np.isfinite(gps[0]) and math.isfinite(frequency_hz) and frequency_hz > 0:
+            expected = gps[0] + np.arange(len(gps)) / frequency_hz
+            storage_end = float(expected[-1])
+            good = np.isfinite(gps) & np.isclose(gps, expected, rtol=0, atol=1e-5)
+            good[1:] &= np.diff(gps) > 0
+            failed = np.flatnonzero(~good)
+            prefix = int(failed[0]) if len(failed) else len(gps)
+        return dict(status=('VERIFIED' if prefix == len(gps) and prefix >= 2 else
+                            'VERIFIED_PREFIX' if prefix >= 2 and ordered else 'UNVERIFIED'),
+                    native_samples=len(gps), verified_samples=prefix,
+                    first_unverified_index=prefix if prefix < len(gps) else None,
+                    start_s=float(gps[0]) if prefix else None,
+                    verified_end_s=float(gps[prefix-1]) if prefix else None,
+                    whole_clock_ordered=ordered,
+                    nominal_storage_end_s=storage_end,
+                    frequency_hz=frequency_hz)
+
+    @classmethod
+    def require_clock_span(cls, gps, frequency_hz, laps):
+        proof = cls.verified_clock_prefix(gps, frequency_hz)
+        if (proof['status'] == 'UNVERIFIED' or proof['verified_samples'] < 2 or any(
+                lap.start_time_s < proof['start_s']-1e-5 or
+                lap.end_time_s > proof['verified_end_s']+1e-5 for lap in laps)):
+            raise LmuTelemetryFormatError("GPS Time의 연속 시간 축을 선택한 랩 전체에서 확인할 수 없습니다.")
+        return proof
 
     @staticmethod
     def _laps(lap_events, lap_times, pits, distance, axis, *,
@@ -350,11 +394,13 @@ class LmuTelemetryReader:
         events = tuple(name for name, cols in tables.items()
                        if {"ts", "value"}.issubset({col.casefold() for col in cols}))
         distance, axis = np.asarray([], dtype=float), None
+        clock_proof = None
         by_name = {spec.name.casefold(): spec for spec in specs}
         dist_spec, gps_spec = by_name.get("lap dist"), by_name.get("gps time")
         if dist_spec and gps_spec and dist_spec.unit == "m" and gps_spec.unit == "s":
             distance = self._channel(connection, tables, dist_spec.name)
             gps = self._channel(connection, tables, gps_spec.name)
+            clock_proof = self.verified_clock_prefix(gps, gps_spec.frequency_hz)
             if len(gps) and math.isfinite(gps[0]) and len(distance) >= 2:
                 axis = gps[0] + np.arange(len(distance)) / dist_spec.frequency_hz
         laps = self._laps(self._events(connection, tables, "Lap"),
@@ -364,6 +410,13 @@ class LmuTelemetryReader:
                           sectors=(self._events(connection, tables, "Current Sector")
                                    if metadata.get('session_type', '').strip().casefold() == 'race'
                                    else None))
+        if clock_proof and clock_proof['status'] != 'VERIFIED':
+            # A reset/duplicate/nonfinite tail can also make later event
+            # timestamps ambiguous. Only finite, globally ordered sources
+            # qualify for recovery of their original uniform prefix.
+            end = clock_proof['verified_end_s'] if clock_proof['status'] == 'VERIFIED_PREFIX' else None
+            laps = tuple(replace(lap, status='SOURCE_CLOCK_UNVERIFIED')
+                         if end is None or lap.end_time_s > end+1e-5 else lap for lap in laps)
         return LmuTelemetrySummary(self.path, metadata, specs, events, counts, laps)
 
     @staticmethod
@@ -405,18 +458,18 @@ class LmuTelemetryReader:
             if len(matches) != 1:
                 raise LmuTelemetryFormatError("분석할 랩을 하나로 확인할 수 없습니다.")
             lap = matches[0]
+            if lap.status == 'SOURCE_CLOCK_UNVERIFIED':
+                raise LmuTelemetryFormatError("GPS Time의 연속 시간 축을 선택한 랩 전체에서 확인할 수 없습니다.")
             if lap.status != "VALIDITY_UNKNOWN" or lap.distance_m is None:
                 raise LmuTelemetryFormatError("시간과 거리 진단을 통과한 기록 랩만 분석할 수 있습니다.")
             specs = {spec.name.casefold(): spec for spec in summary.channels}
             gps_spec, distance_spec = specs["gps time"], specs["lap dist"]
             gps = self._channel(connection, tables, gps_spec.name)
-            if (len(gps) < 2 or not np.all(np.isfinite(gps)) or np.any(np.diff(gps) <= 0) or
-                    not np.allclose(gps, gps[0] + np.arange(len(gps)) / gps_spec.frequency_hz,
-                                    rtol=0, atol=1e-5)):
-                raise LmuTelemetryFormatError("GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다.")
+            proof = self.require_clock_span(gps, gps_spec.frequency_hz, (lap,))
             distance = self._channel(connection, tables, distance_spec.name)
             times = gps[0] + np.arange(len(distance)) / distance_spec.frequency_hz
-            if times[-1] > gps[-1] + 1 / distance_spec.frequency_hz:
+            clock_end = gps[-1] if proof['status'] == 'VERIFIED' else proof['nominal_storage_end_s']
+            if times[-1] > clock_end + 1 / distance_spec.frequency_hz:
                 raise LmuTelemetryFormatError("거리 채널이 GPS Time 기록 범위를 벗어납니다.")
             times, distance = self._lap_axis(lap, distance, times)
             required = {name.casefold() for name in SOURCE_CHANNELS}
@@ -424,7 +477,7 @@ class LmuTelemetryReader:
                       for spec in summary.channels if spec.name.casefold() in required}
             from lmu_control_channels import with_gear_events
             normalized = normalize_lap(summary.metadata, lap, specs, values, gps[0], times, distance)
-            return with_gear_events(normalized, self._events(connection, tables, 'Gear'), gps)
+            return with_gear_events(normalized, self._events(connection, tables, 'Gear'), gps[:proof['verified_samples']])
 
     def compare_laps(self, reference_lap: int, target_lap: int,
                      points: int = 101, sector_length_m: int = 500) -> LmuLapComparison:
@@ -444,6 +497,8 @@ class LmuTelemetryReader:
             if reference_lap not in by_number or target_lap not in by_number:
                 raise LmuTelemetryFormatError("비교할 랩을 찾을 수 없습니다.")
             reference, target = by_number[reference_lap], by_number[target_lap]
+            if any(lap.status == 'SOURCE_CLOCK_UNVERIFIED' for lap in (reference, target)):
+                raise LmuTelemetryFormatError("GPS Time의 연속 시간 축을 선택한 랩 전체에서 확인할 수 없습니다.")
             if any(lap.status != "VALIDITY_UNKNOWN" or lap.distance_m is None
                    for lap in (reference, target)):
                 raise LmuTelemetryFormatError("시간과 거리 진단을 통과한 기록 랩만 수동 비교할 수 있습니다. 피트·미완성 랩은 제외합니다.")
@@ -451,12 +506,10 @@ class LmuTelemetryReader:
             gps_spec, dist_spec = specs["gps time"], specs["lap dist"]
             gps = self._channel(connection, tables, gps_spec.name)
             distance = self._channel(connection, tables, dist_spec.name)
-            expected = gps[0] + np.arange(len(gps)) / gps_spec.frequency_hz
-            if (not np.all(np.isfinite(gps)) or np.any(np.diff(gps) <= 0) or
-                    not np.allclose(gps, expected, rtol=0, atol=1e-5)):
-                raise LmuTelemetryFormatError("GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다.")
+            proof = self.require_clock_span(gps, gps_spec.frequency_hz, (reference, target))
             distance_axis = gps[0] + np.arange(len(distance)) / dist_spec.frequency_hz
-            if distance_axis[-1] > gps[-1] + 1 / dist_spec.frequency_hz:
+            clock_end = gps[-1] if proof['status'] == 'VERIFIED' else proof['nominal_storage_end_s']
+            if distance_axis[-1] > clock_end + 1 / dist_spec.frequency_hz:
                 raise LmuTelemetryFormatError("거리 채널이 GPS Time 기록 범위를 벗어납니다.")
             axes = [self._lap_axis(lap, distance, distance_axis) for lap in (reference, target)]
             traces = {}

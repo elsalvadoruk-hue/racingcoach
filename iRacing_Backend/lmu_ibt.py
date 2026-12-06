@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 
@@ -26,7 +27,7 @@ from analysis_numeric import file_signature
 from ibt_reader import IBTReader
 from lmu_irsdk import stable_id
 from lmu_lap_verdicts import game_verdict
-from lmu_telemetry import LmuTelemetryFormatError, LmuTelemetryReader
+from lmu_telemetry import LmuTelemetryClockError, LmuTelemetryFormatError, LmuTelemetryReader
 from telemetry_types import LapSegment, ParsedTelemetry
 
 TICK_RATE = 60
@@ -75,6 +76,7 @@ class LmuIbtReader:
             tables = reader._tables(connection)
             summary = reader._summary(connection, tables)
             specs = {spec.name.casefold(): spec for spec in summary.channels}
+            clock_limited = False
 
             def native(name):
                 spec = specs.get(name.casefold())
@@ -82,9 +84,17 @@ class LmuIbtReader:
                     return None
                 try:
                     values = reader._channel(connection, tables, spec.name)
+                except LmuTelemetryClockError:
+                    raise  # A declared bad clock is not an absent optional channel.
                 except LmuTelemetryFormatError:
                     return None  # per-wheel tables etc.
-                return start + np.arange(len(values)) / spec.frequency_hz, values
+                axis = start + np.arange(len(values)) / spec.frequency_hz
+                if clock_limited:
+                    # Never let values beyond the unverified clock boundary
+                    # participate in interpolation or distance unwrapping.
+                    keep = axis <= end
+                    axis, values = axis[keep], values[keep]
+                return axis, values
 
             def events(name):
                 try:
@@ -93,21 +103,28 @@ class LmuIbtReader:
                     return None
 
             gps = reader._channel(connection, tables, specs['gps time'].name) if 'gps time' in specs else None
-            if gps is None or len(gps) < 2 or not np.isfinite(gps[0]) or not np.isfinite(gps[-1]):
+            if gps is None or len(gps) < 2 or not np.isfinite(gps[0]):
                 raise LmuTelemetryFormatError('GPS Time이 없는 LMU 기록은 분석할 수 없습니다.')
             gps_spec = specs['gps time']
             if gps_spec.unit != 's':
                 raise LmuTelemetryFormatError('GPS Time의 초 단위를 확인할 수 없는 LMU 기록입니다.')
+            proof = reader.verified_clock_prefix(gps, gps_spec.frequency_hz)
+            clock_verified = proof['status'] == 'VERIFIED'
             start, end = float(gps[0]), float(gps[-1])
+            if not clock_verified and summary.laps:
+                verified_laps = tuple(lap for lap in summary.laps
+                    if lap.status != 'SOURCE_CLOCK_UNVERIFIED' and proof['verified_end_s'] is not None
+                    and lap.end_time_s <= proof['verified_end_s']+1e-5)
+                if not any(lap.status == 'VALIDITY_UNKNOWN' for lap in verified_laps):
+                    raise LmuTelemetryFormatError('GPS Time의 연속 시간 축을 확인한 완주 랩이 없습니다.')
+                summary = replace(summary, laps=verified_laps)
+                end = proof['verified_end_s']
+                clock_limited = True
             duration = end - start
             if not math.isfinite(duration) or duration <= 0:
                 raise LmuTelemetryFormatError('GPS Time의 시작·끝 시각이 올바르지 않습니다.')
             if duration > (10_000_000 - 1) / TICK_RATE:
                 raise LmuTelemetryFormatError('LMU 시간 범위가 너무 커 분석 시간 축을 안전하게 만들 수 없습니다.')
-            clock_verified = bool(np.all(np.isfinite(gps)) and np.all(np.diff(gps) > 0)
-                and np.allclose(gps, start + np.arange(len(gps)) / gps_spec.frequency_hz, rtol=0, atol=1e-5))
-            if not clock_verified and summary.laps:
-                raise LmuTelemetryFormatError('GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다.')
             sample_count = int(duration * TICK_RATE) + 1
             time = start + np.arange(sample_count) / TICK_RATE
             sources = {name: native(name) for name in (
@@ -212,7 +229,12 @@ class LmuIbtReader:
                         official_track_id=official_track_id(metadata_in.get('track_name'), layout))
         # Clock-only/partial sources can still supply history diagnostics. They
         # do not acquire valid comparison laps through uniform resampling.
-        metadata['analysis_clock_status'] = 'VERIFIED' if clock_verified else 'UNVERIFIED'
+        metadata['analysis_clock_status'] = 'VERIFIED_PREFIX' if clock_limited else 'VERIFIED' if clock_verified else 'UNVERIFIED'
+        if clock_limited:
+            metadata['analysis_clock_scope'] = dict(proof,
+                excluded_tail_samples=len(gps)-proof['verified_samples'],
+                original_last_s=float(gps[-1]) if np.isfinite(gps[-1]) else None,
+                policy='ORIGINAL_UNIFORM_PREFIX_ONLY_NO_REPAIR')
         from lmu_personal_reference import recording_conditions
         metadata['lmu_lap_conditions'] = recording_conditions(reader, summary)
         # The report must not mistake the 60 Hz interpolation grid for native

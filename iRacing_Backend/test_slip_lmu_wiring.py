@@ -47,7 +47,10 @@ class LmuWiringTests(unittest.TestCase):
         self.assertIsNone(report['failure']);self.assertEqual(report['processed_windows'],2)
         self.assertTrue(report['passes']);self.assertEqual({r['source'] for r in report['passes']},{'LMU_PYTHON'})
         self.assertTrue(all(not any(r['checks'].values()) for r in report['passes']))
-        self.assertIsNone(service.slip_shadow.question_context()['slip_question'])
+        question = service.slip_shadow.question_context()['slip_question']
+        self.assertEqual(question['source'], 'LMU_PYTHON')
+        self.assertEqual(question['source_basis'], 'lmu_sdk_body_beta_v1')
+        self.assertFalse(any(question['checks'].values()))
         self.assertFalse(report['live_enabled']);self.assertFalse(report['learning_eligible'])
         self.assertIsNone(service.slip_live.run_id)
         self.assertIs(service._slip_producer,service.slip_lmu)

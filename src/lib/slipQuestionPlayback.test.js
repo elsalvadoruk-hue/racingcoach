@@ -8,6 +8,25 @@ const source = () => ({ connected: true, snapshot: { run_id: 'run', lap_number: 
     observed_at: 1000, corner_in_progress: false }, packet: { state: 'completed', validity: 'PROVISIONAL', run_id: 'run', generation: 2,
     lap: 7, corner_id: 'C2', completed_at: 995 } });
 
+test('LMU answers retain all source boundaries and cancel on a game switch', () => {
+  const current = source(); current.scope.game = 'lmu';
+  Object.assign(current.packet,{game:'lmu',source:'LMU_PYTHON',source_basis:'lmu_sdk_body_beta_v1',method:'body_beta_v1'});
+  const guard = createSlipQuestionPlayback({...target(),game:'lmu'}, () => current, () => 1000000);
+  expect(guard.valid()).toBe(true);
+  current.scope.game = 'iracing';
+  expect(guard.whilePlaying()).toBe(false);
+  current.scope.game = 'lmu';
+  expect(guard.whilePlaying()).toBe(false);
+});
+
+test('LMU cannot play a packet with another game or a missing SDK basis', () => {
+  for (const extra of [{game:'iracing'}, {source:'IRACING_LIVE'}, {source_basis:null}, {method:'body_rear_v1'}]) {
+    const current=source(); current.scope.game='lmu';
+    Object.assign(current.packet,{game:'lmu',source:'LMU_PYTHON',source_basis:'lmu_sdk_body_beta_v1',method:'body_beta_v1'},extra);
+    expect(createSlipQuestionPlayback({...target(),game:'lmu'},()=>current,()=>1000000).valid()).toBe(false);
+  }
+});
+
 test('start deadline does not truncate an already playing four-second clip', () => {
   let now = 1000; const current = source(), guard = createSlipQuestionPlayback(target(), () => current, () => now * 1000);
   expect(guard.valid()).toBe(true);

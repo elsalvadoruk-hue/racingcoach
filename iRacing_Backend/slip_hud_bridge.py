@@ -12,7 +12,7 @@ from time import monotonic
 from slip_delivery import SlipDeliveryReplay
 from slip_events import build_exit_feedback, build_feedback, clean_exit_observation
 from slip_history import clean_pass, finite, digest
-from slip_practical import build_practical_feedback, build_practical_exit_feedback, clean_practical_presentation
+from slip_practical import build_practical_feedback, build_practical_exit_feedback, clean_practical_presentation, practical_source_allowed
 
 
 class PracticalSlipDelivery:
@@ -210,6 +210,7 @@ class SlipHudBridge:
         self.last_invalidated = None
         self.last_offer_reason = 'LIVE_VALIDATION_REQUIRED'
         self.source_generation = None
+        self.source_game = None
 
     @property
     def live_enabled(self):
@@ -259,13 +260,19 @@ class SlipHudBridge:
         # Raw flags may veto an observation, never manufacture positive safety.
         if not self.practical and snapshot.get('session_flags') != 0:
             context['no_flags'] = False
-        if self.practical and (view.get('identity') or {}).get('game') not in (None, 'iracing'):
+        if self.practical and (view.get('identity') or {}).get('game') not in (None, 'iracing', 'lmu'):
             context['enabled'] = False
         return context
 
     def sync(self, view, preferences):
         now = self.clock()
         run_id = view.get('run_id')
+        game = (view.get('identity') or {}).get('game')
+        game = 'iracing' if game is None else game
+        if (self.practical and run_id == self.run_id and self.source_game is not None
+                and game != self.source_game):
+            self.blocked_run = run_id
+            self.reset()
         generation = view.get('_slip_generation')
         valid_generation = type(generation) is int and 0 <= generation <= 2**31-1
         if (self.practical and run_id == self.run_id and self.source_generation is not None
@@ -277,6 +284,7 @@ class SlipHudBridge:
             self.run_id = run_id
         if valid_generation:
             self.source_generation = max(self.source_generation or 0, generation) if run_id == self.run_id else generation
+        self.source_game = game
         self.preferences = {key: (preferences or {}).get(key) is True for key in ('card', 'border')}
         self.view = {key: deepcopy(view.get(key)) for key in
                      ('run_id', 'connected', '_observed_at', '_slip_safety', 'snapshot', 'identity',
@@ -297,7 +305,7 @@ class SlipHudBridge:
         return dict(schema_version=2 if self.practical else 1, epoch=self.epoch, sequence=self.sequence,
                     run_id=self.run_id, live_enabled=self.live_enabled,
                     capability='estimated_observation' if self.practical else 'validated_comparison',
-                    active=frame)
+                    active=frame, **({'game': 'lmu'} if self.practical and game == 'lmu' else {}))
 
     def _invalidate_publication(self, view):
         value = view.get('_slip_invalidated')
@@ -370,9 +378,12 @@ class SlipHudBridge:
                 or not isinstance(history, (list, tuple)) or len(history) > 1800):
             self.last_offer_reason = 'INVALID_PUBLICATION'; return
         valid = [row for row in rows if isinstance(row, dict)
-                 and row.get('source') == 'IRACING_LIVE' and row.get('lap') == self.context.get('lap')
+                 and row.get('game') == self.source_game and practical_source_allowed(row)
+                 and row.get('lap') == self.context.get('lap')
                  and isinstance(row.get('practical'), dict)
                  and row['practical'].get('run_hash') == digest(self.run_id)]
+        if rows and not valid:
+            self.last_offer_reason = 'SOURCE_PAIR_MISMATCH'
         valid.sort(key=lambda row: finite((row.get('metrics') or {}).get('peak_deg'))
                    if isinstance(row.get('metrics'), dict) and finite(row['metrics'].get('peak_deg')) is not None
                    else -180., reverse=True)
@@ -432,9 +443,10 @@ class SlipHudBridge:
     def status(self):
         if self.practical:
             supported = (self.view or {}).get('identity') or {}
-            supported = supported.get('game') in (None, 'iracing')
+            game = supported.get('game')
+            supported = game in (None, 'iracing', 'lmu')
             return dict(live_enabled=True, capability='estimated_observation', physical_validation=False,
-                        supported_source='IRACING_LIVE', source_supported=supported,
+                        supported_source='LMU_PYTHON' if game == 'lmu' else 'IRACING_LIVE', source_supported=supported,
                         learning_eligible=False, epoch=self.epoch,
                         active_count=int(self.practical_delivery.active is not None),
                         pending_count=len(self.practical_delivery.pending),

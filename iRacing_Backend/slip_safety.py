@@ -217,6 +217,14 @@ class SlipSafety:
                 self.corner_exit_at = None
             speed, brake, throttle, steer = (finite(sample.get(key)) for key in
                                            ('speed_mps', 'brake', 'throttle', 'steering_rad'))
+            steer_basis = 'angle'
+            steer_limit, steer_rate = .12, .25
+            if game == 'lmu' and steer is None:
+                # Existing LMU speech policy supports lock ratio when the SDK
+                # supplies no wheel range. Do not invent a steering angle.
+                steer = finite(sample.get('steering_lock_ratio'))
+                steer_basis = 'lock_ratio'
+                steer_limit, steer_rate = .034, .25 * (.034 / .12)
             # Match the measured-pedal contract: float32 endpoint rounding is
             # not an abrupt input. The source sample itself remains unchanged.
             if brake is not None and -PEDAL_FLOAT32_EPS <= brake <= 1+PEDAL_FLOAT32_EPS:
@@ -224,13 +232,14 @@ class SlipSafety:
             if throttle is not None and -PEDAL_FLOAT32_EPS <= throttle <= 1+PEDAL_FLOAT32_EPS:
                 throttle = min(1.,max(0.,throttle))
             inputs = (fresh and speed is not None and speed >= 15 and brake is not None and 0 <= brake < .05
-                      and throttle is not None and 0 <= throttle <= 1 and steer is not None and abs(steer) < .12
+                      and throttle is not None and 0 <= throttle <= 1 and steer is not None and abs(steer) < steer_limit
                       and sample.get('on_track') is True and sample.get('on_pit_road') is False
                       and sample.get('is_replay') is False)
             if inputs and continuous:
                 dt = session-previous['session']
-                inputs = all(previous[key] is not None and abs(value-previous[key])/dt <= limit
-                             for key,value,limit in (('brake',brake,.5),('throttle',throttle,.8),('steer',steer,.25)))
+                inputs = (previous.get('steer_basis', 'angle') == steer_basis
+                          and all(previous[key] is not None and abs(value-previous[key])/dt <= limit
+                             for key,value,limit in (('brake',brake,.5),('throttle',throttle,.8),('steer',steer,steer_rate))))
             if inputs:
                 if self.quiet_since is None:
                     self.quiet_since = at
@@ -265,7 +274,7 @@ class SlipSafety:
                 practical_no_overlap=sample.get('car_left_right') == 1
                     if type(sample.get('car_left_right')) is int else None)
             self.previous = dict(at=at,session=session,lap=lap,outside=outside,brake=brake,throttle=throttle,
-                                 steer=steer) if fresh else None
+                                 steer=steer,steer_basis=steer_basis) if fresh else None
 
     def observe_reference(self, view, *, game, now=None):
         """Accept only the existing server-enriched card-window observation.

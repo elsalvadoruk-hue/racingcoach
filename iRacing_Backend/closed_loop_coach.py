@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Optional
 import numpy as np
+from coaching_evidence import compatible_pedal_metrics
 from analysis_models import AnalyzeRequest, PitRule, SessionMode
 from analysis_numeric import parse_number, pct_distance, round_or_none
 from setup_evidence import PERSONALIZATION_SETTING_META, setup_learning_eligibility
@@ -264,6 +265,7 @@ EVENT_LABELS = {'brake_start': '제동 시작', 'brake_release': '브레이크 �
 
 def first_deviation(corner, track_length_m):
     target, reference = corner.get('target') or {}, corner.get('reference') or {}
+    target,reference=compatible_pedal_metrics(target,reference)
     differences = []
     for event, phase in EVENT_PHASES.items():
         positions = [metrics.get(event + '_pct') for metrics in (target, reference)]
@@ -305,6 +307,7 @@ def deviation_text(item):
 def detailed_corner_diagnosis(corner: dict[str, Any], track_length_m: float, source: str) -> dict[str, Any]:
     target = corner.get("target") or {}
     reference = corner.get("reference") or {}
+    target,reference=compatible_pedal_metrics(target,reference)
     delta_s = float(corner.get("delta_s") or 0.0)
     full_throttle_m = pct_distance(target.get("full_throttle_pct"), reference.get("full_throttle_pct"), track_length_m)
     brake_start_m = pct_distance(target.get("brake_start_pct"), reference.get("brake_start_pct"), track_length_m)
@@ -351,7 +354,9 @@ def detailed_corner_diagnosis(corner: dict[str, Any], track_length_m: float, sou
         cause = "ROTATION_DEFICIT"
         action = "추가 조향으로 버티지 말고 브레이크 릴리즈와 진입 속도를 조정해 같은 회전을 더 적은 조향으로 만드십시오."
         success = ["평균 조향량 2° 이상 감소", "최저속도 유지 또는 증가", "조향 대비 회전량 증가"]
-    elif str(corner.get("issue_type") or "") == "MID_CORNER":
+    elif (str(corner.get("issue_type") or "") == "MID_CORNER"
+          and target.get('driver_input_comparable') is not False
+          and reference.get('driver_input_comparable') is not False):
         cause = "EXCESS_COASTING"
         action = "미드코너에서 입력 공백을 줄이고 최저속도를 유지하는 데 집중하십시오."
         success = ["최저속도 +1 km/h 이상", "코스팅 감소", "탈출 스로틀 지연 없음"]

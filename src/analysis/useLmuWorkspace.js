@@ -6,8 +6,10 @@ import { isSelectableRecording } from '../lib/recordingFiles';
 
 const unavailable = error => [400, 404, 409, 422].includes(error.status);
 export const LMU_RECORDING_POLL_MS = 5000;
+const LMU_SESSION_RETRY_MS = 60000;
 const fileVersion = file => JSON.stringify([file.file_signature, file.status, file.analyzable,
-  file.selectable, file.detected_laps, file.complete_laps, file.valid_laps, file.measurement_laps]);
+  file.selectable, file.detected_laps, file.complete_laps, file.valid_laps, file.measurement_laps,
+  file.metadata_pending, file.retryable]);
 const versions = files => new Map(files.map(file => [file.name, fileVersion(file)]));
 
 export function useLmuWorkspace() {
@@ -16,12 +18,13 @@ export function useLmuWorkspace() {
   const [initializationAttempt, setInitializationAttempt] = useState(0);
   const { view: analysisProgress, begin: beginProgress, end: endProgress } = useAnalysisProgress();
   const retryInitialization = useCallback(() => {
+    automatic.current.failed.clear();
     setError(''); setInitialLoading(true); setInitializationAttempt(value => value + 1);
   }, []);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const [selectedFile, setSelectedFile] = useState('');
-  const automatic = useRef({ controller: null, catalog: null, handled: new Map(), paused: 0, manualBaselinePending: false });
+  const automatic = useRef({ controller: null, catalog: null, handled: new Map(), failed: new Map(), paused: 0, manualBaselinePending: false });
   useEffect(() => {
     const state = automatic.current;
     let disposed = false, timer, first = true;
@@ -41,6 +44,7 @@ export function useLmuWorkspace() {
         const files = catalog.files || [];
         const previous = state.catalog || new Map();
         state.catalog = versions(files);
+        for (const name of state.failed.keys()) if (!state.catalog.has(name)) state.failed.delete(name);
         if (state.manualBaselinePending) {
           state.handled = new Map(state.catalog); state.manualBaselinePending = false;
           return;
@@ -60,6 +64,13 @@ export function useLmuWorkspace() {
             || previous.get(file.name) !== fileVersion(file))) continue;
           const filename = file.name;
           if (file.auto_load === false && filename !== saved?.filename) continue;
+          const version = fileVersion(file);
+          const failed = state.failed.get(filename);
+          if (failed?.version === version && Date.now() < failed.retryAt) {
+            lastError = failed.error;
+            continue;
+          }
+          state.failed.delete(filename);
           let session;
           try {
             if (initial && filename === saved?.filename) {
@@ -80,6 +91,12 @@ export function useLmuWorkspace() {
             }
           } catch (error) {
             if (controller.signal.aborted || !unavailable(error)) throw error;
+            // Reopening an unchanged rejected recording every catalog poll
+            // repeats analysis and progress jobs throughout a drive. Keep 409
+            // retries prompt; other availability errors get a bounded delay.
+            if (error.status !== 409) state.failed.set(filename, {
+              version, error, retryAt: Date.now() + LMU_SESSION_RETRY_MS,
+            });
             lastError = error;
             continue;
           }

@@ -12,12 +12,14 @@ import re
 
 import numpy as np
 from driver_style_extended import AXES as EXTENDED_AXES,empty_axes,measure_extended,validate_extended
+from pedal_intent import telemetry_pedal
 
 
-INPUT_CALCULATION_VERSION = 'driver-inputs-v2'
+INPUT_CALCULATION_VERSION = 'driver-inputs-v3'
 CALCULATION_VERSION = INPUT_CALCULATION_VERSION
 DRIVER_INPUT_CHANNELS = frozenset({'SessionTime','SessionNum','IsReplayPlaying','Speed','IsOnTrack',
-                                 'OnPitRoad','Brake','Throttle','SteeringWheelAngle','Gear','RPM'})
+                                 'OnPitRoad','Brake','Throttle','BrakeRaw','ThrottleRaw',
+                                 'SteeringWheelAngle','Gear','RPM'})
 
 
 def _axis(kind):
@@ -134,12 +136,19 @@ def measure_inputs(telemetry, start, end, *, measurable, replay_status, game):
     if brake is None: reasons.add('BRAKE_INPUT_UNAVAILABLE')
     if steer is None: reasons.add('STEERING_INPUT_UNAVAILABLE')
     if throttle is None: reasons.add('THROTTLE_INPUT_UNAVAILABLE')
+    pedals={}
+    if game=='iracing':
+        headers=getattr(telemetry,'variables',{}) or {}
+        for name in ('Brake','Throttle'):
+            if (name+'Raw' in channels or name+'Raw' in headers) and _array(channels,name,count) is not None:
+                pedals[name]=telemetry_pedal(telemetry,start,end,name.lower())
+                reasons.update(pedals[name]['reason_codes'])
     if brake is not None and steer is not None:
         axis = result['brake_steer']
         native_rate = hz(('Speed', 'Brake', 'SteeringWheelAngle'))
         if native_rate:
             axis.update(sampling_hz=native_rate, timing_uncertainty_s=round(2. / native_rate, 6))
-            brake, steer = brake[start:end + 1], np.abs(steer[start:end + 1])
+            brake, steer = pedals.get('Brake',{}).get('values',brake[start:end + 1]), np.abs(steer[start:end + 1])
             threshold = .05  # radians of wheel angle, not a geographic corner
             if game == 'lmu':
                 half_range = sampling.get('steering_half_range_rad')
@@ -152,6 +161,7 @@ def measure_inputs(telemetry, start, end, *, measurable, replay_status, game):
                     reasons.add('STEERING_NORMALIZED_LOCK')
             if native_rate:
                 valid = eligible & np.isfinite(brake) & (brake >= 0) & (brake <= 1.)
+                if 'Brake' in pedals:valid &= pedals['Brake']['valid']
                 valid &= np.isfinite(steer) & (steer <= (1.05 if game == 'lmu' else 30.))
                 if not np.all(valid | ~eligible): reasons.add('INVALID_BRAKE_STEER_INPUT')
                 percentages = []
@@ -179,8 +189,9 @@ def measure_inputs(telemetry, start, end, *, measurable, replay_status, game):
         if native_rate:
             error = 2. / native_rate
             axis.update(sampling_hz=native_rate, timing_uncertainty_s=round(error, 6))
-            throttle = throttle[start:end+1].astype(float, copy=False)
+            throttle = pedals.get('Throttle',{}).get('values',throttle[start:end+1].astype(float, copy=False))
             valid = eligible & np.isfinite(throttle) & (throttle >= 0) & (throttle <= 1.)
+            if 'Throttle' in pedals:valid &= pedals['Throttle']['valid']
             if not np.all(valid | ~eligible): reasons.add('INVALID_THROTTLE_INPUT')
             durations = []
             for left, right in _runs(valid & (throttle > .2)):
@@ -200,7 +211,8 @@ def measure_inputs(telemetry, start, end, *, measurable, replay_status, game):
             axis.update(event_count=len(durations),
                         rise_median_s=round(median(durations), 4) if durations else None)
     result.update(input_version=INPUT_CALCULATION_VERSION,
-        **measure_extended(telemetry,start,end,time=time,eligible=eligible,game=game,rate=rate,sampling=sampling))
+        **measure_extended(telemetry,start,end,time=time,eligible=eligible,game=game,rate=rate,
+                           sampling=sampling,pedal_inputs=pedals))
     any_events = any(result[key]['event_count'] for key in ('brake_steer','throttle',*EXTENDED_AXES))
     if not any_events: reasons.add('NO_COMPLETE_INPUT_EPISODES')
     result.update(status=('PARTIAL' if reasons else 'OBSERVED') if any_events else 'UNAVAILABLE',
@@ -225,7 +237,7 @@ def validate_inputs(value):
         fail()
     result = dict(schema_version=1, status=value['status'], sample_count=count, reason_codes=sorted(set(reasons)))
     if 'input_version' in value:
-        if value['input_version']!=INPUT_CALCULATION_VERSION:fail()
+        if value['input_version'] not in ('driver-inputs-v2',INPUT_CALCULATION_VERSION):fail()
         if not set(EXTENDED_AXES).issubset(value):fail()
         result['input_version']=value['input_version']
     for name, counts, metric, maximum in (
@@ -292,8 +304,15 @@ def build_style(drives, lap_selections):
     result = dict(status='UNAVAILABLE', items=[], scope_count=0, weighting='EQUAL_COMBINATION_AND_DAY',
                   reason='측정 가능한 페달·조향 입력을 확인하면 조작 패턴을 보여드립니다. 성향과 빠르기·강점은 별도입니다.')
     groups, labels, unavailable = defaultdict(list), {}, set()
+    versions={lap['inputs'].get('input_version') for drive in drives
+              for lap in lap_selections.get(drive['drive_id'],([],set()))[0] if lap.get('inputs')}
+    selected_version=(INPUT_CALCULATION_VERSION if INPUT_CALCULATION_VERSION in versions else
+                      'driver-inputs-v2' if 'driver-inputs-v2' in versions else None)
     for drive in drives:
         laps = lap_selections.get(drive['drive_id'], ([], set()))[0]
+        if any(lap.get('inputs') and lap['inputs'].get('input_version')!=selected_version for lap in laps):
+            unavailable.add('INPUT_SUMMARY_OUTDATED')
+        laps=[lap for lap in laps if not lap.get('inputs') or lap['inputs'].get('input_version')==selected_version]
         key = tuple(drive[field] for field in ('game', 'car_key', 'track_key', 'layout_key', 'session_type'))
         labels[key] = _label(drive)
         for lap in laps:

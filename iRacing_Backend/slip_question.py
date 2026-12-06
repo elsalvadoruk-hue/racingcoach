@@ -53,7 +53,9 @@ def evaluate(context, *, now=None):
     """
     if not isinstance(context, dict):
         return _withheld('slip_missing')
-    if context.get('game') != 'iracing':
+    game = context.get('game')
+    source = {'iracing':'IRACING_LIVE', 'lmu':'LMU_PYTHON'}.get(game)
+    if source is None:
         return _withheld('slip_source')
     snapshot = context.get('snapshot')
     if (context.get('connected') is not True or not isinstance(snapshot, dict)
@@ -70,8 +72,10 @@ def evaluate(context, *, now=None):
             or captured > now or not 0 <= captured - observed < 1. or not 0 <= now - observed < 2.):
         return _withheld('slip_stale_source')
     if (type(packet.get('schema_version')) is not int or packet['schema_version'] != 1
-            or packet.get('source') != 'IRACING_LIVE' or packet.get('game') != 'iracing'
-            or scope.get('game') != 'iracing'):
+            or packet.get('source') != source or packet.get('game') != game
+            or scope.get('game') != game
+            or game == 'lmu' and (packet.get('source_basis') != 'lmu_sdk_body_beta_v1'
+                                 or packet.get('method') != 'body_beta_v1')):
         return _withheld('slip_source')
     if scope.get('corner_in_progress') is not False or packet.get('state') != 'completed':
         return _withheld('slip_pending')
@@ -93,7 +97,7 @@ def evaluate(context, *, now=None):
     checks = packet.get('checks')
     if (not isinstance(method, str) or method not in METHODS
             or packet.get('validity') not in ('VALID', 'PROVISIONAL')
-            or not isinstance(checks, dict) or checks.get('source_verified') is not True
+            or not isinstance(checks, dict) or game == 'iracing' and checks.get('source_verified') is not True
             or any(value is not None and type(value) is not bool for value in (checks.get(k) for k in CHECKS))):
         return _withheld('slip_invalid')
     observations = packet.get('observations')
@@ -260,7 +264,7 @@ def playback_valid(expected, context, *, now=None):
     now = _number(time.time() if now is None else now)
     if (not isinstance(expected,dict) or not isinstance(context,dict) or now is None
             or type(expected.get('schema_version')) is not int or expected['schema_version'] != 1
-            or type(expected.get('available')) is not bool or expected.get('game') != 'iracing'
+            or type(expected.get('available')) is not bool or expected.get('game') not in ('iracing','lmu')
             or not _text(expected.get('run_id'),256) or not _text(expected.get('corner_id'),96)
             or type(expected.get('generation')) is not int or expected['generation'] < 0
             or type(expected.get('lap')) is not int or not 0 <= expected['lap'] <= 100000):
@@ -279,7 +283,7 @@ def playback_valid(expected, context, *, now=None):
     observed_at = _number(current.get('source_observed_at_s'))
     if (context.get('connected') is not True or captured is None or not 0 <= now-captured < 2
             or observed_at is None or observed_at < source_observed or not 0 <= captured-observed_at < 1
-            or not 0 <= now-observed_at < 2 or scope.get('game') != 'iracing'
+            or not 0 <= now-observed_at < 2 or scope.get('game') != expected['game']
             or scope.get('run_id') != expected['run_id'] or scope.get('lap') != expected['lap']
             or snapshot.get('on_track') is not True or snapshot.get('is_replay') is not False
             or snapshot.get('on_pit_road') is not False):

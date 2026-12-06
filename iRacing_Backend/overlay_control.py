@@ -149,7 +149,7 @@ class OverlayController:
         config = self.content().get('slip')
         preferences = config if isinstance(config, dict) else {}
         if getattr(self.slip, 'practical', False):
-            supported = game == 'iracing'
+            supported = game in ('iracing', 'lmu')
             connected = latest.get('connected') is True
             state = 'observing' if connected else 'waiting_connection'
             reasons = [] if connected else ['LIVE_SOURCE_WAITING']
@@ -393,6 +393,7 @@ class OverlayController:
                 dashboard['presentation'] = self.presentation.build(view, dashboard, config, selected_session)
                 self._start_child()
                 packet = {'mode': 'live', 'visible': True,
+                                        'game': (view.get('identity') or {}).get('game') or 'iracing',
                                         'run_id': view.get('run_id'), 'snapshot': view.get('snapshot'),
                                         'studio': config, 'studio_session': selected_session,
                                         'dashboard': dashboard,

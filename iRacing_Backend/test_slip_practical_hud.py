@@ -355,7 +355,8 @@ class PracticalHudTests(unittest.TestCase):
         self.assertEqual(self.bridge.last_offer_reason,'STALE_PUBLICATION')
         self.setUp();other=view(rows);other['identity']=dict(game='lmu')
         self.assertIsNone(self.bridge.sync(other,self.preferences)['active'])
-        self.assertEqual(self.bridge.status()['reason'],'SOURCE_UNSUPPORTED')
+        self.assertTrue(self.bridge.status()['source_supported'])
+        self.assertEqual(self.bridge.last_offer_reason,'SOURCE_PAIR_MISMATCH')
         for key in ('sample','replay_only'):
             self.setUp();changed=deepcopy(rows);changed[-1][key]=True
             self.assertIsNone(self.bridge.sync(view(changed),self.preferences)['active'])

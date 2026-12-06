@@ -52,13 +52,17 @@ def summarize_in_process(path, source_id, should_stop):
     return _run_in_process(path, source_id, should_stop)
 
 
+def personal_bests_in_process(path, source_id, should_stop):
+    return _run_in_process(path, source_id, should_stop, mode='personal_bests')
+
+
 def enrich_inputs_in_process(path, source_id, observations, should_stop):
     """Read minimal input channels; preserve existing non-input evidence."""
     from driver_history_inputs import input_request
     return _run_in_process(path, source_id, should_stop, input_request(observations))
 
 
-def _run_in_process(path, source_id, should_stop, observations=None):
+def _run_in_process(path, source_id, should_stop, observations=None, *, mode=None):
     """Read one recording, stopping promptly when foreground work needs the CPU.
 
     communicate() drains stdout while waiting; polling poll()/wait() alone can
@@ -78,6 +82,8 @@ def _run_in_process(path, source_id, should_stop, observations=None):
             options['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         process = subprocess.Popen([sys.executable, '-B', '-u', str(Path(__file__).resolve())], **options)
         request = {'path': str(path), 'source_id': source_id}
+        if mode is not None:
+            request['mode'] = mode
         if observations is not None:
             request.update(mode='inputs', observations=observations)
         request = json.dumps(request)
@@ -219,6 +225,10 @@ def _main():
         sys.addaudithook(_read_only_audit)
         if request.get('mode') == 'inputs':
             result = _enrich_recording(request['path'], request['source_id'], request['observations'])
+        elif request.get('mode') == 'personal_bests':
+            from personal_bests import recording_records
+            telemetry = _read_recording(request['path'], request['source_id'])
+            result = telemetry if isinstance(telemetry, dict) else recording_records(telemetry, request['source_id'])
         else:
             result = _summarize_recording(request['path'], request['source_id'])
         json.dump(result, sys.stdout, ensure_ascii=True, allow_nan=False, separators=(',', ':'))

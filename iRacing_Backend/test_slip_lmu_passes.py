@@ -42,7 +42,6 @@ def feed(value,frames):
     for frame in frames:
         batch=value.ingest(frame,now=frame['session_time']+1000,occurred_at=frame['session_time']+1700000000)
         jobs.extend(batch['jobs']);invalid.extend(batch['invalidate_laps'])
-        assert not batch['completed_laps']
     return jobs,invalid
 
 
@@ -55,7 +54,8 @@ class LmuPassTests(unittest.TestCase):
         result=analyze_lmu_pass(jobs[-1]);self.assertTrue(result['rows'])
         for row in result['rows']:
             self.assertEqual(row['source'],'LMU_PYTHON');self.assertEqual(row['validity'],'PROVISIONAL')
-            self.assertFalse(any(row['checks'].values()));self.assertIsNone(row['metrics']['time_s'])
+            self.assertFalse(any(row['checks'].values()));self.assertGreater(row['metrics']['time_s'],0)
+            self.assertGreater(row['metrics']['time_error_s'],0)
         self.assertFalse(result['learning_eligible']);self.assertFalse(result['live_enabled'])
         self.assertIsNone(result['observations'][0]['summary']['provenance'].get('rear_offset_m'))
         json.dumps(result,allow_nan=False)
@@ -162,6 +162,18 @@ class LmuPassTests(unittest.TestCase):
         fallback=sample(401,pct=.99);fallback['slip_observation']={'source':'LMU_NATIVE','supported':False}
         feed(value,[fallback])
         self.assertEqual(value.status()['source'],'LMU_NATIVE')
+
+    def test_zero_load_retains_body_method_measurement_with_unknown_wheel_evidence(self):
+        frames=[sample(i) for i in range(401)]
+        for frame in frames:
+            for wheel in frame['slip_observation']['wheels']:wheel.update(load_n=0.,sliding_patch_fraction=0.)
+        value=producer();jobs,_=feed(value,frames)
+        result=analyze_lmu_pass(jobs[-1]);self.assertTrue(result['rows'])
+        self.assertIn('WHEEL_LOAD_ZERO_UNCONFIRMED',result['reason_codes'])
+        self.assertIn('WHEEL_LOAD_ZERO_UNCONFIRMED',value.status()['reason_codes'])
+        self.assertNotIn('WHEEL_UNLOADED',value.status()['reason_codes'])
+        self.assertEqual({row['method'] for row in result['rows']},{'body_beta_v1'})
+        self.assertFalse(result['live_enabled']);self.assertFalse(result['learning_eligible'])
 
 
 if __name__=='__main__':unittest.main()

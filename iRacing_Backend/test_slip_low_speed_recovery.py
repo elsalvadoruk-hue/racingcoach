@@ -106,7 +106,7 @@ class LowSpeedRecoveryTests(unittest.TestCase):
                 if failure=='pit':frames[500]['on_pit_road']=True
                 elif failure=='incident':
                     for frame in frames[500:]:frame['incidents']=1
-                else:frames=frames[:499]+frames[500:]
+                else:frames=frames[:501]+frames[507:]
                 _,invalid,completed=feed(value,frames)
                 self.assertIn((value.session,2),invalid)
                 self.assertFalse(completed)

@@ -1,11 +1,12 @@
-"""User-confirmed spellings promoted to defaults on 2026-12-05.
+"""User-confirmed spellings promoted to defaults on 2026-12-05/06.
 
 No private mapping IDs, timestamps or database contents are shipped. Command
-spellings require an explicit pit trigger and a complete parsed command.
+corrections require a complete parsed command. Pit-trigger recovery is limited
+to the explicitly approved whole phrase.
 """
 import re
 
-VERSION = 1
+VERSION = 2
 _PIT_TRIGGER = re.compile(r'^\s*(?:피트스톱|핏스톱|pitstop|피트|히트|키트)', re.IGNORECASE)
 DEFAULTS = (
     ('시보리터', '십오리터', 'command'),
@@ -21,6 +22,10 @@ DEFAULTS = (
     ('스트랩', '베스트랩', 'question'),
     ('교체취', '교체 취소', 'command'),
     ('밥찰랑 거리.', '앞차랑 거리', 'question'),
+    ('에스트랩', '베스트랩', 'question'),
+    ('시버리터', '십오리터', 'command'),
+    ('기차와의 거리', '뒤차랑 거리', 'whole_question'),
+    ('트 타이어 교체취', '피트 타이어 교체 취소', 'whole_command'),
 )
 
 
@@ -41,5 +46,13 @@ def with_defaults(mappings):
 def eligible(row, text):
     if not row.get('domain'):
         return True
+    if row['domain'] in ('whole_question', 'whole_command'):
+        # A user-approved clipped pit trigger is an exception for this whole
+        # phrase, never a new generic trigger. Keep unknown words, numbers,
+        # negation, rival subjects and additional commands out of the match.
+        source = re.sub(r'\s+', '', row['source'])
+        ending = r'[\s.,!]*' if row['domain'] == 'whole_command' else r'[\s.,!?]*'
+        pattern = r'\s*' + r'\s*'.join(map(re.escape, source)) + ending
+        return re.fullmatch(pattern, text, re.IGNORECASE) is not None
     command = bool(_PIT_TRIGGER.match(text))
     return command == (row['domain'] == 'command')

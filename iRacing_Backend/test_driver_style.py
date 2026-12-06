@@ -216,7 +216,7 @@ class DriverStyleTests(unittest.TestCase):
             store=DriverHistoryStore(Path(folder)/'history.sqlite3');store.record_source(summary)
             saved=store.report_snapshot('iracing')['drives'][0]['observations'][0]['metrics']['laps'][0]['inputs']
         self.assertEqual(saved['shift_consistency']['gear_groups'][0]['count'],6)
-        self.assertEqual(saved['input_version'],'driver-inputs-v2')
+        self.assertEqual(saved['input_version'],'driver-inputs-v3')
 
     def test_extended_axes_repeat_only_with_native_sessions_and_equal_day_scope_weight(self):
         inputs=extended_inputs();rows=[drive(index,inputs=inputs) for index in (1,2,3)]

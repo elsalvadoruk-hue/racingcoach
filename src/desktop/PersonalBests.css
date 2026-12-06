@@ -1,0 +1,22 @@
+.personal-best-trigger.ui-button { height: auto; flex-direction: column; align-items: flex-start; gap: 3px; padding: 7px 10px; }
+.personal-best-label { display: flex; align-items: center; gap: 7px; font-size: 11px; color: hsl(var(--personal-best)); }
+.personal-best-trigger strong { color: hsl(var(--personal-best)); font-family: 'Consolas', 'SFMono-Regular', monospace; font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 500; letter-spacing: -.6px; }
+.personal-best-dialog { width: calc(100vw - 32px); max-width: 620px; max-height: calc(100dvh - 40px); overflow-y: auto; }
+.personal-best-summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 16px; padding: 16px; border: 1px solid hsl(var(--personal-best) / .3); border-radius: var(--radius); background: hsl(var(--personal-best) / .06); color: hsl(var(--personal-best)); }
+.personal-best-current { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.personal-best-current > svg { flex-shrink: 0; }
+.personal-best-current > div, .personal-best-course { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.personal-best-course { padding-left: 16px; border-left: 1px solid hsl(var(--personal-best) / .3); }
+.personal-best-course small { font-size: 12px; overflow-wrap: anywhere; }
+.personal-best-summary span { font-size: 12px; }
+.personal-best-summary strong { font-size: 30px; font-family: 'Consolas', 'SFMono-Regular', monospace; font-variant-numeric: tabular-nums; }
+.personal-best-table { max-height: 42dvh; overflow-y: auto; }
+.personal-best-table th { position: sticky; top: 0; background: hsl(var(--background)); }
+.personal-best-time { font-family: 'Consolas', 'SFMono-Regular', monospace; font-variant-numeric: tabular-nums; font-size: 17px; }
+.personal-best-table [data-best="true"] .personal-best-time { color: hsl(var(--personal-best)); }
+.personal-best-footer { display: flex; flex-direction: column; gap: 14px; }
+@media (max-width: 1550px) { .personal-best-trigger strong { font-size: 22px; } }
+@media (max-width: 480px) {
+  .personal-best-summary { grid-template-columns: minmax(0, 1fr); }
+  .personal-best-course { padding-left: 0; padding-top: 12px; border-left: 0; border-top: 1px solid hsl(var(--personal-best) / .3); }
+}

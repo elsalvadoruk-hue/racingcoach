@@ -7,13 +7,14 @@ import queue
 import threading
 import time
 from statistics import median
-from driving_learning import DrivingHistory, applicable, comparable, finite, learn
+from driving_learning import DrivingHistory, applicable, comparable, finite, learn, body_evidence_usable
 from driving_observations import FRAME_CHANNELS, digest, observation, scope, windows
 from slip_runtime import SlipJob, SlipPipeline
 from slip_live_passes import SlipLivePassProducer
 from slip_lmu_passes import SlipLmuPassProducer
 from slip_shadow import SlipShadow, SlipShadowJob
 from slip_practical_coaching import PracticalSlipCoaching
+from coaching_evidence import sample_optional,frame_basis,current_evidence_usable
 
 logger = logging.getLogger('iRacingLive')
 GROUPS = ('technique', 'settings', 'chains', 'impacts')
@@ -161,6 +162,8 @@ class DrivingLearningService:
         if self.stop_event.is_set():
             return
         lmu = identity.get('game') == 'lmu'
+        if lmu:
+            self._lmu_current(identity, sample, run, definitions, length, now)
         producer = self.slip_lmu if lmu else self.slip_live
         if (finite(length) is None and producer.run_id == run
                 and getattr(producer,'length',None) is not None):
@@ -212,7 +215,30 @@ class DrivingLearningService:
             self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
             self.thread.start()
 
+    def _lmu_current(self, identity, sample, run, definitions, length, now):
+        """Keep the slip cue context, with no LMU general-profile learning."""
+        if not run or finite(length) is None:
+            self.current = None
+            return
+        key = (run, digest([(c.get('id'),c.get('entry_pct'),c.get('apex_pct'),c.get('exit_pct'))
+                            for c in definitions]), length)
+        if key != self.key:
+            self.reset()
+            self.key = key
+        self.definitions = windows(definitions, length)
+        frame = {k: sample.get(k) for k in (*FRAME_CHANNELS, 'lap_number', 'traffic_context',
+            'setup_fingerprint', 'speech_hold_s', 'workload_in_s', 'speech_window_s',
+            'steering_lock_ratio', 'lmu_parts_detached', 'lmu_overheating')}
+        frame.update(raw_evidence_method='processed_only_v1', body_evidence_method='driving_stability_v1')
+        frame['measurement_basis'] = frame_basis(frame)
+        self.current = (dict(identity), frame, run)
+        self.updated_at = now
+        self._assess_completed()
+
     def ingest(self, identity, sample, run, definitions, length, now):
+        if identity.get('game') == 'lmu':
+            self._lmu_current(identity, sample, run, definitions, length, now)
+            return
         if identity.get('game') != 'iracing' or not run or finite(length) is None:
             self.current = None
             return
@@ -223,6 +249,14 @@ class DrivingLearningService:
             self.definitions = windows(definitions,length)
         frame = {k: sample.get(k) for k in (*FRAME_CHANNELS,'lap_number','traffic_context','setup_fingerprint',
                                            'speech_hold_s','workload_in_s','speech_window_s')}
+        optional=sample_optional(sample)
+        for field in ('throttle_raw','brake_raw','pitch_rate','roll_rate','gear'):
+            frame[field]=optional.get(field)
+        frame['body_evidence_method']=('driving_stability_v2' if any(
+            key in optional for key in ('pitch_rate','roll_rate')) else 'driving_stability_v1')
+        frame['raw_evidence_method']=('shift_guarded_processed_v1' if
+            'throttle_raw' in optional and 'gear' in optional else 'processed_only_v1')
+        frame['measurement_basis']=frame_basis(frame)
         self.current = (dict(identity),frame,run)
         self.updated_at = now
         self._assess_completed()
@@ -256,6 +290,7 @@ class DrivingLearningService:
             return None
         identity, frame, run = self.current
         return dict(scope=scope(identity,'LIVE'), source='LIVE', window=model.get('window'), kind=model.get('kind'),
+                    measurement_basis=frame.get('measurement_basis'),
                     run=run, lap=frame.get('lap_number'), setup=frame.get('setup_fingerprint'),
                     conditions={k:frame.get(v) for k,v in (('fuel','fuel_l'),('temp','track_temp_c'),
                                 ('compound','tire_compound'),('wet','track_wetness'))},
@@ -278,7 +313,7 @@ class DrivingLearningService:
             assessment['_seen'].add(row['id'])
             matched = [old for old in model['support'] if comparable(old,row)]
             feature = finite(row.get('metrics',{}).get(model['feature']))
-            if not matched or feature is None:
+            if not matched or feature is None or not body_evidence_usable(row):
                 assessment['excluded_passes'] += 1
                 if assessment['excluded_passes'] >= 3:
                     assessment['state'] = 'CONDITIONS_CHANGED'
@@ -309,6 +344,7 @@ class DrivingLearningService:
         if not model or self.current is None or not 0 <= now-self.updated_at <= 2:
             return False
         _, frame, run = self.current
+        if not current_evidence_usable(frame):return False
         if model['_run'] != run or model['_lap'] != frame.get('lap_number'):
             return False
         if (frame.get('on_track') is not True or frame.get('on_pit_road') is not False
@@ -422,8 +458,8 @@ class DrivingLearningService:
 
     def delivery(self, identifier, status, dropped_parts=0):
         result_token = self.result_receipts.get(identifier)
-        if result_token and (self.assessment or {}).get('_model',{}).get('_slip_practical'):
-            self.slip_coaching.assess(self.assessment)
+        if result_token:
+            self.result_pending(self.updated_at)
         result = (self.assessment or {}).get('_result')
         if result_token and result and result['token'] == result_token:
             if status == 'completed' and not dropped_parts:
@@ -434,6 +470,11 @@ class DrivingLearningService:
         receipt = self.receipts.get(identifier)
         model = receipt['model'] if receipt else None
         if not model or receipt['completed'] or self.current is None or model['_run'] != self.current[2]:
+            return
+        if (not model.get('_slip') and (not current_evidence_usable(self.current[1]) or any(
+                support.get('measurement_basis') != self.current[1].get('measurement_basis')
+                for support in model.get('support',())))):
+            self.pending_calls.pop(identifier,None)
             return
         if self.slip_coaching.conflicts(model, self.current, self.updated_at):
             self.pending_calls.pop(identifier, None)
@@ -470,6 +511,12 @@ class DrivingLearningService:
         if not assessment or assessment['state'] not in RESULT_LINES or self.current is None:
             return False
         model = assessment['_model']
+        if not model.get('_slip') and self.current is not None:
+            if (not current_evidence_usable(self.current[1]) or any(
+                    support.get('measurement_basis')!=self.current[1].get('measurement_basis')
+                    for support in model.get('support',()))):
+                assessment.pop('_result',None);assessment['state']='CONDITIONS_CHANGED'
+                return False
         if model.get('_slip') and assessment['state'] == 'CONDITIONS_CHANGED':
             return False  # Withheld automatic slip comparisons stay silent.
         if self.current[2] != model['_run']:

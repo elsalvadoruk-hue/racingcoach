@@ -49,6 +49,7 @@ def source_fixture(service, *, action='slip_turnin_brake_lower'):
         raw['conditions'].update(temp=35.)
         raw['controls'] = dict(bb=52., abs=3., tc=5.)
         raw['practical'] = dict(schema_version=1, run_hash=digest('run'),
+            measurement_basis=service.current[1]['measurement_basis'],settling_state='not_observed',
             producer_generation=producer.generation,
             stint_id=producer.practical_stint_id, window_complete=True,
             phase_complete=True, phase_method='native_input_phase_v1', traffic_clear=True,

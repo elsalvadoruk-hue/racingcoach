@@ -212,8 +212,9 @@ class SlipQuestionComparison:
 
     def _build_practical(self, packet, rows, history, window, *, invalidated):
         from slip_live_passes import LiveSlipWindow
+        from slip_lmu_passes import LmuSlipWindow
         from slip_practical import build_practical_feedback
-        if (not isinstance(window, LiveSlipWindow) or window.kind != 'outcome'
+        if (type(window) not in (LiveSlipWindow, LmuSlipWindow) or window.kind != 'outcome'
                 or not isinstance(packet, dict) or window.run_id != packet.get('run_id')
                 or window.lap != packet.get('lap') or not isinstance(rows, (list, tuple))
                 or not 1 <= len(rows) <= 3 or not isinstance(history, (list, tuple)) or len(history) > MAX_ROWS

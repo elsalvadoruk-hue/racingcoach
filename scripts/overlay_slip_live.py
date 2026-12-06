@@ -24,6 +24,7 @@ class NativeSlipLive:
         self.epoch = -1
         self.sequence = -1
         self.run_id = None
+        self.game = None
         self.last_lap = None
         self.last_now = None
         self.minimum_epoch = 0
@@ -62,6 +63,7 @@ class NativeSlipLive:
             self.clear()
             return
         value = packet.get('slip')
+        game = packet.get('game', 'iracing')
         snapshot = packet.get('snapshot') or {}
         practice = packet.get('practice') or {}
         if (packet.get('mode') != 'live' or packet.get('visible') is not True
@@ -69,20 +71,22 @@ class NativeSlipLive:
                 or type(value.get('epoch')) is not int or not self.minimum_epoch <= value['epoch'] <= 2**31-1
                 or type(value.get('sequence')) is not int or not 0 <= value['sequence'] <= 2**53-1
                 or not isinstance(value.get('run_id'), str) or not 0 < len(value['run_id']) <= 256
-                or value['run_id'] != packet.get('run_id')):
+                or value['run_id'] != packet.get('run_id')
+                or game not in ('iracing', 'lmu') or value.get('game', 'iracing') != game):
             self.clear()
             return
         epoch, sequence = value['epoch'], value['sequence']
         if epoch < self.epoch or epoch == self.epoch and sequence < self.sequence:
             self.clear()
             return
-        if epoch == self.epoch and value['run_id'] != self.run_id:
+        if epoch == self.epoch and (value['run_id'] != self.run_id or self.game is not None and game != self.game):
             self.minimum_epoch = self.epoch+1
             self.clear()
             return
         if epoch > self.epoch:
             self.clear()
             self.epoch, self.run_id = epoch, value['run_id']
+            self.game = game
             self.sequence, self.last_lap = -1, None
             self.seen.clear()
         lap = snapshot.get('lap_number')
@@ -113,7 +117,9 @@ class NativeSlipLive:
         practical = value['schema_version'] == 2
         presentation = (clean_practical_presentation if practical else clean_presentation)(frame.get('presentation'))
         ttl = finite(frame.get('remaining_s'))
-        if (presentation is None or presentation['source'] != 'IRACING_LIVE'
+        if (presentation is None
+                or not practical and (game != 'iracing' or presentation['source'] != 'IRACING_LIVE')
+                or practical and presentation.get('game', 'iracing') != game
                 or practical and (value.get('capability') != 'estimated_observation'
                                    or presentation.get('run_id') != value['run_id']
                                    or presentation['kind'] == 'border' and presentation['reference_state'] != 'range')

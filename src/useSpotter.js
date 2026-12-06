@@ -15,6 +15,7 @@ const FRAME_FRESH_MS = 600;
 const CONNECTION_RECOVERY_MS = 3000;
 const CONNECTION_STABLE_MS = 3000;
 const CONNECTION_HEALTH_TIMEOUT_MS = 1000;
+const CONNECTION_RETRY_MS = 1000;
 const PREPARE_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json; spotter=compact' };
 const MISSING_SPOTTER_AUDIO = '스포터 음원을 찾지 못했습니다. 스포터를 껐다 켜서 다시 준비해 주세요.';
 export const SPOTTER_VOICES = [['Fenrir', '남성 · 기본'], ['Algieba', '남성'], ['Schedar', '남성'], ['Aoede', '여성']];
@@ -138,6 +139,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       engineer: event.engineer || 'spotter', text: rendered.current.get(event.id)?.spokenText ?? event.spoken_text ?? event.text ?? '', session_time: radio.session_time,
       lap_number: radio.lap_number, distance_pct: radio.distance_pct,
       ...(playback ? { playback } : {}),
+      ...(event.connection ? { connection: event.connection } : {}),
       ...(waiting ? { waiting } : {}),
       ...(Number.isInteger(omitted) && omitted >= 0 ? { dropped_parts: omitted } : {}) }, status, reason);
   }, []);
@@ -311,7 +313,9 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     // Enabling and edits use their own explicit handlers; this effect resends only on a game transition.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGame, apiBase, cancelPriority]);
-  const announce = useCallback(async (key, valid, variant = null, onStatus, audioKey = null, source = state.current) => {
+  const announce = useCallback(async (key, valid, variant = null, onStatus, audioKey = null, source = state.current, connection = null) => {
+    // Link loss is recorded silently. Never play a cached/older connection notice.
+    if (key === 'unavailable') return false;
     if (output.current.standby) return false;
     if (key !== 'test' && !voiceEventAllowed({ key }, applied.current.alerts)) return false;
     const selected = overlapClip(clips.current, key, audioKey, variant, chooseReviewed);
@@ -319,17 +323,14 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     const settings = output.current;
     const run = source.run_id || source.radio?.run_id;
     const event = { id: `${run || 'local'}:overlap:${Date.now()}:${key}`, run_id: run,
-      backend_version: source.backend_version, key, text: selected?.text };
+      backend_version: source.backend_version, key, text: selected?.text, ...(connection ? { connection } : {}) };
     const diagnostics = createRadioAttempt(output.current.activeGame, epoch.current);
     const status = (value, reason, playback) => {
       logEvent(event, value, reason, undefined, playback || radioDiagnostic(diagnostics, 'preparation'));
       onStatus?.(value, reason);
     };
     if (audio && !settings.muted && settings.volume > 0) {
-      // Connection status is informational: skip it if any sentence is playing.
-      // No delayed notice survives a reconnect; overlap warnings retain priority 3.
-      try { return await settings.play(audio, 'audio/mpeg', { priority: key === 'unavailable' ? 1 : 3,
-        interrupt: key !== 'unavailable', whilePlaying: key === 'unavailable' ? valid : undefined,
+      try { return await settings.play(audio, 'audio/mpeg', { priority: 3, interrupt: true,
         channel: 'spotter', valid, onStatus: status, diagnostics }); }
       catch { status('failed', 'playback_error'); return false; }
     }
@@ -675,71 +676,105 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
   }, [apiBase, logEvent, chooseReviewed]);
   useEffect(() => {
     if (!(enabled || planOnly) || readyGame !== activeGame) return undefined;
-    let socket, retry, stopped = false;
+    let socket, retry, closeWait, stopped = false;
     const ticket = epoch.current;
     let serverOffset = null;
     let lastSerial = -1;
     let drillSerial = null;                 // the corner drill's beeps (live_drill): only those newer than the first frame
-    let outage = null, stableSince = null, noticeSent = false, transportStale = false, closing = false, healthProbe = null;
+    let outage = null, stableSince = null, lossChecked = false, transportStale = false, closing = false, healthProbe = null;
+    let frameLag = null, connections = 0, lastObservedFrame = null, lastConnectAt = null;
+    const bounded = value => Math.max(0, Math.min(120000, Number.isFinite(value) ? value : 0));
+    const connectionFacts = pending => ({ scope: 'SPOTTER_CONNECTION', trigger: pending.trigger,
+      outage_ms: bounded(Date.now() - pending.since), frame_age_ms: bounded(Date.now() - (lastObservedFrame ?? lastFrame.current)),
+      frame_lag_ms: frameLag == null ? null : bounded(frameLag),
+      socket_state: Number.isInteger(socket?.readyState) && socket.readyState >= 0 && socket.readyState <= 3 ? socket.readyState : null,
+      reconnects: Math.min(255, Math.max(0, connections - 1)), ...pending.health });
     const outageCurrent=pending=>!stopped && !output.current.standby && ticket===epoch.current && outage===pending
       && !state.current.active && !state.current.radio?.connected;
-    const announceLoss=pending=>{
+    const recordLoss=pending=>{
       if(outageCurrent(pending)){
         pending.verifiedLive=false;pending.verifiedAt=null;
-        announce('unavailable',()=>outageCurrent(pending),null,undefined,null,pending.source);
+        const source=pending.source,run=source.run_id || source.radio?.run_id;
+        logEvent({id:`${run || 'local'}:connection-health:${Date.now()}`,run_id:run,
+          backend_version:source.backend_version,key:'unavailable',connection:connectionFacts(pending)},
+          'cancelled','connection_notice_suppressed');
       }
     };
     const verifySource=pending=>{
-      if(!outageCurrent(pending))return;
+      if(!outageCurrent(pending) || healthProbe)return;
       const controller=new AbortController();
       const started=Date.now();
       let settled=false;
       const probe={cancel:null};
       healthProbe=probe;
       new Promise(resolve=>{
-        const finish=value=>{
+        const finish=(health,result,httpStatus=null)=>{
           if(settled)return;
           settled=true;clearTimeout(timer);
           if(healthProbe===probe)healthProbe=null;
-          resolve(value);
+          resolve({health,result,httpStatus,elapsed:Date.now()-started});
         };
-        const timer=setTimeout(()=>{controller.abort();finish(null);},CONNECTION_HEALTH_TIMEOUT_MS);
-        probe.cancel=()=>{controller.abort();finish(null);};
+        const timer=setTimeout(()=>{controller.abort();finish(null,'timeout');},CONNECTION_HEALTH_TIMEOUT_MS);
+        probe.cancel=()=>{controller.abort();finish(null,'cancelled');};
         Promise.resolve().then(()=>settled?null:fetch(`${apiBase}/api/live-coach/spotter/link-health`,{signal:controller.signal,cache:'no-store'}))
-          .then(response=>response?.ok?response.json():null).then(finish,()=>finish(null));
-      }).then(health=>{
+          .then(response=>{
+            if(settled)return;
+            const status=Number.isInteger(response?.status) && response.status>=100 && response.status<=599?response.status:null;
+            if(!response?.ok){finish(null,'http_error',status);return;}
+            Promise.resolve().then(()=>response.json()).then(value=>finish(value,'response',status),()=>finish(null,'invalid_response',status));
+          },()=>finish(null,'network_error'));
+      }).then(({health,result,httpStatus,elapsed})=>{
         if(!outageCurrent(pending))return;
-        const elapsed=Date.now()-started;
-        const checked=health?.version===1 && elapsed>=0 && elapsed<CONNECTION_HEALTH_TIMEOUT_MS;
-        const paused=checked && ['REPLAY','OFF_TRACK'].includes(health.link_state);
+        const checked=result==='response' && health?.version===1 && elapsed>=0 && elapsed<CONNECTION_HEALTH_TIMEOUT_MS;
+        const gameMatches=checked && ['iracing','lmu'].includes(health.game) ? health.game===output.current.activeGame : null;
+        // Disconnected pause responses intentionally omit game/run. A known
+        // different game must never cancel this game's outage.
+        const paused=checked && ['REPLAY','OFF_TRACK'].includes(health.link_state) && gameMatches!==false
+          && (health.connected===false || gameMatches===true);
+        const run=pending.source.run_id || pending.source.radio?.run_id;
+        const runMatches=checked && typeof health.run_id==='string' && run ? health.run_id===run : null;
         const live=checked && health.connected===true && health.state==='CONNECTED' && health.link_state==='DRIVING'
-          && typeof health.sample_age_s==='number' && health.sample_age_s>=0 && health.sample_age_s<.5;
+          && gameMatches && typeof health.run_id==='string' && health.run_id.length>0
+          && Number.isFinite(health.sample_age_s) && health.sample_age_s>=0 && health.sample_age_s+elapsed/1000<.5;
+        pending.health={health_result:live?'live':paused?'paused':!checked
+          ?result==='response'?(elapsed>=CONNECTION_HEALTH_TIMEOUT_MS?'timeout':'invalid_response'):result
+          :health.connected===true && !['iracing','lmu'].includes(health.game)?'invalid_response'
+          :gameMatches===false?'wrong_game':'source_unavailable',
+          health_elapsed_ms:bounded(elapsed),health_http_status:httpStatus,
+          health_sample_age_s:Number.isFinite(health?.sample_age_s) && health.sample_age_s>=0?Math.min(120,health.sample_age_s):null,
+          health_game_matches:gameMatches,health_run_matches:runMatches};
         if(live || paused){
           const source=pending.source;
-          const run=source.run_id || source.radio?.run_id;
           logEvent({id:`${run || 'local'}:connection-health:${Date.now()}`,run_id:run,
-            backend_version:source.backend_version,key:'unavailable'},'cancelled',live?'source_still_live':'source_paused');
+            backend_version:source.backend_version,key:'unavailable',connection:connectionFacts(pending)},
+            'cancelled',paused?'source_paused':runMatches===false?'source_session_changed':'source_still_live');
           if(live){
             pending.verifiedLive=true;pending.verifiedAt=Date.now();
+            // The previous drive ended. A later failure before the new stream
+            // arrives cannot reuse that old run's outage diagnosis.
+            if(runMatches===false)outage=null;
             setView(current=>({...current,state_label:'스포터 연결 복구 중'}));
-            // A stuck close handshake must not hold recovery behind its old
-            // socket. Identity checks already discard every late old callback.
-            if(closing){clearTimeout(retry);connect();}
+            // A healthy source with either a frozen or inconsistent stream
+            // needs a new socket. Old close/message callbacks lose ownership.
+            if(socket===pending.sourceSocket){
+              retireSocket();
+              clearTimeout(retry);connect();
+            }
           }
           else outage=null;
           return;
         }
-        // Unknown/failed health reads keep the existing genuine-loss notice.
+        // Unknown/failed health reads remain diagnostic only; recovery continues.
         // A healthy SDK does not restore stale directions; only a fresh frame can.
-        announceLoss(pending);
+        recordLoss(pending);
       });
     };
-    const beginOutage = (previous) => {
+    const beginOutage = (previous, trigger = 'inactive_frame') => {
       stableSince = null;
-      if (!outage) outage = { since: Date.now(), eligible: enabled && Boolean(previous.active || previous.radio?.connected), source: previous };
+      if (!outage) outage = { since: Date.now(), eligible: enabled && Boolean(previous.active || previous.radio?.connected), source: previous, trigger, sourceSocket:socket };
     };
-    const lost = () => {
-      beginOutage(state.current);
+    const lost = (trigger = 'frame_timeout') => {
+      beginOutage(state.current, trigger);
       if (transportStale) return;
       transportStale = true;
       cancelRender('connection_lost');
@@ -755,14 +790,30 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         setView({ active: false, state_label: '스포터 연결 대기' });
       }
     };
+    const retireSocket = () => {
+      if(closing)return;
+      closing=true;
+      const previous=socket;
+      previous?.close();
+      // Do not wait for a broken close handshake. Keep the existing minimum
+      // interval between attempts; only a fresh new frame restores guidance.
+      if(socket===previous && retry==null){
+        clearTimeout(closeWait);
+        closeWait=setTimeout(()=>{
+          if(!stopped && ticket===epoch.current && socket===previous)connect();
+        },Math.max(0,CONNECTION_RETRY_MS-(Date.now()-lastConnectAt)));
+      }
+    };
     const connect = () => {
+      clearTimeout(retry);clearTimeout(closeWait);
       const url = new URL(`${apiBase}/api/live-coach/spotter/events`);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       url.searchParams.set('compact', '1');
       let compact = false, previousFrame = null;
       const currentSocket = new WebSocket(url.href);
+      connections+=1;lastConnectAt=Date.now();
       socket = currentSocket; closing = false; retry = null;
-      lastFrame.current = Date.now(); serverOffset = null; lastSerial = -1;
+      lastFrame.current = Date.now(); serverOffset = null; lastSerial = -1; frameLag = null;
       socket.onmessage = ({ data }) => {
         if (stopped || closing || socket !== currentSocket || ticket !== epoch.current) return;
         let frame;
@@ -776,22 +827,24 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           frame = restoreSpotterFrame(frame, previousFrame);
           previousFrame = frame;
         }
-        const radioEvents = (frame.radio?.events || []).filter(e =>
-          e.group === 'race_plan' ? output.current.racePlanEnabled : enabled || (planOnly && e.group === 'control_advice'));
+        const radioEvents = (frame.radio?.events || []).filter(e => e.key !== 'unavailable' && (
+          e.group === 'race_plan' ? output.current.racePlanEnabled : enabled || (planOnly && e.group === 'control_advice')));
         if (frame.radio) frame = { ...frame, radio: { ...frame.radio, events: radioEvents } };
         if (planOnly) frame = { ...frame, events: [], drill: null, banter_shadow: [], oval_shadow: [] };
         const now = Date.now();
         if (typeof frame.sent_at === 'number') {
           const offset = now - frame.sent_at * 1000;
           serverOffset = serverOffset == null ? offset : Math.min(serverOffset, offset);
-          if (offset - serverOffset > 500) { lost(); return; }
+          frameLag=offset-serverOffset;
+          if (frameLag > 500) { lost('frame_delayed'); return; }
         }
         lastFrame.current = now;
+        lastObservedFrame=now;
         const previous = state.current;
         transportStale = false;
         if (['REPLAY', 'OFF_TRACK'].includes(frame.link_state)) {
           // An explicit end-of-drive observation is not a connection failure.
-          // Clearing the pending outage also invalidates an in-progress notice.
+          // Discard the pending outage diagnosis and its health probe.
           outage = null;
           stableSince = null;
           healthProbe?.cancel();
@@ -802,8 +855,8 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         } else if(outage?.verifiedLive){
           // A fresh authoritative source loss starts its own grace period;
           // an earlier healthy HTTP observation cannot hide a later failure.
-          outage={since:now,eligible:outage.eligible,source:outage.source};
-          stableSince=null;noticeSent=false;healthProbe?.cancel();
+          outage={since:now,eligible:outage.eligible,source:outage.source,trigger:'inactive_frame',sourceSocket:socket};
+          stableSince=null;lossChecked=false;healthProbe?.cancel();
         } else beginOutage(previous);
         for (const slot of [rendering, lapRendering]) {
           if (slot.current && slot.current.event.run_id !== frame.radio?.run_id) slot.current.cancel('session_changed');
@@ -894,9 +947,10 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         if (!frame.active) {
           return;
         }
-        const events = frame.type === 'ready' && frame.current_key
+        const events = (frame.type === 'ready' && frame.current_key
           ? [{ key: frame.current_key, audio_key: frame.current_audio_key, state: frame.state, run_id: frame.run_id, expires_in_ms: 600 }]
-          : (frame.events || []).filter((event) => event.serial > lastSerial);
+          : (frame.events || []).filter((event) => event.serial > lastSerial))
+          .filter((event) => event.key !== 'unavailable');
         lastSerial = Math.max(lastSerial, frame.serial ?? -1);
         // The newest authoritative state replaces pending/playing old calls.
         const event = events.at(-1);
@@ -916,10 +970,10 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       };
       socket.onclose = () => {
         if (stopped || socket !== currentSocket || ticket !== epoch.current) return;
-        closing = true; lost(); clearTimeout(retry); retry = setTimeout(connect, 1000);
+        closing = true; lost('socket_closed'); clearTimeout(closeWait); clearTimeout(retry); retry = setTimeout(connect, CONNECTION_RETRY_MS);
       };
       socket.onerror = () => {
-        if (!stopped && socket === currentSocket && !closing) { closing = true; currentSocket.close(); }
+        if (!stopped && socket === currentSocket && !closing) { lost('socket_error'); retireSocket(); }
       };
     };
     connect();
@@ -929,17 +983,17 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       // existing socket; closing it here would add the one-second retry delay.
       if (age > FRAME_FRESH_MS) {
         lost();
-        if (age > CONNECTION_RECOVERY_MS && !closing) { closing = true; socket?.close(); }
+        if (age > CONNECTION_RECOVERY_MS && !closing)retireSocket();
       } else pumpOverlap();
-      if (stableSince != null && now - stableSince >= CONNECTION_STABLE_MS) noticeSent = false;
+      if (stableSince != null && now - stableSince >= CONNECTION_STABLE_MS) lossChecked = false;
       const verificationExpired=outage?.verifiedAt!=null && now-outage.verifiedAt>=CONNECTION_RECOVERY_MS;
-      if (outage?.eligible && (!noticeSent || verificationExpired) && now - outage.since >= CONNECTION_RECOVERY_MS) {
+      if (outage?.eligible && (!lossChecked || verificationExpired) && now - outage.since >= CONNECTION_RECOVERY_MS) {
         const pending = outage;
-        noticeSent = true;pending.verifiedAt=null;
-        if(transportStale)verifySource(pending);else announceLoss(pending);
+        lossChecked = true;pending.verifiedAt=null;
+        verifySource(pending);
       }
     }, 100);
-    return () => { stopped = true; healthProbe?.cancel(); cancelRender('connection_closed'); overlapPending.current = null; clearTimeout(retry); clearTimeout(release.current); clearInterval(watchdog); socket?.close(); cancelPriority?.(); };
+    return () => { stopped = true; healthProbe?.cancel(); cancelRender('connection_closed'); overlapPending.current = null; clearTimeout(retry); clearTimeout(closeWait); clearTimeout(release.current); clearInterval(watchdog); socket?.close(); cancelPriority?.(); };
   }, [enabled, planOnly, readyGame, activeGame, apiBase, announce, cancelPriority, setPriorityGate, pumpRadio, pumpOverlap, logEvent, cancelRender]);
   const test = () => {
     if (!state.current.occupied) announce('test', () => !state.current.occupied);

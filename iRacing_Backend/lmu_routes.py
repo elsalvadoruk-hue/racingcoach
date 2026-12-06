@@ -48,6 +48,16 @@ class ReplaySelection(BaseModel):
     lap_number: int = Field(ge=0, strict=True)
 
 
+class JournalStartRequest(BaseModel):
+    profile: Literal['standard', 'slip-test'] = 'standard'
+    require_idle: bool = Field(default=False, strict=True)
+
+
+class JournalStopRequest(BaseModel):
+    expected_profile: Literal['standard', 'slip-test'] | None = None
+    expected_path: str | None = Field(default=None, max_length=4096)
+
+
 class ReplayRequest(BaseModel):
     selections: list[ReplaySelection] = Field(min_length=2, max_length=6)
     points: int = Field(default=501, ge=3, le=1001, strict=True)
@@ -286,12 +296,18 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
         return await asyncio.to_thread(lambda: journal().status())
 
     @app.post("/api/lmu/live/journal/start")
-    async def start_lmu_journal():
-        return await asyncio.to_thread(lambda: journal().start())
+    async def start_lmu_journal(body: JournalStartRequest | None = Body(default=None)):
+        try:
+            return await asyncio.to_thread(lambda: journal().start(**(body.model_dump() if body else {})))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/lmu/live/journal/stop")
-    async def stop_lmu_journal():
-        return await asyncio.to_thread(lambda: journal().stop())
+    async def stop_lmu_journal(body: JournalStopRequest | None = Body(default=None)):
+        try:
+            return await asyncio.to_thread(lambda: journal().stop(**(body.model_dump(exclude_none=True) if body else {})))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/lmu/telemetry/files")
     async def get_lmu_files():

@@ -295,14 +295,24 @@ class LmuIrsdk:
         self.received_at = self.clock()
         if not self.normalised:
             # Journal exactly what was read, with the traffic actually used.
-            self.journal.write({**snapshot, 'traffic': traffic or {'status': 'UNAVAILABLE'}})
+            journal_frame = {**snapshot, 'traffic': traffic or {'status': 'UNAVAILABLE'}}
+            if getattr(self.journal, 'profile', None) == 'slip-test':
+                from slip_lmu_inputs import normalise_lmu_slip
+                # Explicit local test profile only. Capture the original section
+                # clocks before compatibility scoring can hold or replace them.
+                journal_frame['slip_test_identity'] = {
+                    'track_path': stable_id('track', str(raw.get('track_name') or '')[:256]),
+                    'car_path': stable_id('car', str(raw.get('vehicle_model') or '')[:256])}
+                self.journal.write(journal_frame, slip_observation=normalise_lmu_slip(raw))
+            else:
+                self.journal.write(journal_frame)
             try:
                 self.lap_verdicts.observe(snapshot)   # LMU's own lap verdict, for the recording analysis
             except Exception:
                 pass
         snapshot = self._hold_scoring(snapshot)
         # Preserve separate raw-section clocks. The normal compatibility frame
-        # and journal intentionally omit these new private dynamics fields.
+        # and standard journal omit these private dynamics fields.
         if os.getenv('IRACING_SLIP_SHADOW', '1') == '1':
             from slip_lmu_inputs import normalise_lmu_slip
             snapshot = dict(snapshot, slip_observation=normalise_lmu_slip(raw, live=not self.normalised))

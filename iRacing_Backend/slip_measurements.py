@@ -8,19 +8,22 @@ from __future__ import annotations
 
 import numpy as np
 
-from corner_events import RawLap
+from corner_events import RawLap,driver_input_lap
+from coaching_evidence import basis
 from slip_angle import gap_limit, number, stable_direction, vector
+from body_settling import measure_settling
 
-VERSION = 'slip_native_measurements_v3'
+VERSION = 'slip_native_measurements_v4'
 TURNIN_METHOD = 'relative_peak50_v1'
-STABILITY_METHOD = 'driving_stability_v1'
+STABILITY_METHOD = 'driving_stability_v2'
 MAX_SAMPLES = 216_000
 MAX_BYTES = 32 * 1024 * 1024
 MAX_WINDOW_S = 100.
 TURNIN_HOLD_S = .15
 PEDAL_ENDPOINT_TOLERANCE = float(np.finfo(np.float32).eps)
+SHOCK_CHANNELS = ('LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl')
 CHANNELS = ('SteeringWheelAngle', 'YawRate', 'Brake', 'Throttle', 'VertAccel',
-            'LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl')
+            'PitchRate', 'RollRate', *SHOCK_CHANNELS)
 PEDAL_METRICS = ('brake_release_m', 'brake_release_rate_per_s',
                  'throttle_start_m', 'throttle_ramp_per_s')
 METRICS = ('brake_at_turnin', 'corrections', 'relifts', 'settling_s', *PEDAL_METRICS)
@@ -30,7 +33,9 @@ _INVALID = object()
 def _result():
     return dict(version=VERSION, turnin_method=TURNIN_METHOD,
                 stability_method=STABILITY_METHOD, metrics=dict.fromkeys(METRICS),
-                turnin=None, metric_reasons={key: [] for key in METRICS}, reason_codes=[])
+                turnin=None, metric_reasons={key: [] for key in METRICS}, reason_codes=[],
+                body_motion=dict(method='vertical_response_v1',angular_state='not_observed'),
+                pedal_method='processed_only_v1',measurement_basis=None)
 
 
 def _reject(result, keys, reason):
@@ -245,12 +250,13 @@ def measure_inputs(raw, corner, window):
     Corrections and relifts reproduce driving_observations.observation's 0.15 s
     steering grid / 0.025 rad reversal threshold and 0.1 s throttle grid /
     0.15 drop + 0.05 recovery policy. These counts alone do not certify stability.
-    Settling preserves that module's 1 m/s² quiet, 0.2 s delay, 0.3 s hold with
-    >=0.002 m observed suspension travel; no measured body disturbance => None.
+    Settling preserves 1 m/s² quiet, 0.2 s delay, 0.3 s hold with >=0.002 m
+    suspension travel. Verified pitch/roll ringing may postpone recovery;
+    absent axes retain the existing measurement, incomplete evidence cannot.
     """
     result = _result()
     try:
-        if not isinstance(raw, RawLap) or raw.source not in ('NATIVE', 'IRACING_LIVE'):
+        if not isinstance(raw, RawLap) or raw.source not in ('NATIVE', 'IRACING_LIVE', 'LMU_PYTHON'):
             raise ValueError('NATIVE_SOURCE_REQUIRED')
         if type(corner) is not dict or type(window) is not dict:
             raise ValueError('WINDOW_INVALID')
@@ -265,6 +271,11 @@ def measure_inputs(raw, corner, window):
         clock, pct = _column(raw.time_s), _column(raw.pct)
         if len(clock) != len(pct) or len(clock) < 2 or type(raw.channels) is not dict:
             raise ValueError('SOURCE_INVALID')
+        intended,pedal=driver_input_lap(raw)
+        body_method=('driving_stability_v2' if any(name in raw.channels for name in ('PitchRate','RollRate'))
+                     else 'driving_stability_v1')
+        result['pedal_method']=pedal['method']
+        result['measurement_basis']=basis(pedal['method'],body_method)
         channels = {}
         used_bytes = clock.nbytes+pct.nbytes
         invalid = set()
@@ -272,7 +283,7 @@ def measure_inputs(raw, corner, window):
             if key not in raw.channels:
                 continue
             try:
-                values = _column(raw.channels[key])
+                values = _column(intended.channels[key] if key=='Throttle' else raw.channels[key])
                 if len(values) != len(clock):
                     raise ValueError('SOURCE_INVALID')
                 used_bytes += values.nbytes
@@ -331,29 +342,18 @@ def measure_inputs(raw, corner, window):
                     lifted = False
             result['metrics']['relifts'] = relifts
         vert, reason = _signal(channels, 'VertAccel', span)
-        shocks = [_signal(channels, key, span)[0] for key in CHANNELS[-4:]]
+        shocks = [_signal(channels, key, span)[0] for key in SHOCK_CHANNELS]
+        def optional_rate(key):
+            value=channels.get(key)
+            return value[span] if isinstance(value,np.ndarray) else value
+        recovered=measure_settling(t,vert,shocks,pitch_rate=optional_rate('PitchRate'),
+                                  roll_rate=optional_rate('RollRate'),tick_s=tick)
+        result['body_motion']={key:recovered[key] for key in ('method','angular_state')}
         if reason:
             _reject(result, ('settling_s',), reason)
-        elif not any(value is not None and np.ptp(value) >= .002 for value in shocks):
-            _reject(result, ('settling_s',), 'SUSPENSION_RESPONSE_UNOBSERVED')
         else:
-            deviation = np.abs(vert-float(np.median(vert)))
-            peak = int(np.argmax(deviation))
-            if deviation[peak] < 1.:
-                _reject(result, ('settling_s',), 'BODY_DISTURBANCE_UNOBSERVED')
-            else:
-                quiet = deviation < 1.
-                # Prefix counts preserve the existing inclusive endpoint rule.
-                failures = np.r_[0, np.cumsum(~quiet)]
-                for i in range(peak+1, len(t)):
-                    if t[i] < t[peak]+.2 or t[-1]-t[i] < .3:
-                        continue
-                    end = min(len(t), int(np.searchsorted(t, t[i]+.3))+1)
-                    if failures[end] == failures[i]:
-                        result['metrics']['settling_s'] = float(t[i]-t[peak])
-                        break
-                if result['metrics']['settling_s'] is None:
-                    _reject(result, ('settling_s',), 'SETTLING_NOT_OBSERVED')
+            result['metrics']['settling_s']=recovered['settling_s']
+            for code in recovered['reason_codes']:_reject(result,('settling_s',),code)
         return result
     except (ValueError, TypeError, OverflowError, IndexError, AttributeError) as exc:
         reason = str(exc) if str(exc) in {'NATIVE_SOURCE_REQUIRED', 'WINDOW_INVALID',

@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Optional
 import numpy as np
+from coaching_evidence import compatible_pedal_metrics
 from telemetry_types import LapSegment
 from analysis_models import AnalyzeRequest, SessionMode, session_policy
 
@@ -267,6 +268,7 @@ class CornerAnalysis:
             local_delta = float(delta[exit_idx] - delta[entry]) if reference and measurement_usable else None
             target_metrics = self._corner_metrics(target, entry, apex, exit_idx)
             reference_metrics = self._corner_metrics(reference, entry, apex, exit_idx) if reference else None
+            target_metrics,reference_metrics=compatible_pedal_metrics(target_metrics,reference_metrics)
             evidence, issue_type, driver_action = self._corner_evidence(
                 local_delta,
                 target_metrics,

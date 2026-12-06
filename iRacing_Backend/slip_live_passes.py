@@ -24,27 +24,46 @@ from slip_history import CHECKS, NUMERIC, clean_pass, digest
 from slip_inputs import SlipTrace
 from slip_pass_adapter import OPTIONAL_UNITS as PASS_OPTIONAL_UNITS, _window
 from slip_measurements import VERSION as MEASUREMENT_VERSION, measure_inputs
+from coaching_evidence import OPTIONAL_FIELDS as EVIDENCE_FIELDS, sample_optional
 from slip_vehicle_geometry import geometry
 
-VERSION = 'slip_live_pass_v5'
+VERSION = 'slip_live_pass_v6'
 OPTIONAL_UNITS = {**PASS_OPTIONAL_UNITS, 'PlayerIncidents': ('irsdk_IncidentFlags',)}
 MAX_SAMPLES = 4096
 MAX_CORNERS = 128
 MAX_JOBS_PER_INGEST = 8
 MAX_WINDOW_SECONDS = 180.
+# A bounded hole may leave independently measured corners usable. This limit
+# grants traversal continuity only; gap_limit still rejects any measurement
+# window crossing the hole. Both native and receipt clocks must satisfy it.
+MAX_LOCAL_GAP_S = .25
+MAX_BOUNDARY_POSITION_M = .1
 FRAME_FIELDS = ('session_time', 'distance_pct', 'lap_number', 'session_num', 'speed_mps',
+                'throttle_raw', 'brake_raw', 'gear', 'pitch_rate', 'roll_rate',
                 'brake', 'throttle', 'steering_rad', 'fuel_l', 'track_temp_c',
                 'tire_compound', 'track_wetness', 'brake_bias', 'abs_setting',
                 'tc_setting', 'incidents', 'incident_severity', 'on_track', 'on_pit_road', 'is_replay',
                 'traffic_context', 'setup_fingerprint', 'session_flags', 'track_surface',
                 'vert_accel_mps2', 'LF_shock', 'RF_shock', 'LR_shock', 'RR_shock')
-FIELD_CHANNELS = dict(speed_mps='Speed', brake='Brake', throttle='Throttle',
+FIELD_CHANNELS = dict(EVIDENCE_FIELDS, speed_mps='Speed', brake='Brake', throttle='Throttle',
     steering_rad='SteeringWheelAngle', fuel_l='FuelLevel', track_temp_c='TrackTempCrew',
     yaw_left_radps='YawRate', vert_accel_mps2='VertAccel',
     **{f'{wheel}_shock':f'{wheel}shockDefl' for wheel in ('LF','RF','LR','RR')},
     tire_compound='PlayerTireCompound', track_wetness='TrackWetness', brake_bias='dcBrakeBias',
     abs_setting='dcABS', tc_setting='dcTractionControl', incidents='PlayerCarMyIncidentCount')
 CORE = {'SessionTime':'s', 'LapDistPct':'%', 'VelocityX':'m/s', 'VelocityY':'m/s', 'YawRate':'rad/s'}
+
+
+@dataclass(frozen=True)
+class LiveSlipAttempt:
+    run_id: str
+    generation: int
+    session: str
+    lap: int
+    corner: str
+    window: str
+    stint_id: str | None
+    source_time_s: float
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,12 @@ class SlipLivePassProducer:
         self.practical_stint_serial = 0
         self.practical_stint_id = None
         self.practical_disconnected = False
+        self.gap_counts = dict(total=0, local=0, lap=0)
+        self.gap_max_s = 0.
+        self.gap_recent = deque(maxlen=8)
+        self.pending_attempts = []
+        self.boundary_positions = deque(maxlen=8)
+        self.boundary_position_count = 0
 
     def configure(self, identity, run_id, corners, track_length_m, *, nominal_hz=None,
                   session_text=None, setup=None, boundaries_verified=False):
@@ -215,12 +240,33 @@ class SlipLivePassProducer:
             return None, ['SOURCE_CHANNEL_OR_UNIT_UNVERIFIED']
         stamp, pct = number(sample.get('session_time')), number(sample.get('distance_pct'))
         lap, seq, session_num = number(sample.get('lap_number')), number(obs.get('sample_seq')), number(sample.get('session_num'))
-        if (stamp is None or stamp < 0 or pct is None or not 0 <= pct <= 1 or lap is None
+        if (stamp is None or stamp < 0 or pct is None or lap is None
                 or not lap.is_integer() or not 0 <= lap <= 100000):
             return None, ['SOURCE_POSITION_INVALID']
         if (number(obs.get('timestamp_s')) != stamp or number(obs.get('distance_pct')) != pct
                 or number(obs.get('lap')) != lap or obs.get('session_epoch') != self.run_id):
             return None, ['SOURCE_CLOCK_OR_SCOPE_MISMATCH']
+        if not 0 <= pct <= 1:
+            previous = self.previous
+            # The recorded SDK can advance Lap while LapDistPct is still a
+            # few centimetres negative. Use only a corroborated forward line
+            # crossing, within 10 cm and one normal source/receipt interval.
+            # Keep the original sample/observation intact; failure to verify
+            # any other channel below still invalidates the lap normally.
+            if (previous is None or previous['reason_codes'] or not -MAX_BOUNDARY_POSITION_M/self.length <= pct < 0
+                    or lap != previous['lap_number']+1 or previous['distance_pct'] < .99
+                    or not 0 < stamp-previous['session_time'] <= self.cadence_gap+1e-9
+                    or not 0 < now-previous['observed_at'] <= .1+1e-9
+                    or seq is None or seq <= previous['sample_seq']
+                    or session_num != previous['session_num']
+                    or number(obs.get('vx_mps')) is None or obs['vx_mps'] < 15
+                    or sample.get('on_track') is not True or sample.get('on_pit_road') is not False
+                    or sample.get('is_replay') is not False or sample.get('track_surface') != 3):
+                return None, ['SOURCE_POSITION_INVALID']
+            self.boundary_position_count += 1
+            self.boundary_positions.append(dict(lap=int(lap),session_time=stamp,tick=seq,
+                raw_distance_pct=pct,aligned_distance_pct=0.,correction_m=-pct*self.length))
+            pct = 0.
         reasons = []
         received = number(obs.get('received_monotonic_s'))
         if received is None or not 0 <= now-received < 1: reasons.append('SOURCE_RECEIPT_UNVERIFIED')
@@ -239,6 +285,9 @@ class SlipLivePassProducer:
         frame.update(session_time=stamp,distance_pct=pct,lap_number=int(lap),sample_seq=seq,session_num=session_num,
                      vx_mps=number(obs.get('vx_mps')),vy_mps=number(obs.get('vy_mps')),
                      yaw_left_radps=number(obs.get('yaw_left_radps')),observed_at=now,occurred_at=number(occurred_at))
+        optional = sample_optional(sample)
+        frame.update({field:number(value) for field,value in optional.items()})
+        frame['evidence_channels'] = tuple(EVIDENCE_FIELDS[field] for field in optional)
         verified_units = {**{key:(unit,) for key,unit in CORE.items()}, **OPTIONAL_UNITS}
         frame['verified_channels'] = tuple(k for k,allowed in verified_units.items()
                                             if units.get(k) in allowed and type(counts.get(k)) is int and counts.get(k) == 1)
@@ -266,9 +315,47 @@ class SlipLivePassProducer:
         frame['reason_codes'] = tuple(sorted(set(reasons)))
         return frame, reasons
 
+    def _local_gap(self, previous, frame, now, reasons):
+        """Attest unchanged observed state, never fill missing measurements."""
+        rejected = set()
+        dt = frame['session_time']-previous['session_time']
+        receipt_dt = now-previous['observed_at']
+        if not 0 < dt <= MAX_LOCAL_GAP_S+1e-9 or not 0 < receipt_dt <= MAX_LOCAL_GAP_S+1e-9:
+            rejected.add('GAP_DURATION_OR_RECEIPT_LIMIT')
+        if frame['lap_number'] != previous['lap_number']:
+            rejected.add('GAP_LAP_BOUNDARY')
+        if (set(reasons)-{'SOURCE_SAMPLE_GAP','LOW_SPEED'}
+                or set(previous['reason_codes'])-{'LOW_SPEED'}):
+            rejected.add('GAP_SOURCE_STATE_UNVERIFIED_OR_CHANGED')
+        if (frame['setup_fingerprint'] is None
+                or frame['setup_fingerprint'] != previous['setup_fingerprint']):
+            rejected.add('GAP_SETUP_UNVERIFIED_OR_CHANGED')
+        if (any('PlayerTireCompound' not in f['verified_channels']
+                or f['tire_compound'] is None for f in (previous,frame))
+                or frame['tire_compound'] != previous['tire_compound']
+                or any(frame[key] != previous[key] for key in ('brake_bias','abs_setting','tc_setting'))):
+            rejected.add('GAP_TIRE_OR_CONTROLS_CHANGED_OR_UNKNOWN')
+        return not rejected, sorted(rejected)
+
+    def _record_gap(self, previous, frame, now, local, rejected):
+        dt = frame['session_time']-previous['session_time']
+        scope = 'window' if local else 'lap'
+        self.gap_counts['total'] += 1
+        self.gap_counts['local' if local else 'lap'] += 1
+        self.gap_max_s = max(self.gap_max_s,dt)
+        # Bounded scalar evidence distinguishes a source hole from receipt
+        # delay on a future drive; it contains no raw arrays or private paths.
+        self.gap_recent.append(dict(scope=scope,dt_s=dt,receipt_dt_s=now-previous['observed_at'],
+            previous_session_time=previous['session_time'],session_time=frame['session_time'],
+            previous_tick=previous['sample_seq'],tick=frame['sample_seq'],
+            previous_lap=previous['lap_number'],lap=frame['lap_number'],
+            distance_m=(frame['distance_pct']-previous['distance_pct'])*self.length,
+            threshold_s=self.cadence_gap,local_limit_s=MAX_LOCAL_GAP_S,reason_codes=list(rejected)))
+
     def ingest(self, sample, *, now, occurred_at=None):
         """Return jobs, invalidated laps, and proven completed laps; no analysis."""
-        result = dict(jobs=(),invalidate_laps=(),completed_laps=(),reason_codes=[])
+        result = dict(jobs=(),invalidate_laps=(),completed_laps=(),attempts=(),reason_codes=[])
+        self.pending_attempts = []
         now = number(now)
         if self.key is None or self.config_reasons:
             result['reason_codes'] = self.last_reasons = list(getattr(self,'config_reasons',['NOT_CONFIGURED']))
@@ -345,17 +432,23 @@ class SlipLivePassProducer:
                     or 'SESSION_NUMBER_CHANGED' in reasons or 'LAP_TRANSITION_INVALID' in reasons):
                 self.blocked = True
                 invalid.update((self.session,value) for value in (lap,previous['lap_number']))
+        local_gap = False
         if previous is not None:
+            if 'SOURCE_SAMPLE_GAP' in reasons:
+                local_gap,rejected = self._local_gap(previous,frame,now,reasons)
+                self._record_gap(previous,frame,now,local_gap,rejected)
             compound = lambda value: (value.get('tire_compound')
                 if 'PlayerTireCompound' in value.get('verified_channels', ()) else None)
             if (frame['on_pit_road'] != previous['on_pit_road']
                     or frame['setup_fingerprint'] != previous['setup_fingerprint']
                     or compound(frame) != compound(previous)
-                    or any(code in reasons for code in ('SOURCE_SAMPLE_GAP', 'SOURCE_DISTANCE_RESET_OR_GAP',
+                    or 'SOURCE_SAMPLE_GAP' in reasons and not local_gap
+                    or any(code in reasons for code in ('SOURCE_DISTANCE_RESET_OR_GAP',
                         'INCIDENT_INCREASE', 'INCIDENT_COUNTER_RESET', 'SESSION_NUMBER_CHANGED'))):
                 self._split_practical_stint()
         frame['practical_stint_id'] = self.practical_stint_id
-        traversal_reasons = [reason for reason in reasons if reason != 'LOW_SPEED']
+        traversal_reasons = [reason for reason in reasons if reason != 'LOW_SPEED'
+                             and not (reason == 'SOURCE_SAMPLE_GAP' and local_gap)]
         if traversal_reasons:
             self.lap_clean = False
             invalid.add((self.session,lap))
@@ -405,7 +498,8 @@ class SlipLivePassProducer:
                                                 limit=MAX_JOBS_PER_INGEST-len(prior_jobs))
         self.emitted += len(jobs)
         self.last_reasons = sorted(set(reasons))
-        result.update(jobs=tuple(jobs),invalidate_laps=tuple(sorted(invalid)),reason_codes=self.last_reasons)
+        result.update(jobs=tuple(jobs),invalidate_laps=tuple(sorted(invalid)),
+                      attempts=tuple(self.pending_attempts),reason_codes=self.last_reasons)
         return result
 
     def _finish_windows(self,frame,now,lap,reasons,*,boundary_limit=None,limit=MAX_JOBS_PER_INGEST):
@@ -418,6 +512,11 @@ class SlipLivePassProducer:
             corner = self.corners[window['members'][0]]
             final_corner = self.corners[window['members'][-1]]
             if kind == 'exit': self.exit_times[corner['id']] = frame.get('occurred_at')
+            if kind == 'outcome':
+                # Even a bounded worker/ingest queue miss must supersede an old
+                # cue for this window. No metric or success is fabricated.
+                self.pending_attempts.append(LiveSlipAttempt(self.run_id,self.generation,self.session,lap,
+                    corner_key(corner,window),digest([VERSION,window]),self.practical_stint_id,frame['session_time']))
             if len(jobs) >= limit:
                 self.dropped += 1
                 reasons.append('WINDOW_QUEUE_LIMIT')
@@ -427,7 +526,10 @@ class SlipLivePassProducer:
             frames = list(self.frames)
             start = next((i for i,item in enumerate(frames) if item['distance_pct'] >= window['start_pct']),len(frames))
             frames = frames[max(0,start-1):]
-            why = set(self.lap_reasons) | set(reasons)
+            # Local holes are evaluated on the exact retained native bracket
+            # by analyze_live_pass, not carried into every later corner. A
+            # rejected gap remains in lap_reasons and still invalidates a lap.
+            why = set(self.lap_reasons) | (set(reasons)-{'SOURCE_SAMPLE_GAP'})
             if not self.lap_started: why.add('LAP_PARTIAL')
             why.add('LAP_NOT_COMPLETED')
             if not frames or frames[0]['distance_pct'] > window['start_pct']:
@@ -468,6 +570,10 @@ class SlipLivePassProducer:
                     blocked=self.blocked, paused=self.paused, reason_codes=list(self.last_reasons),
                     question_position=self.question_position(),
                     practical_stint_id=self.practical_stint_id,
+                    source_gaps=dict(schema_version=1,**self.gap_counts,max_dt_s=self.gap_max_s,
+                                     recent=[dict(row,reason_codes=list(row['reason_codes'])) for row in self.gap_recent]),
+                    boundary_positions=dict(total=self.boundary_position_count,
+                                            recent=[dict(row) for row in self.boundary_positions]),
                     learning_eligible=False, live_enabled=False)
 
 
@@ -502,6 +608,8 @@ def analyze_live_pass(job):
     for field, name in FIELD_CHANNELS.items():
         if all(name in f.get('verified_channels',()) for f in frames):
             channels[name] = np.array([number(f.get(field)) for f in frames],dtype=float)
+        elif field in EVIDENCE_FIELDS and any(name in f.get('evidence_channels',()) for f in frames):
+            channels[name] = np.full(len(frames),np.nan)
     raw = RawLap(stamp,distance,channels,1/hz,job.track_length_m,'IRACING_LIVE')
     # JSON is also a valid YAML mapping. Reuse the strict named-corner reader
     # with the already cached setup, never request another SDK session dump.
@@ -657,13 +765,16 @@ def analyze_live_pass(job):
             validity=validity,lap=job.lap,start_s=occurrence[0],end_s=occurrence[1],session=job.session,
             scope=digest(job.identity),corner=corner_key(corner,window),window=digest([VERSION,window]),
             geometry=digest(shape),calibration=digest([ANGLE_VERSION,'iracing_forward_left_v1',
-                                                     MEASUREMENT_VERSION,'ORIGIN_UNVERIFIED']),
+                MEASUREMENT_VERSION,(input_measurements or {}).get('measurement_basis'),'ORIGIN_UNVERIFIED']),
             tyre_epoch=digest([job.session,job.lap,'UNKNOWN_TYRE_EPOCH']),setup=setup,
             checks=checks,conditions=conditions,controls=controls,metrics=phase_metrics,
             practical=dict(schema_version=1,run_hash=digest(job.run_id),producer_generation=job.generation,
                 stint_id=job.practical_stint_id,window_complete=factual_window,
                 phase_complete=summary.get('phase_quality',{}).get(phase,{}).get('complete') is True,
                 phase_method=summary.get('phase_method'),traffic_clear=traffic_clear,
+                **({ 'measurement_basis':input_measurements['measurement_basis'],
+                     'settling_state':input_measurements['body_motion']['angular_state']}
+                   if input_measurements and input_measurements.get('measurement_basis') else {}),
                 exit_speed_mps=exit_speed_mps,window_kind=window.get('kind'),members=window.get('members'))))
         if row is not None:
             if job.kind == 'exit':

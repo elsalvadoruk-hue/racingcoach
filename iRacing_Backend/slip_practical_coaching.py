@@ -14,8 +14,11 @@ from statistics import median
 from slip_coaching import SlipCoaching, ACTION_FEATURES, _identity
 from slip_history import clean_pass, digest, finite
 from slip_live_passes import SlipLivePassProducer, VERSION as SOURCE_VERSION, corner_key
-from slip_practical import _clean, _group, _same_settings, _conditions
+from slip_lmu_passes import SlipLmuPassProducer
+from slip_practical import _clean, _group, _same_settings, _conditions, practical_source_allowed
 from slip_shadow import SlipShadow
+from coaching_evidence import current_evidence_usable
+
 
 VERSION = 'slip_observational_trial_v2'
 CONTRAST = {'brake_at_turnin': .05, 'entry_speed': 2.,
@@ -54,6 +57,8 @@ def _comparable(a, b):
 
 
 def _stable(good, baseline):
+    if not all(_body_evidence_usable(row) for row in (good,baseline)):
+        return False
     a,b=good['metrics'],baseline['metrics']
     if a['end_speed'] is None or b['end_speed'] is None or a['end_speed']<b['end_speed']-.5:
         return False
@@ -61,6 +66,13 @@ def _stable(good, baseline):
         if b[key] is not None and (a[key] is None or a[key]>b[key]+tolerance):
             return False
     return True
+
+
+def _body_evidence_usable(row):
+    """A missing legacy channel does not certify a newly observed unsettled body."""
+    state=(row.get('practical') or {}).get('settling_state')
+    return (state not in ('unavailable','unsettled') and
+            (state!='settled' or finite((row.get('metrics') or {}).get('settling_s')) is not None))
 
 
 def _rate_comparable(a, b, field):
@@ -192,10 +204,23 @@ def _rate_diagnostic(rows, now, *, kind):
     return None
 
 
-def _attach_chain(model, grouped, bindings):
+def _attach_chain(model, grouped, bindings, attempts=None):
     """Use actual encompassing outcomes on the exact two laps, never a sum."""
     if model['kind']!='corner':return None
     baseline,reference=model['_trial_baseline'],model['_trial_reference']
+    # A completed source attempt with no usable chain rows is evidence of an
+    # unavailable section, not permission to fall back to its quicker member.
+    connected=[(key,window) for key,(_,window) in bindings.items()
+               if window['kind']=='chain' and set(model['members']).issubset(window['members'])]
+    model['_connected_windows']=tuple(key for key,_ in connected)
+    for (corner_id,window_key),window in connected:
+        attempted=(attempts or {}).get((baseline['session'],corner_id,window_key,
+                                       baseline['practical']['stint_id']))
+        samples=[next(iter(rows.values())) for rows in grouped.values() if rows]
+        matching=[row for row in samples if (row['corner'],row['window'])==(corner_id,window_key)]
+        if not any(row['phase']=='entry' for row in matching) and (
+                matching or attempted and attempted['lap']>=baseline['lap']):
+            return 'CONNECTED_SECTION_UNAVAILABLE'
     for group,rows in grouped.items():
         sample=next(iter(rows.values()),None)
         if sample is None or sample['phase']!='entry':continue
@@ -207,7 +232,8 @@ def _attach_chain(model, grouped, bindings):
                 or latest['practical'].get('traffic_clear') is not True
                 or earlier['practical'].get('traffic_clear') is not True
                 or any(row['metrics'].get(key) is None for row in (latest,earlier)
-                       for key in ('time_s','time_error_s','end_speed'))):continue
+                       for key in ('time_s','time_error_s','end_speed'))):
+            return 'CONNECTED_SECTION_UNAVAILABLE'
         model['support']=model['support']+[earlier,latest]
         model['evidence_ids']=model['evidence_ids']+[earlier['id'],latest['id']]
         model['_chain_context']=dict(group=group,baseline=latest,reference=earlier,
@@ -258,21 +284,25 @@ class PracticalSlipCoaching(SlipCoaching):
         with shadow.lock:
             value=dict(key=self._lifecycle(shadow),run_id=shadow.run_id,generation=shadow.generation,
                 invalidated=frozenset(shadow.invalidated),safety=deepcopy(safety),
+                attempts=getattr(shadow,'attempts',{}),
                 available=shadow.producer.get('blocked') is False and shadow.producer.get('paused') is False)
         self._owner=shadow
         self._observed=value
 
     def process(self, shadow, producer, definitions, *, now):
-        if (type(shadow) is not SlipShadow or type(producer) is not SlipLivePassProducer
+        if (type(shadow) is not SlipShadow or type(producer) not in (SlipLivePassProducer, SlipLmuPassProducer)
                 or self._owner is not shadow or finite(now) is None):
             self.reason='LIVE_SOURCE_REQUIRED';return
         serial=self.serial
         with shadow.lock:
             key=self._lifecycle(shadow)
-            state=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed))
+            state=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed),
+                   getattr(shadow,'attempt_revision',0))
             raw_rows=tuple(shadow.rows.values())[-1800:]
+            attempts=getattr(shadow,'attempts',{})
         source_key=(producer.run_id,key[1],producer.generation,producer.practical_stint_id)
-        if (key!=source_key or producer.identity.get('game')!='iracing' or producer.blocked or producer.paused):
+        source_game = 'lmu' if type(producer) is SlipLmuPassProducer else 'iracing'
+        if (key!=source_key or producer.identity.get('game')!=source_game or producer.blocked or producer.paused):
             self.reason='SOURCE_GENERATION_CHANGED';return
         scope=digest(producer.identity)
         source_setup=(producer.previous or {}).get('setup_fingerprint')
@@ -289,14 +319,13 @@ class PracticalSlipCoaching(SlipCoaching):
             if row is None and isinstance(raw,dict) and not raw.get('sample') and not raw.get('replay_only'):
                 marker=clean_pass(raw)
                 meta=(marker or {}).get('practical',{})
-                if (marker is not None and marker['source']=='IRACING_LIVE' and marker['game']=='iracing'
-                        and marker['checks']['source_verified'] is True
+                if (marker is not None and practical_source_allowed(marker)
                         and marker['method'] in ('body_rear_v1','body_beta_v1')
                         and meta and (meta['window_complete'] is False or meta['phase_complete'] is False)):
                     # A newer incomplete source window is a tombstone, not
                     # permission to reuse an older complete bad traversal.
                     row=dict(marker,validity='INVALID')
-            if row is None or row['end_s']>now:
+            if row is None or row['end_s']>now or row['game']!=source_game:
                 continue
             meta=row['practical']
             if (row['session']!=producer.session or row['scope']!=scope
@@ -320,6 +349,10 @@ class PracticalSlipCoaching(SlipCoaching):
             rows=[row for row in lookup.values() if (group,row['session'],row['lap']) not in conflicts]
             retained.extend(rows)
             if not rows:continue
+            first=rows[0]
+            attempted=attempts.get((first['session'],first['corner'],first['window'],first['practical']['stint_id']))
+            if attempted and attempted['lap']>max(row['lap'] for row in rows):
+                continue  # A newer unavailable traversal cannot revive an old cue.
             corner,window=bindings[(rows[0]['corner'],rows[0]['window'])]
             selected=_select(rows,now,kind=window['kind'])
             diagnostic=_rate_diagnostic(rows,now,kind=window['kind'])
@@ -331,7 +364,7 @@ class PracticalSlipCoaching(SlipCoaching):
                 (diagnostics if candidate is diagnostic else models).append(candidate)
         vetoes=[]
         for model in models:
-            reason=_attach_chain(model,grouped,bindings)
+            reason=_attach_chain(model,grouped,bindings,attempts)
             if reason:vetoes.append(dict(model,conflict_reason=reason))
         rejected={model['_slip_trial'] for model in vetoes}
         models=sorted((model for model in models if model['_slip_trial'] not in rejected),
@@ -341,7 +374,8 @@ class PracticalSlipCoaching(SlipCoaching):
             scope=scope,setup_fingerprint=source_setup,session=producer.session)
         with shadow.lock:
             if (serial!=self.serial or self._owner is not shadow or key!=self._lifecycle(shadow)
-                    or state!=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed))
+                    or state!=(shadow.processed,frozenset(shadow.invalidated),frozenset(shadow.completed),
+                               getattr(shadow,'attempt_revision',0))
                     or source_key!=(producer.run_id,key[1],producer.generation,producer.practical_stint_id)
                     or producer.blocked or producer.paused
                     or source_setup!=(producer.previous or {}).get('setup_fingerprint')):
@@ -386,6 +420,10 @@ class PracticalSlipCoaching(SlipCoaching):
 
     def _model_source(self, model, current, *, require_candidate):
         if not self._source_current(current):return False
+        baseline_basis=(model.get('_trial_baseline',{}).get('practical') or {}).get('measurement_basis')
+        if (not current_evidence_usable(current[1])
+                or baseline_basis is not None and baseline_basis!=current[1].get('measurement_basis')):
+            return False
         published,observed=self._published,self._observed
         if (model.get('_slip_practical') is not True or model.get('_slip_serial')!=self.serial
                 or model.get('_source_key')!=published['key']
@@ -397,6 +435,22 @@ class PracticalSlipCoaching(SlipCoaching):
         if require_candidate and not any(row['_slip_trial']==model.get('_slip_trial')
                 and row['action']==model.get('action') for row in published['models']):
             return False
+        if require_candidate:
+            # Updated before worker queue submission, including dropped jobs.
+            # Check only this cue's evidence; unrelated corners stay usable.
+            for row in model['support']:
+                attempted=observed.get('attempts',{}).get((row['session'],row['corner'],row['window'],
+                                                          row['practical']['stint_id']))
+                if attempted and attempted['lap']>model['_latest_lap']:
+                    return False
+            supported={(row['corner'],row['window']) for row in model['support']}
+            baseline=model['_trial_baseline']
+            for corner,window in model.get('_connected_windows',()):
+                attempted=observed.get('attempts',{}).get((baseline['session'],corner,window,
+                                                          baseline['practical']['stint_id']))
+                if (attempted and attempted['lap']>=model['_latest_lap']
+                        and (corner,window) not in supported):
+                    return False
         return True
 
     def _conditions_current(self, model, frame):
@@ -509,6 +563,8 @@ class PracticalSlipCoaching(SlipCoaching):
                     or any(metrics.get(key) is None for key in ('time_s','time_error_s',feature))
                     or outcome['validity']!='VALID' or not _comparable(outcome,outcome_baseline)
                     or outcome['practical'].get('traffic_clear') is not True
+                    or not all(_body_evidence_usable(value) for value in
+                               (row,baseline,outcome,outcome_baseline))
                     or any(outcome['metrics'].get(key) is None for key in ('time_s','time_error_s'))):
                 assessment['excluded_passes']+=1;continue
             assessment['_deltas'].append(outcome['metrics']['time_s']-outcome_baseline['metrics']['time_s'])

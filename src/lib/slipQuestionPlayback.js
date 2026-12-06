@@ -6,7 +6,7 @@ const text = (value, limit) => typeof value === 'string' && value.length > 0 && 
 // narrows that authorization using the current source, never creates a result.
 export function createSlipQuestionPlayback(value, readState, clock = Date.now) {
   const target = value && { ...value };
-  let cancelled = !target || target.schema_version !== 1 || target.game !== 'iracing'
+  let cancelled = !target || target.schema_version !== 1 || !['iracing', 'lmu'].includes(target.game)
     || !text(target.run_id, 256) || !integer(target.generation) || !integer(target.lap) || target.lap > 100000
     || !text(target.corner_id, 96) || typeof target.available !== 'boolean'
     || ![target.observed_pct, target.next_corner_pct, target.issued_at_s, target.source_observed_at_s, target.start_by_s, target.expires_at_s].every(finite)
@@ -32,7 +32,7 @@ export function createSlipQuestionPlayback(value, readState, clock = Date.now) {
     // identifies it as older than the authorized answer, not a new transition.
     if (!admitted && scope.observed_at < target.source_observed_at_s) return 'pending';
     if (snapshot.run_id !== target.run_id || snapshot.lap_number !== target.lap
-      || scope.game !== 'iracing' || scope.run_id !== target.run_id || scope.generation !== target.generation
+      || scope.game !== target.game || scope.run_id !== target.run_id || scope.generation !== target.generation
       || scope.lap !== target.lap || scope.corner_id !== target.corner_id
       || scope.next_corner_pct !== target.next_corner_pct
       || snapshot.is_replay === true || snapshot.on_pit_road === true || snapshot.on_track === false
@@ -40,6 +40,8 @@ export function createSlipQuestionPlayback(value, readState, clock = Date.now) {
     if (scope.observed_at < lastObserved) return stop();
     const packet = current.packet;
     if (target.available && (!packet || packet.state !== 'completed' || !['VALID', 'PROVISIONAL'].includes(packet.validity)
+      || (target.game === 'lmu' && (packet.game !== 'lmu' || packet.source !== 'LMU_PYTHON'
+        || packet.source_basis !== 'lmu_sdk_body_beta_v1' || packet.method !== 'body_beta_v1'))
       || packet.run_id !== target.run_id || packet.generation !== target.generation || packet.lap !== target.lap
       || packet.corner_id !== target.corner_id || packet.completed_at !== target.completed_at
       || (target.comparison_token != null && packet.comparison_token !== target.comparison_token))) return stop();

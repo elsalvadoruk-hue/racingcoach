@@ -102,6 +102,12 @@ class DriverReportTests(unittest.TestCase):
             for observation in row['observations']:
                 observation['metrics']['input_version'] = 'driver-inputs-v2'
         report = build_driver_report(snapshot, 'iracing', 30, now=NOW)
+        self.assertEqual(report['style']['input_coverage']['pending_source_count'], 1)
+        self.assertEqual(report['style']['input_coverage']['current_source_count'], 0)
+        for row in snapshot['drives']:
+            for observation in row['observations']:
+                observation['metrics']['input_version'] = 'driver-inputs-v3'
+        report = build_driver_report(snapshot, 'iracing', 30, now=NOW)
         self.assertEqual(report['style']['input_coverage']['pending_source_count'], 0)
         self.assertEqual(report['style']['input_coverage']['current_source_count'], 1)
         self.assertEqual(build_driver_report(snapshot, 'iracing', 0, now=NOW)

@@ -95,10 +95,17 @@ class LiveQuestionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply['note']['context']['local_question']['result'],'data_unavailable')
         self.assertIn('최신 주행 표본',reply['warning'])
         self.now -= 1.01
-        self.feed(374,375)
+        self.feed(378,379)
         reply = await self.ask('gap')
         self.assertFalse(reply['note']['context']['local_question']['answer_facts'])
         self.assertNotIn('도',reply['note']['reply'])
+
+    async def test_short_gap_after_corner_preserves_its_measured_answer(self):
+        self.feed(0,370)
+        self.feed(374,375)
+        reply=await self.ask('local-gap')
+        self.assertTrue(reply['note']['context']['local_question']['answer_facts'])
+        self.assertIn('도',reply['note']['reply'])
 
 
 if __name__ == '__main__':unittest.main()

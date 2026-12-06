@@ -190,6 +190,25 @@ class ButtonRequestDiagnostics(BaseModel):
     missing_data_omitted: int = Field(default=0, ge=0, strict=True)
 
 
+class SpotterConnectionDiagnostics(BaseModel):
+    """Only bounded connection facts, never browser errors, paths or device IDs."""
+    model_config = {'extra': 'forbid'}
+    scope: Literal['SPOTTER_CONNECTION']
+    trigger: Literal['inactive_frame', 'frame_timeout', 'frame_delayed', 'socket_closed', 'socket_error']
+    outage_ms: float = Field(ge=0, le=120000, allow_inf_nan=False)
+    frame_age_ms: float = Field(ge=0, le=120000, allow_inf_nan=False)
+    frame_lag_ms: float | None = Field(default=None, ge=0, le=120000, allow_inf_nan=False)
+    socket_state: int | None = Field(default=None, ge=0, le=3, strict=True)
+    reconnects: int = Field(ge=0, le=255, strict=True)
+    health_result: Literal['live', 'paused', 'source_unavailable', 'wrong_game', 'timeout',
+                           'http_error', 'network_error', 'invalid_response', 'cancelled']
+    health_elapsed_ms: float = Field(ge=0, le=120000, allow_inf_nan=False)
+    health_http_status: int | None = Field(default=None, ge=100, le=599, strict=True)
+    health_sample_age_s: float | None = Field(default=None, ge=0, le=120, allow_inf_nan=False)
+    health_game_matches: bool | None = Field(default=None, strict=True)
+    health_run_matches: bool | None = Field(default=None, strict=True)
+
+
 class RadioDeliveryEvent(BaseModel):
     event_id: str = Field(min_length=1, max_length=160)
     run_id: str = Field(default='', max_length=80)
@@ -205,6 +224,7 @@ class RadioDeliveryEvent(BaseModel):
     dropped_parts: int = Field(default=0, ge=0, strict=True)
     diagnostics_dropped: int = Field(default=0, ge=0, strict=True)
     playback: RadioPlaybackDiagnostics | None = None
+    connection: SpotterConnectionDiagnostics | None = None
     waiting: RadioQueueDiagnostics | None = None
     button_request: ButtonRequestDiagnostics | None = None
     frontend_version: str | None = Field(default=None, max_length=64, pattern=r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
@@ -1288,6 +1308,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         session['session_type'] = session_type
         events = [{**e.model_dump(), 'feedback_context': context,
                    **({'waiting': e.waiting.model_dump(exclude_unset=True)} if e.waiting is not None else {}),
+                   **({'connection': e.connection.model_dump(exclude_unset=True)} if e.connection is not None else {}),
                    **({'session': session} if run_id and e.run_id == run_id else {})}
                   for e, context in zip(payload.events, contexts)]
         await asyncio.to_thread(coach.store.record_radio, events)
@@ -1485,15 +1506,21 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
             return {'accepted': coach.live.radio.ack(identifier, coach.live.clock())}
 
     @router.get('/spotter/link-health')
-    def spotter_link_health():
-        return coach.live.spotter_link_health()
+    async def spotter_link_health():
+        # Unrelated synchronous analysis/overlay routes can occupy FastAPI's
+        # shared worker limiter. Keep this bounded existing-source read apart.
+        return await asyncio.to_thread(coach.live.spotter_link_health)
 
     @router.websocket('/spotter/events')
     async def spotter_events(socket: WebSocket):
         await socket.accept()
-        with coach.live.lock:
-            coach.live.radio.welcome(coach.live.clock())
-        view = coach.live.spotter_status()
+        def initial_view():
+            with coach.live.lock:
+                coach.live.radio.welcome(coach.live.clock())
+            return coach.live.spotter_status()
+        # Waiting for the live lock on the ASGI thread also freezes HTTP health
+        # replies and WebSocket close/ping processing, even with a healthy source.
+        view = await asyncio.to_thread(initial_view)
         serial = view['serial']
         sent_at, signature = time.monotonic(), None
         compact = socket.query_params.get('compact') == '1'
@@ -1514,7 +1541,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                 view = {**compact_spotter_frame(view), 'compact': True}
             await socket.send_json({'type': 'ready', **view, 'events': [], 'backend_version': backend_version})
             while True:
-                view = coach.live.spotter_status(after=serial, should_publish=should_publish)
+                view = await asyncio.to_thread(coach.live.spotter_status, after=serial, should_publish=should_publish)
                 if view is not None:
                     if compact:
                         previous, view = view, compact_spotter_frame(view, previous)

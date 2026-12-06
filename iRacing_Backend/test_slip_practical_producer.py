@@ -66,7 +66,7 @@ class PracticalProducerTests(unittest.TestCase):
                     for frame in rest: frame['tire_compound'] = 1
                 elif change == 'setup':
                     for frame in rest: frame['setup_fingerprint'] = 'b'*24
-                elif change == 'gap': rest = rest[3:]
+                elif change == 'gap': rest = rest[5:]
                 else: producer.pause('REPLAY')
                 after, _, _ = feed(producer, rest)
                 self.assertTrue(after)

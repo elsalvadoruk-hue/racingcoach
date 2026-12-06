@@ -25,6 +25,9 @@ class JournalSource:
         with open(path, encoding='utf-8') as handle:
             for line in handle:
                 row = json.loads(line)
+                if row.get('type') == 'LIFECYCLE' and (
+                        row.get('capture_payload') == 'slip-source-v2' or row.get('radio_replay_supported') is False):
+                    raise ValueError('경량 슬립 원천 기록은 전체 교통 정보가 없어 무전 재생에 사용할 수 없습니다. LMU 슬립 테스트 검사로 확인하세요.')
                 if row.get('type') == 'SNAPSHOT':
                     self.rows.append(row)
                     if limit and len(self.rows) >= limit:
@@ -43,10 +46,10 @@ class JournalSource:
 
 
 def replay(path, limit=None, echo=print, traffic_dir=None):
+    source = JournalSource(path, limit)
     from lmu_irsdk import LmuIrsdk
     from live_telemetry import LiveTelemetry
 
-    source = JournalSource(path, limit)
     now = [0.]
     clock = lambda: now[0]
     sdk = LmuIrsdk(source_factory=lambda: source, clock=clock, normalised=True)
@@ -82,8 +85,11 @@ def main():
     parser.add_argument('--traffic-dir', type=Path)
     args = parser.parse_args()
     os.environ.setdefault('IRACING_TUNER_DB_PATH', os.path.join(tempfile.mkdtemp(prefix='lmu-replay-'), 'db.sqlite3'))
-    live, calls = replay(args.journal, args.limit, echo=(lambda *_: None) if args.quiet else print,
-                         traffic_dir=args.traffic_dir)
+    try:
+        live, calls = replay(args.journal, args.limit, echo=(lambda *_: None) if args.quiet else print,
+                             traffic_dir=args.traffic_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     print('traffic_dropped_rows', live.traffic_log.dropped_rows)
     print('state', live.state, '·', live.message)
     print('calls', dict(Counter((kind, key) for kind, key, _, _ in calls)))

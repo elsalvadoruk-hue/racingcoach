@@ -303,7 +303,7 @@ try:
     MEMORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 except OSError as exc:
     logger.warning("Could not create the data folder: %s", exc)
-APP_VERSION = "2.7.0"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
+APP_VERSION = "2.7.1"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
 
 
 def _configured_external_reference_dir() -> Path:
@@ -1349,11 +1349,12 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
             shared = {}
         from slip_auxiliary import VERSION as AUXILIARY_VERSION
         from slip_curves import VERSION as CURVE_VERSION
-        cache = shared.setdefault(('recorded_segment_v2', 'slip_kinematic_v1', AUXILIARY_VERSION, CURVE_VERSION, self.grid_points), {"grids": {}, "metrics": {}, "ids": {}})
+        from coaching_evidence import VERSION as EVIDENCE_VERSION
+        cache = shared.setdefault(('recorded_segment_v2', 'slip_kinematic_v1', AUXILIARY_VERSION, CURVE_VERSION, EVIDENCE_VERSION, self.grid_points), {"grids": {}, "metrics": {}, "ids": {}})
         self._grid_cache: dict[tuple, dict[str, np.ndarray[Any, Any]]] = cache["grids"]
         self._metric_cache: dict[tuple[Any, ...], dict[str, Any]] = cache["metrics"]
         self._grid_ids: dict[int, tuple[Any, tuple[Any, ...]]] = cache["ids"]
-        self._raw_lap_cache = shared.setdefault('raw_lap_segments_v2', {})
+        self._raw_lap_cache = shared.setdefault(('raw_lap_segments_v3',EVIDENCE_VERSION), {})
         self._handling_cache = shared.setdefault('handling_segments_v2', {})
         self._slip_trace_cache = shared.setdefault('slip_native_segments_v2', {})
         self._slip_reference_cache = cache.setdefault('slip_reference_v1', {})
@@ -3958,6 +3959,7 @@ async def app_lifespan(_app):
             # Stop owned parsers; unfinished recordings are retried next launch.
             await asyncio.to_thread(_driver_history_library.shutdown, wait=True, timeout=2.)
             await asyncio.to_thread(_driver_history_refresh.shutdown, wait=True, timeout=2.)
+            await asyncio.to_thread(_personal_best_library.shutdown, wait=True, timeout=2.)
             uploader.stop()
             await asyncio.to_thread(session_health.stop)
 
@@ -3998,13 +4000,20 @@ async def load_analysis(request: AnalyzeRequest, *, update_current_analysis: boo
         result, snapshot = await asyncio.to_thread(analyze_and_snapshot)
         # The automatic lap library is independent of manually assigned analysis
         # session types. It stores compact observed conditions, never raw samples.
+        snapshot_session = snapshot.get("session", {})
+        file_hash = str(snapshot_session.get("file_hash") or "")
+        try:
+            from personal_bests import PersonalBestStore, recording_records
+            personal = await asyncio.to_thread(recording_records, telemetry, file_hash)
+            if tuple(file_signature(path)) == tuple(telemetry.signature):
+                await asyncio.to_thread(PersonalBestStore().remember, personal)
+        except (OSError, ValueError, sqlite3.Error):
+            logger.warning('Personal best recording could not be saved')
         try:
             from workspace_personal_reference import index_telemetry
             await asyncio.to_thread(index_telemetry, telemetry)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.warning('Personal reference indexing failed: %s', exc)
-        snapshot_session = snapshot.get("session", {})
-        file_hash = str(snapshot_session.get("file_hash") or "")
         # Actual driving history is independent of the analysis mode and of the
         # optional memory save. Reuse the content hash already computed above.
         try:
@@ -4526,6 +4535,33 @@ register_refresh_routes(app, _driver_history_refresh, blocked=lambda: any(
     for game in ('iracing', 'lmu')))
 register_library_routes(app, _driver_history_library, blocked=lambda: any(
     _driver_history_refresh.status(game)['status'] == 'RUNNING' for game in ('iracing', 'lmu')))
+
+
+from personal_best_library import PersonalBestLibrary, register_routes as register_personal_best_routes
+
+
+def _personal_best_context(game, filename):
+    from personal_bests import scope_for
+    if Path(filename).name != filename or '/' in filename or '\\' in filename:
+        raise HTTPException(422, '주행 파일 이름이 올바르지 않습니다.')
+    with _history_activity.foreground():
+        paths = [path for path in _driver_history_recordings(game) if path.name == filename]
+        if len(paths) != 1:
+            raise HTTPException(404, '선택한 주행 파일을 찾을 수 없습니다.')
+        if game == 'lmu' and Path(str(paths[0]) + '.wal').exists():
+            raise HTTPException(409, 'LMU가 기록을 마친 뒤 최고기록을 확인할 수 있습니다.')
+        return scope_for(repository.load(paths[0]).metadata, game)
+
+
+def _personal_best_busy():
+    return _history_activity.reason() or any(
+        _driver_history_library.status(game)['status'] in {'SCANNING', 'RUNNING', 'WAITING', 'PAUSING'}
+        or _driver_history_refresh.status(game)['status'] == 'RUNNING'
+        for game in ('iracing', 'lmu'))
+
+
+_personal_best_library = PersonalBestLibrary(allowed_paths=_driver_history_recordings, can_run=_personal_best_busy)
+register_personal_best_routes(app, _personal_best_library, _personal_best_context)
 
 
 @app.middleware('http')

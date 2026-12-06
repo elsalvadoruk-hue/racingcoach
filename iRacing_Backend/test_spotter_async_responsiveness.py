@@ -1,0 +1,131 @@
+"""ASGI responsiveness under bounded synthetic lock and worker contention."""
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import anyio
+from fastapi import FastAPI, WebSocketDisconnect
+import httpx
+
+from voice_coach import register_voice_routes
+
+
+class FakeSocket:
+    query_params = {}
+
+    async def accept(self):
+        pass
+
+    async def send_json(self, value):
+        if value['type'] == 'spotter':
+            raise WebSocketDisconnect()
+
+
+class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
+    def app(self, status=None, lock=None):
+        def view(**kwargs):
+            return dict(serial=0, active=True, state=1, raw_state=1, run_id='synthetic',
+                        events=[], radio={}, settings={}, sent_at=time.time())
+
+        live = SimpleNamespace(lock=lock or threading.RLock(), clock=time.time,
+            radio=SimpleNamespace(welcome=lambda now: None), spotter_status=status or view,
+            spotter_link_health=lambda: dict(version=1, state='CONNECTED', connected=True,
+                link_state='DRIVING', sample_age_s=.01, game='lmu', run_id='synthetic'))
+        app = FastAPI()
+        with patch('voice_coach.SpotterAudio'), patch.object(app, 'include_router', wraps=app.include_router) as included:
+            register_voice_routes(app, SimpleNamespace(live=live, speech=None), None, None, None, None)
+        voice_router = included.call_args.args[0]
+
+        @app.get('/synthetic-control')
+        async def control():
+            return {'ok': True}
+
+        stream = next(route.endpoint for route in voice_router.routes if route.path == '/api/live-coach/spotter/events')
+        return app, stream, view
+
+    async def assert_control_responsive(self, stream, app, release):
+        # The fallback timer releases a broken implementation without hanging
+        # the test. The passing implementation releases through a real ASGI GET.
+        timer = threading.Timer(.4, release.set)
+        timer.start()
+        start = time.perf_counter()
+        task = asyncio.create_task(stream(FakeSocket()))
+        try:
+            await asyncio.sleep(.01)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                response = await client.get('/synthetic-control')
+            elapsed = time.perf_counter() - start
+            self.assertEqual(response.status_code, 200)
+            self.assertLess(elapsed, .2, f'ASGI event loop was blocked for {elapsed:.3f}s')
+        finally:
+            release.set(); timer.cancel()
+            await asyncio.wait_for(task, 2)
+
+    async def test_snapshot_wait_does_not_block_unrelated_asgi_control_request(self):
+        release = threading.Event()
+        calls = 0
+        app, _, view = self.app()
+
+        def slow_status(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                release.wait(1)
+            return view()
+
+        app, stream, _ = self.app(status=slow_status)
+        await self.assert_control_responsive(stream, app, release)
+
+    async def test_initial_welcome_lock_wait_does_not_block_asgi_control_request(self):
+        release, acquired = threading.Event(), threading.Event()
+        lock = threading.RLock()
+
+        def lock_owner():
+            with lock:
+                acquired.set()
+                release.wait(2)
+
+        owner = threading.Thread(target=lock_owner)
+        owner.start()
+        self.assertTrue(acquired.wait(1))
+        app, stream, _ = self.app(lock=lock)
+        try:
+            await self.assert_control_responsive(stream, app, release)
+        finally:
+            release.set(); owner.join(2)
+
+    async def test_source_health_not_queued_behind_unrelated_sync_route_workers(self):
+        app, _, _ = self.app()
+        release, acquired = threading.Event(), threading.Event()
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original = limiter.total_tokens
+        limiter.total_tokens = 1
+
+        def occupied_worker():
+            acquired.set(); release.wait(2)
+
+        worker = asyncio.create_task(anyio.to_thread.run_sync(occupied_worker))
+        timer = threading.Timer(.4, release.set)
+        timer.start()
+        try:
+            for _ in range(100):
+                if acquired.is_set():
+                    break
+                await asyncio.sleep(.002)
+            self.assertTrue(acquired.is_set())
+            start = time.perf_counter()
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                response = await client.get('/api/live-coach/spotter/link-health')
+            elapsed = time.perf_counter() - start
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()['connected'])
+            self.assertLess(elapsed, .2, f'Health GET waited {elapsed:.3f}s for unrelated workers')
+        finally:
+            release.set(); timer.cancel(); await worker; limiter.total_tokens = original
+
+
+if __name__ == '__main__':
+    unittest.main()

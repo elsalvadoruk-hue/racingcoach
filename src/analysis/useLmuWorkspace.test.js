@@ -296,6 +296,53 @@ describe('recordings arriving while the LMU screen stays open', () => {
     await tick(); await tick();
     expect(labRequest).toHaveBeenCalledTimes(calls);
   });
+
+  test.each([400, 404, 422])('bounds repeated session failure %s while retaining the error and catalog checks', async status => {
+    nextSession = async () => { throw unavailable(status); };
+    const { result } = await mount();
+    for (let i = 0; i < 9; i += 1) await tick();
+    expect(opened()).toHaveLength(1);
+    expect(result.current.error).toBe(`unavailable ${status}`);
+    expect(labRequest.mock.calls.filter(([route]) => route === 'files')).toHaveLength(10);
+    nextSession = async body => session(body.filename);
+    // Recheck an unchanged file after one minute: external validity/reference
+    // evidence can recover without the recording's bytes changing.
+    for (let i = 0; i < 3; i += 1) await tick();
+    expect(opened()).toHaveLength(2);
+    expect(result.current.selectedFile).toBe('old');
+    expect(result.current.error).toBe('');
+  });
+
+  test('retries a changed recording after two stable catalogs without waiting for the failure delay', async () => {
+    nextSession = async () => { throw unavailable(422); };
+    const { result } = await mount();
+    nextSession = async body => session(body.filename);
+    catalog = [recording('old', 2)];
+    await tick();
+    expect(opened()).toHaveLength(1);
+    await tick();
+    expect(result.current.selectedFile).toBe('old');
+    expect(opened()).toHaveLength(2);
+  });
+
+  test('an explicit retry bypasses the failure delay for the same recording', async () => {
+    nextSession = async () => { throw unavailable(422); };
+    const { result } = await mount();
+    nextSession = async body => session(body.filename);
+    await act(async () => { result.current.retryInitialization(); });
+    expect(opened()).toHaveLength(2);
+    expect(result.current.selectedFile).toBe('old');
+    expect(result.current.error).toBe('');
+  });
+
+  test('a temporary 409 still retries on the next catalog poll', async () => {
+    nextSession = async () => { throw unavailable(409); };
+    const { result } = await mount();
+    nextSession = async body => session(body.filename);
+    await tick();
+    expect(opened()).toHaveLength(2);
+    expect(result.current.selectedFile).toBe('old');
+  });
 });
 
 test('the first screen skips a newer recording without a valid lap and opens the newest one with laps', async () => {

@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 import threading
@@ -20,6 +21,7 @@ MAX_ROWS = 1800
 MAX_BYTES = 4_000_000
 RETENTION_S = 30 * 86400
 _LOCK = threading.RLock()
+SETTLING_STATES = frozenset(('not_observed','unavailable','unsettled','settled'))
 FEATURES = {
     'brake_start_m': (3., 'brake_earlier', 'brake_later'),
     'release_m': (3., 'release_earlier', 'release_later'),
@@ -55,6 +57,8 @@ def comparable(a, b, *, control=None, entry=True):
     if a.get('traffic') != 'SOLO' or b.get('traffic') != 'SOLO':
         return False
     if any(a.get(k) != b.get(k) for k in ('scope', 'window', 'kind', 'source')):
+        return False
+    if a.get('measurement_basis') != b.get('measurement_basis'):
         return False
     if (a.get('run'), a.get('lap')) == (b.get('run'), b.get('lap')):
         return False
@@ -107,6 +111,8 @@ def evaluate(pairs):
     """Discovery selects a direction; subsequent independent pairs must confirm it."""
     if len(pairs) < 4:
         return None
+    if any(not body_evidence_usable(row) for pair in pairs for row in pair):
+        return None
     cut = max(2, len(pairs)//2)
     differences = [b['metrics']['time_s']-a['metrics']['time_s'] for a, b in pairs]
     discovery = median(differences[:cut])
@@ -139,7 +145,8 @@ def evaluate(pairs):
                 evidence_laps=[[r.get('run'), r.get('lap')] for r in all_rows],
                 preferred_low=sign == 1, causal=False,
                 support=[{k: deepcopy(r.get(k)) for k in
-                          ('scope', 'window', 'kind', 'source', 'run', 'lap', 'setup', 'conditions', 'controls', 'metrics', 'traffic', 'created')}
+                          ('scope', 'window', 'kind', 'source', 'run', 'lap', 'setup', 'conditions', 'controls', 'metrics', 'traffic', 'created',
+                           'measurement_basis','settling_state') if k in r}
                          for r in all_rows[-24:]])
 
 
@@ -193,7 +200,8 @@ def setting_outcome(pairs):
             continue
         winners = [a if sign==1 else b for a,b in pairs]
         losers = [b if sign==1 else a for a,b in pairs]
-        safe = all(g['metrics']['time_s'] <= b['metrics']['time_s']+.04
+        safe = all(body_evidence_usable(g) and body_evidence_usable(b)
+                   and g['metrics']['time_s'] <= b['metrics']['time_s']+.04
                    and finite(g['metrics'].get('end_speed')) is not None and finite(b['metrics'].get('end_speed')) is not None
                    and g['metrics']['end_speed'] >= b['metrics']['end_speed']-.5
                    and all(finite(g['metrics'].get(k)) is not None and finite(b['metrics'].get(k)) is not None
@@ -213,7 +221,8 @@ def learn(rows):
         row['ordinal'] = n
     groups = defaultdict(list)
     for row in rows:
-        groups[(row.get('scope'), row.get('window'), row.get('kind'), row.get('source'))].append(row)
+        groups[(row.get('scope'), row.get('window'), row.get('kind'), row.get('source'),
+                row.get('measurement_basis'))].append(row)
     result = dict(state='LEARNING', observations=len(rows), eligible=sum(r.get('traffic') == 'SOLO' for r in rows),
                   technique=[], settings=[], chains=[], impacts=[])
     for values in groups.values():
@@ -273,6 +282,13 @@ def applicable(model, current):
     return False
 
 
+def body_evidence_usable(row):
+    """Absent legacy evidence is optional; measured body failure is not stability."""
+    state=row.get('settling_state')
+    return (state not in ('unavailable','unsettled') and
+            (state!='settled' or finite((row.get('metrics') or {}).get('settling_s')) is not None))
+
+
 def clean_row(row):
     """Persist only bounded codes/hashes and explicitly allowed numeric fields."""
     if not isinstance(row, dict):
@@ -285,7 +301,19 @@ def clean_row(row):
         return None
     if finite(row.get('lap')) is None or finite(row.get('created')) is None:
         return None
+    if ('measurement_basis' in row) != ('settling_state' in row):
+        return None
     result = {k: row[k] for k in (*strings, 'kind', 'source', 'lap', 'created')}
+    if 'measurement_basis' in row:
+        basis=row['measurement_basis']
+        if not isinstance(basis,str) or not re.fullmatch('[0-9a-f]{64}',basis):
+            return None
+        result['measurement_basis']=basis
+    if 'settling_state' in row:
+        state=row['settling_state']
+        if not isinstance(state,str) or state not in SETTLING_STATES:
+            return None
+        result['settling_state']=state
     result['traffic'] = 'SOLO' if row.get('traffic') == 'SOLO' else 'UNKNOWN'
     result['setup'] = row.get('setup') if isinstance(row.get('setup'), str) and len(row['setup']) <= 96 and row['setup'].isalnum() else None
     result['members'] = [s for s in row.get('members', []) if isinstance(s,str) and len(s) <= 24 and s.replace('_','').isalnum()][:3]

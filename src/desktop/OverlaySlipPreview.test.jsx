@@ -31,9 +31,18 @@ test('unknown or old backend cannot claim functional live settings', () => {
 });
 
 test('unsupported game and saving disable changes while retaining preferences', () => {
-  const view=render(<OverlaySlipPreview {...props} game="lmu"/>);
-  expect(screen.getByRole('status')).toHaveTextContent('iRacing에서 지원');
+  const view=render(<OverlaySlipPreview {...props} game="unknown"/>);
+  expect(screen.getByRole('status')).toHaveTextContent('지원하지 않는 게임');
   expect(screen.getByRole('switch',{name:/출구 테두리/})).toBeDisabled();
   view.rerender(<OverlaySlipPreview {...props} disabled/>);
   expect(screen.getByRole('switch',{name:/출구 테두리/})).toBeDisabled();
+});
+
+test('LMU uses the existing switches with the SDK body estimate explained', () => {
+  const onChange=jest.fn();
+  render(<OverlaySlipPreview {...props} game="lmu" onChange={onChange}/>);
+  expect(screen.getByRole('switch',{name:/코너 복기 카드/})).toBeEnabled();
+  expect(screen.getByText(/SDK 기준점의 차체/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('switch',{name:/출구 테두리/}));
+  expect(onChange).toHaveBeenCalledWith({border:false,card:true});
 });

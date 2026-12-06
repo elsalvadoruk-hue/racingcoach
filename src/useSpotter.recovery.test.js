@@ -75,7 +75,7 @@ test.each(['mandatory_repair', 'optional_repair'])('cold repair uses its loaded 
   utils.unmount();
 });
 
-test.each(['disconnect frame', 'socket closed'])('connection notice lets an already started result finish: %s', async mode => {
+test.each(['disconnect frame', 'socket closed'])('silent connection recovery lets an already started result finish: %s', async mode => {
   const utils = await setup();
   expect(delivery.mock.calls.some(([e, s]) => e.key === 'race_result' && s === 'started')).toBe(true);
   await act(async () => {
@@ -146,7 +146,7 @@ test('real overlap safety still interrupts the result', async () => {
   utils.unmount();
 });
 
-test('disconnect notice plays when audio is idle and is never deferred into a new session', async () => {
+test('disconnect stays silent when audio is idle and never defers a notice into a new session', async () => {
   const utils = await setup();
   await act(async () => players[0].onended());
   await act(async () => send(sockets[0], frame(false)));
@@ -154,40 +154,41 @@ test('disconnect notice plays when audio is idle and is never deferred into a ne
   for (let i = 0; i < 32; i += 1) {
     await act(async () => { jest.advanceTimersByTime(100); send(sockets[0], frame(false)); });
   }
-  expect(players).toHaveLength(2);
-  expect(delivery.mock.calls.some(([e, s]) => e.key === 'unavailable' && s === 'started')).toBe(true);
+  expect(players).toHaveLength(1);
+  expect(delivery).toHaveBeenCalledWith(expect.objectContaining({key:'unavailable'}),'cancelled','connection_notice_suppressed');
+  expect(delivery.mock.calls.some(([e, s]) => e.key === 'unavailable' && s === 'started')).toBe(false);
   await act(async () => { send(sockets[0], frame(true)); jest.advanceTimersByTime(300); });
-  expect(players).toHaveLength(2);
-  expect(players[1].pause).toHaveBeenCalled();
+  expect(players).toHaveLength(1);
   utils.unmount();
 });
 
-test('disabling radio also stops an idle connection notice that already started', async () => {
+test('disabling radio after silent loss leaves no connection notice to play', async () => {
   const utils = await setup();
   await act(async () => players[0].onended());
   await act(async () => send(sockets[0], frame(false)));
   for (let i = 0; i < 32; i += 1) {
     await act(async () => { jest.advanceTimersByTime(100); send(sockets[0], frame(false)); });
   }
-  expect(players).toHaveLength(2);
+  expect(players).toHaveLength(1);
   await act(async () => utils.result.current.spotter.toggle());
-  expect(players[1].pause).toHaveBeenCalled();
+  await act(async()=>jest.advanceTimersByTime(5000));
+  expect(players).toHaveLength(1);
+  expect(utils.result.current.spotter.enabled).toBe(false);
   utils.unmount();
 });
 
-test.each(['REPLAY', 'OFF_TRACK'])('explicit %s cancels an already playing connection notice', async linkState => {
+test.each(['REPLAY', 'OFF_TRACK'])('explicit %s keeps connection recovery silent', async linkState => {
   const utils = await setup();
   await act(async () => players[0].onended());
   for (let i = 0; i < 33; i += 1) {
     await act(async () => { send(sockets[0], frame(false)); jest.advanceTimersByTime(100); });
   }
-  expect(players).toHaveLength(2);
-  expect(players[1].pause).not.toHaveBeenCalled();
+  expect(players).toHaveLength(1);
   await act(async () => {
     send(sockets[0], { ...frame(false), link_state: linkState });
     jest.advanceTimersByTime(300);
   });
-  expect(players[1].pause).toHaveBeenCalledTimes(1);
+  expect(players).toHaveLength(1);
   expect(utils.result.current.spotter.enabled).toBe(true);
   utils.unmount();
 });

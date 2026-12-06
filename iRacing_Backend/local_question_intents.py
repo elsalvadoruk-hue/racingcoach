@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-VERSION = 21
+VERSION = 22
 # Alternatives describe intent, not exact sentences. More than one matching
 # intent is deliberately withheld; raw recognition text remains in the log.
 EXAMPLES = {
@@ -214,6 +214,9 @@ _OBSERVED_CORRECTIONS += tuple(
             ('잠은 열료', '남은 연료', 'fuel'),
             ('나은 열료', '남은 연료', 'fuel'),
             ('연료 몇니터 넣어야 될까', '연료 몇 리터 넣어야 될까', 'fuel_add'),
+        ]],
+        *[(raw, target, topic, '2026-12-06 사용자가 선택한 log026 전체 문장 보정') for raw, target, topic in [
+            ('다음은 열료', '남은 연료', 'fuel'),
         ]],
     ]
 )

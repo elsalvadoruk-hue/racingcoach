@@ -23,7 +23,8 @@ from analysis_lap_identity import lap_key,grid_lap,clean_windows_for
 
 # Only these native channels feed corner events and handling comparisons.
 # Other callers of raw_lap still receive every eligible channel by default.
-_CORNER_RAW_CHANNELS = ('Speed', 'SteeringWheelAngle', 'YawRate', 'LatAccel', 'Brake', 'Throttle', 'BrakeABSactive')
+_CORNER_RAW_CHANNELS = ('Speed', 'SteeringWheelAngle', 'YawRate', 'LatAccel', 'Brake', 'Throttle',
+                        'BrakeABSactive','ThrottleRaw','BrakeRaw','Gear')
 
 
 class LapAnalysis:

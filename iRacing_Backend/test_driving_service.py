@@ -72,7 +72,8 @@ class DrivingServiceTests(unittest.TestCase):
         definition=service.definitions[0]
         rows=passes()
         for row in rows:
-            row.update(scope=scope(IDENTITY,'LIVE'),window=definition['id'],entry_pct=.2)
+            row.update(scope=scope(IDENTITY,'LIVE'),window=definition['id'],entry_pct=.2,
+                       measurement_basis=service.current[1]['measurement_basis'],settling_state='not_observed')
         service.results={scope(IDENTITY,'LIVE'):learn(rows)}
         return service,sample
 
@@ -148,7 +149,10 @@ class DrivingServiceTests(unittest.TestCase):
     def test_lmu_withholds_new_learning_without_changing_existing_live_features(self):
         service=DrivingLearningService()
         service.ingest(dict(IDENTITY,game='lmu'),dict(frames()[0],lap_number=1),'run',CORNERS,1000,100.)
-        self.assertIsNone(service.current)
+        self.addCleanup(service.close)
+        self.assertEqual(service.current[0]['game'], 'lmu')
+        self.assertEqual(service.history.rows(), [])
+        self.assertFalse(service.frames)
         self.assertIsNone(service.thread)
 
 

@@ -20,6 +20,8 @@ import uuid
 import numpy as np
 from typing import Any, Optional
 from corner_measurements import CornerMeasurements
+from pedal_intent import reconcile_pedal
+from coaching_evidence import sample_optional,compatible_pedal_metrics
 from drill_history import DrillHistory
 from practice_metrics import TARGETS, KEPT_METRICS, evaluate
 
@@ -73,6 +75,13 @@ def measured_inputs(samples, plan, length):
     mapping = {'Brake': 'brake', 'Throttle': 'throttle', 'SteeringWheelAngle': 'steering_rad',
                'YawRate': 'yaw_rate', 'LatAccel': 'lat_accel', 'BrakeABSactive': 'abs_active',
                'speed_kph': 'speed_mps', 'time_s': 'session_time'}
+    optional=[sample_optional(s) for s in samples]
+    def evidence(field):
+        return np.array([s.get(field,np.nan) for s in optional],dtype=float) if any(field in s for s in optional) else None
+    driver=reconcile_pedal(np.array([s.get('session_time',np.nan) for s in samples]),
+        np.array([s.get('throttle',np.nan) for s in samples]),raw=evidence('throttle_raw'),
+        gear=evidence('gear'),raw_verified=True)
+    grid['_driver_input_method']=driver['method']
     for channel, key in mapping.items():
         values = np.array([_num(s.get(key)) if _num(s.get(key)) is not None else np.nan for s in samples])
         if channel == 'speed_kph':
@@ -84,12 +93,14 @@ def measured_inputs(samples, plan, length):
             grid[channel][~covered] = np.nan
         else:
             grid[channel] = np.interp(positions, observed, values, left=np.nan, right=np.nan)
+    grid['_driver_throttle']=np.interp(positions,observed,driver['values'],left=np.nan,right=np.nan)
     indices = [int(np.argmin(abs(positions - ((plan[k] - start) % 1)))) for k in ('entry_pct', 'apex_pct', 'exit_pct')]
     if not indices[0] < indices[1] < indices[2] or not np.all(covered[indices[0]:indices[2] + 1]):
         return {}
     engine = CornerMeasurements()
     engine.track_length_m = length
     values = engine._compute_corner_metrics(grid, *indices)
+    values,_=compatible_pedal_metrics(values,plan.get('base_metrics') or {})
     # ABS must be observed throughout braking, rather than averaging a partially missing channel.
     entry = slice(indices[0], indices[1] + 1)
     braking = grid['Brake'][entry] > BRAKE_ON

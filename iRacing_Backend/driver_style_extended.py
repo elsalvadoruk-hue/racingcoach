@@ -96,13 +96,15 @@ def _reversals(time, values, amplitude, hold):
     return count
 
 
-def measure_extended(telemetry,start,end,*,time,eligible,game,rate,sampling):
+def measure_extended(telemetry,start,end,*,time,eligible,game,rate,sampling,pedal_inputs=None):
     channels=telemetry.channels
     count=len(channels['SessionTime'])
     result=empty_axes()
     cache={}
+    pedal_inputs=pedal_inputs or {}
 
     def array(name):
+        if name in pedal_inputs:return pedal_inputs[name]['values']
         if name not in cache:
             try:
                 raw=np.asarray(channels[name])
@@ -138,6 +140,10 @@ def measure_extended(telemetry,start,end,*,time,eligible,game,rate,sampling):
         native_rate=min(rates)
         axis.update(sampling_hz=native_rate,timing_uncertainty_s=round(2./native_rate,6))
         valid=eligible.copy()
+        for key in names:
+            if key in pedal_inputs:
+                valid &= pedal_inputs[key]['valid']
+                axis['reason_codes'].extend(pedal_inputs[key]['reason_codes'])
         pits=array('OnPitRoad')
         if pits is None:
             axis['reason_codes']=['PIT_STATE_UNAVAILABLE'];return None

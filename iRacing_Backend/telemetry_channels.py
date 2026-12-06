@@ -66,6 +66,8 @@ ANALYSIS_CHANNELS = {
     "SteeringWheelAngle",
     "Yaw",
     "YawRate",
+    "PitchRate",
+    "RollRate",
     "LatAccel",
     "LongAccel",
     "VertAccel",

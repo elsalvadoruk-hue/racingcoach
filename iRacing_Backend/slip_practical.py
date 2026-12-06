@@ -1,4 +1,4 @@
-"""Source-owned, descriptive slip estimates for ordinary iRacing driving.
+"""Source-owned, descriptive slip estimates for ordinary live driving.
 
 This capability is separate from physically validated learning. A caller must
 authenticate the live publication before setting ``trusted_live``. JSON flags,
@@ -16,6 +16,8 @@ from slip_history import CHECKS, MAX_ROWS, NUMERIC, _HASH, clean_pass, digest, f
 
 VERSION = 'slip_practical_v1'
 CAPABILITY = 'estimated_observation'
+LMU_SOURCE_BASIS = 'lmu_sdk_body_beta_v1'
+LMU_BODY_LABEL = '차체 슬립각 추정'
 MAX_PRIOR = 120
 _GROUP = ('game', 'source', 'session', 'scope', 'corner', 'window', 'phase',
           'method', 'geometry', 'calibration', 'setup')
@@ -27,6 +29,23 @@ _METRICS = ('time_s', 'entry_speed', 'end_speed', 'corrections', 'relifts', 'set
 def _text(value, limit=96):
     return (isinstance(value, str) and 0 < len(value) <= limit
             and value == value.strip() and all(c.isprintable() for c in value))
+
+
+def practical_source_allowed(row):
+    """Recognize source-owned estimates, without granting live authentication.
+
+    The caller must still authenticate the private publication. LMU observes
+    the SDK velocity point; its source basis grants no strict physical check.
+    """
+    if not isinstance(row, dict) or not isinstance(row.get('checks'), dict):
+        return False
+    if row.get('game') == 'iracing' and row.get('source') == 'IRACING_LIVE':
+        return row.get('method') in ('body_rear_v1', 'body_beta_v1') and row['checks'].get('source_verified') is True
+    meta = row.get('practical')
+    return (row.get('game') == 'lmu' and row.get('source') == 'LMU_PYTHON'
+            and row.get('method') == 'body_beta_v1' and isinstance(meta, dict)
+            and meta.get('source_basis') == LMU_SOURCE_BASIS
+            and all(row['checks'].get(key) is False for key in CHECKS))
 
 
 def _clean(raw, *, exit_only=False):
@@ -46,9 +65,7 @@ def _clean(raw, *, exit_only=False):
         row = clean_pass(raw)
     except (TypeError, ValueError, OverflowError, RecursionError):
         return None
-    if (row is None or row['source'] != 'IRACING_LIVE' or row['game'] != 'iracing'
-            or row['checks']['source_verified'] is not True
-            or row['method'] not in ('body_rear_v1', 'body_beta_v1')):
+    if row is None or not practical_source_allowed(row):
         return None
     meta = raw.get('practical')
     if (not isinstance(meta, dict) or type(meta.get('schema_version')) is not int
@@ -62,6 +79,10 @@ def _clean(raw, *, exit_only=False):
     row['practical'] = {key: meta[key] for key in
                         ('schema_version', 'run_hash', 'producer_generation', 'stint_id',
                          'phase_method', 'window_complete', 'phase_complete')}
+    for key in ('measurement_basis','settling_state'):
+        if key in meta:row['practical'][key]=meta[key]
+    if row['game'] == 'lmu':
+        row['practical']['source_basis'] = meta['source_basis']
     if 'traffic_clear' in meta:
         row['practical']['traffic_clear'] = meta['traffic_clear'] if type(meta['traffic_clear']) is bool else None
     if 'exit_speed_mps' in meta:
@@ -78,7 +99,8 @@ def _clean(raw, *, exit_only=False):
 
 def _group(row):
     return tuple(row[key] for key in _GROUP) + tuple(row['practical'][key] for key in
-                                                   ('run_hash', 'producer_generation', 'stint_id', 'phase_method'))
+                                                   ('run_hash', 'producer_generation', 'stint_id', 'phase_method')) + (
+                                                       row['practical'].get('measurement_basis'),)
 
 
 def _unavailable(reason):
@@ -230,8 +252,8 @@ def _build(row, previous_rows, *, epoch, exit_at, run_id, kind,
                  corner=current['corner'], window=current['window'], kind=kind,
                  comparison=comparison, exit_at=float(exit_at), outcome_ready=not exit_only,
                  delta_s=delta_s, capability=CAPABILITY)
-    presentation = dict(event, schema_version=2, source='IRACING_LIVE', run_id=run_id,
-                        method=current['method'], method_label=METHOD_LABELS[current['method']],
+    presentation = dict(event, schema_version=2, source=current['source'], run_id=run_id,
+                        method=current['method'], method_label=LMU_BODY_LABEL if current['game'] == 'lmu' else METHOD_LABELS[current['method']],
                         phase=current['phase'], phase_label=PHASE_LABELS[current['phase']],
                         peak_deg=peak, reference_peak_deg=reference,
                         delta_deg=peak-reference if reference is not None else None,
@@ -242,6 +264,8 @@ def _build(row, previous_rows, *, epoch, exit_at, run_id, kind,
                         metric_comparisons=metric_comparisons,
                         checks=deepcopy(current['checks']), replay_only=False, sample=False,
                         success_claim=False, learning_eligible=False)
+    if current['game'] == 'lmu':
+        presentation.update(game='lmu', source_basis=LMU_SOURCE_BASIS)
     presentation = clean_practical_presentation(presentation, event)
     if presentation is None:
         return _unavailable('PRESENTATION_INVALID')
@@ -259,19 +283,24 @@ def clean_practical_presentation(value, event=None):
     """Validate render data, not source authenticity or display authorization."""
     if (not isinstance(value, dict) or value.get('schema_version') != 2
             or type(value.get('schema_version')) is not int
-            or value.get('capability') != CAPABILITY or value.get('source') != 'IRACING_LIVE'
+            or value.get('capability') != CAPABILITY or value.get('source') not in ('IRACING_LIVE', 'LMU_PYTHON')
             or any(value.get(key) is not False for key in
                    ('replay_only', 'sample', 'success_claim', 'learning_eligible'))
             or type(value.get('outcome_ready')) is not bool
             or not value['outcome_ready'] and value.get('kind') != 'border'):
         return None
+    game = value.get('game', 'iracing')
+    if not practical_source_allowed(dict(game=game, source=value.get('source'), method=value.get('method'),
+        checks=value.get('checks'), practical={'source_basis': value.get('source_basis')})):
+        return None
+    label = LMU_BODY_LABEL if game == 'lmu' else METHOD_LABELS.get(value.get('method'))
     if (type(value.get('epoch')) is not int or not 0 <= value['epoch'] <= 2**31-1
             or type(value.get('lap')) is not int or not 0 <= value['lap'] <= 100000
             or any(not _text(value.get(key)) for key in ('pass_id', 'model_id', 'corner', 'window'))
             or not _text(value.get('run_id'), 256) or value.get('kind') not in ('card', 'border')
             or value.get('method') not in ('body_rear_v1', 'body_beta_v1')
             or not isinstance(value.get('phase'), str) or value['phase'] not in PHASE_LABELS
-            or value.get('method_label') != METHOD_LABELS.get(value.get('method'))
+            or value.get('method_label') != label
             or value.get('phase_label') != PHASE_LABELS.get(value.get('phase'))
             or not _text(value.get('corner_label'), 32) or not _text(value.get('window_label'), 64)
             or value.get('reference_label') != '최근 같은 코너 통과'):
@@ -316,7 +345,7 @@ def clean_practical_presentation(value, event=None):
     checks = value.get('checks')
     notes, differences = value.get('condition_notes'), value.get('condition_differences')
     if (not isinstance(checks, dict) or any(type(checks.get(key)) is not bool for key in CHECKS)
-            or checks['source_verified'] is not True or not isinstance(notes, list) or len(notes) > 16
+            or not isinstance(notes, list) or len(notes) > 16
             or any(not _text(note, 48) for note in notes) or len(set(notes)) != len(notes)
             or not isinstance(differences, list) or len(differences) != 7):
         return None
@@ -374,4 +403,6 @@ def clean_practical_presentation(value, event=None):
                   metric_comparisons=clean_comparisons,
                   replay_only=False, sample=False, success_claim=False, learning_eligible=False,
                   outcome_ready=value['outcome_ready'])
+    if game == 'lmu':
+        result.update(game='lmu', source_basis=LMU_SOURCE_BASIS)
     return result

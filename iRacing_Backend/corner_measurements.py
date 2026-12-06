@@ -53,6 +53,9 @@ class CornerMeasurements:
                 values[~np.asarray(support, dtype=bool)] = np.nan
             return values
         brake, throttle, steering = channel("Brake"), channel("Throttle"), channel("SteeringWheelAngle")
+        response_throttle=throttle
+        if '_driver_throttle' in grid:
+            throttle=channel('_driver_throttle')
         yaw_rate, lat_accel, speed = channel("YawRate"), channel("LatAccel"), channel("speed_kph")
         abs_values = channel("BrakeABSactive") if "BrakeABSactive" in grid else None
         abs_active = abs_values > 0.5 if abs_values is not None else None
@@ -114,10 +117,12 @@ class CornerMeasurements:
             event = events[key]
             return int(np.argmin(abs(grid['distance_pct'] - event['pct']))) if event else None
 
+        response_full=np.flatnonzero(response_throttle[apex:post_exit+1]>.95)
+        response_full=apex+int(response_full[0]) if len(response_full) else None
         if events is not None:
             brake_start, brake_release, full_throttle = (event_index(key) for key in
                                                         ('brake_start', 'brake_release', 'full_throttle'))
-        zones = self._brake_and_drive_zones(grid, channel, brake, throttle, speed, time_axis, brake_start, brake_release, full_throttle)
+        zones = self._brake_and_drive_zones(grid, channel, brake, response_throttle, speed, time_axis, brake_start, brake_release, response_full)
 
         native = {}
         slip = self._slip_lap_for(grid) if hasattr(self, '_slip_lap_for') else None
@@ -131,6 +136,7 @@ class CornerMeasurements:
         if events is not None:
             native = {key + '_pct': events[key]['pct'] if events[key] else None for key in event_names}
             native.update(abs_duty_pct=round_or_none(events['abs_time_share'], 1),
+                          driver_input_method=events.get('driver_input_method','processed_only_v1'),
                           abs_observed_share=events['abs_observed_share'],
                           coast_time_s=round_or_none(events['coast_time_s'], 3),
                           throttle_relifts=events['relifts'],
@@ -160,6 +166,7 @@ class CornerMeasurements:
             "throttle_relifts": throttle_relifts if np.all(np.isfinite(throttle[exit_slice])) else None,
             "steering_corrections": corrections if np.all(np.isfinite(steering_segment)) else None,
             "event_source": raw.source if raw is not None else 'GRID',
+            "driver_input_method": grid.get('_driver_input_method','processed_only_v1'),
             "event_uncertainty_m": {key: None for key in event_names},
             "abs_observed_share": None,
             "min_speed_pct": float(grid['distance_pct'][entry + np.nanargmin(speed[corner_slice])])

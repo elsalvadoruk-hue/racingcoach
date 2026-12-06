@@ -80,7 +80,9 @@ CHANNELS = {
     **{f'{w}_rumble': f'Tire{w}_RumblePitch' for w in ('LF','RF','LR','RR')},
     'session_time': 'SessionTime', 'session_num': 'SessionNum', 'lap_number': 'Lap',
     'distance_pct': 'LapDistPct', 'speed_mps': 'Speed', 'brake': 'Brake',
-    'throttle': 'Throttle', 'steering_rad': 'SteeringWheelAngle', 'steering_lock_ratio': 'SteeringLockRatio', 'gear': 'Gear',
+    'throttle': 'Throttle', 'throttle_raw': 'ThrottleRaw', 'brake_raw': 'BrakeRaw',
+    'pitch_rate': 'PitchRate', 'roll_rate': 'RollRate',
+    'steering_rad': 'SteeringWheelAngle', 'steering_lock_ratio': 'SteeringLockRatio', 'gear': 'Gear',
     'fuel_l': 'FuelLevel', 'virtual_energy_pct': 'VirtualEnergyPct', 'brake_bias': 'dcBrakeBias', 'abs_setting': 'dcABS',
     'tc_setting': 'dcTractionControl', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
     'is_replay': 'IsReplayPlaying', 'track_temp_c': 'TrackTempCrew',
@@ -877,9 +879,13 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.state = 'UNAVAILABLE'
             self.message = str(exc) if isinstance(exc, RuntimeError) else '실시간 패키지 설치 필요 · 설치.bat를 실행하세요.'
         last_read = None   # end of the last tick that read data; a long gap starves the 2 s LMU window
+        sample_deadline = None
+        sample_period = 1 / self.SAMPLE_RATE_HZ
         while not self.stop_event.is_set():
+            iteration_started = time.monotonic()
             self._poll_hotkey()
             if sdk is None:
+                sample_deadline = None
                 self.stop_event.wait(.05)
                 continue
             try:
@@ -889,13 +895,16 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 ticked = self._tick(sdk)
                 last_read = time.monotonic() if ticked else None
                 if ticked is False:
+                    sample_deadline = None
                     self.stop_event.wait(1)
                     continue
                 if ticked is None:
+                    sample_deadline = None
                     self.stop_event.wait(.5)
                     continue
             except Exception:
                 last_read = None
+                sample_deadline = None
                 # A logic error here looks like a reconnect to the driver; keep the cause.
                 failure = time.monotonic()
                 if failure - self._logged_failure >= 10:
@@ -909,7 +918,24 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 except Exception:
                     pass
                 self.stop_event.wait(1)
-            self.stop_event.wait(1 / 30)
+                self.stop_event.wait(1 / 30)
+                continue
+            if getattr(sdk, 'game', None) == 'lmu':
+                # The existing shared buffer is read once per scheduled tick.
+                # Include hotkey/read/processing time instead of adding a full
+                # sleep after it. Carry wake-up error to the next deadline;
+                # Windows waits may still wake later than requested.
+                finished = time.monotonic()
+                sample_deadline = (iteration_started + sample_period if sample_deadline is None
+                                   else sample_deadline + sample_period)
+                if sample_deadline <= finished:
+                    # A stalled worker cannot recover missed source samples.
+                    # Skip old slots rather than issue a catch-up read burst.
+                    sample_deadline += (math.floor((finished - sample_deadline) / sample_period) + 1) * sample_period
+                self.stop_event.wait(sample_deadline - finished)
+            else:
+                sample_deadline = None
+                self.stop_event.wait(1 / 30)
         if sdk is not None:
             sdk.shutdown()
         self.state = 'STOPPED'

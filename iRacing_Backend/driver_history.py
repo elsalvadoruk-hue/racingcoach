@@ -140,7 +140,7 @@ def _metrics(value):
     if 'calculation_version' in value:
         version['calculation_version'] = _choice(value['calculation_version'], {'observed-metrics-v2', 'observed-metrics-v3', 'observed-metrics-v4'})
     if 'input_version' in value:
-        version['input_version'] = _choice(value['input_version'], {'driver-inputs-v2'})
+        version['input_version'] = _choice(value['input_version'], {'driver-inputs-v2','driver-inputs-v3'})
     replay_options = {'CONFIRMED_NON_REPLAY', 'UNKNOWN', 'MIXED', 'CONFIRMED_REPLAY', 'INVALID'}
 
     def replay_fields(item):

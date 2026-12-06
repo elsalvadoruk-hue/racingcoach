@@ -8,7 +8,7 @@ from speech_default_mappings import DEFAULTS
 
 
 class DefaultMappingsTests(unittest.TestCase):
-    def test_all_thirteen_promoted_examples_work_without_a_private_dictionary(self):
+    def test_all_promoted_examples_work_without_a_private_dictionary(self):
         examples = [
             ('피트 연료 시보리터.', 'fuel_set'), ('키트 슬리 타이어 교체.', 'tires_set'),
             ('키트 슬립 타이이어로 교체.', 'tires_set'), ('피트 연료 시5 리터 주유.', 'fuel_set'),
@@ -17,6 +17,8 @@ class DefaultMappingsTests(unittest.TestCase):
             ('현재 패스트랩은.', 'best'), ('베스트랩븐.', 'best'),
             ('스트랩 알려줘.', 'best'), ('피트 타이어 교체취.', 'clear_tires'),
             ('밥찰랑 거리.', 'ahead'),
+            ('에스트랩.', 'best'), ('피트 시버리터 주유.', 'fuel_set'),
+            ('기차와의 거리.', 'behind'), ('트 타이어 교체취.', 'clear_tires'),
         ]
         self.assertEqual(len(DEFAULTS), len(examples))
         with tempfile.TemporaryDirectory() as folder:

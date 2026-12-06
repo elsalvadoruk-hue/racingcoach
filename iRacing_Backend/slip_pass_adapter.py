@@ -17,6 +17,7 @@ from slip_angle import gap_limit, number
 from slip_history import CHECKS, NUMERIC, MAX_ROWS, clean_pass, digest
 from slip_inputs import iracing_native
 from slip_measurements import VERSION as MEASUREMENT_VERSION, measure_inputs
+from coaching_evidence import OPTIONAL_UNITS as EVIDENCE_UNITS, verified_optional
 
 VERSION = 'slip_native_pass_v2'
 MAX_CORNERS = 128
@@ -24,7 +25,7 @@ MAX_LAPS = 120
 MAX_OBSERVATIONS = 1800
 CORE_UNITS = {'SessionTime': ('s',), 'LapDistPct': ('%',), 'VelocityX': ('m/s',),
               'VelocityY': ('m/s',), 'YawRate': ('rad/s',)}
-OPTIONAL_UNITS = {'Speed': ('m/s',), 'Brake': ('%',), 'Throttle': ('%',),
+OPTIONAL_UNITS = {**EVIDENCE_UNITS, 'Speed': ('m/s',), 'Brake': ('%',), 'Throttle': ('%',),
                   'SteeringWheelAngle': ('rad',), 'FuelLevel': ('l', 'L'),
                   'VertAccel': ('m/s^2',),
                   **{f'{wheel}shockDefl': ('m',) for wheel in ('LF','RF','LR','RR')},
@@ -129,6 +130,10 @@ def build_passes(telemetry, corners, *, session_key, occurrence_offset_s=None,
     if any(native[name] is None for name in CORE_UNITS):
         return _result([], [], ['SOURCE_CHANNEL_OR_UNIT_UNVERIFIED'])
     native = {name: values for name, values in native.items() if values is not None}
+    for name in EVIDENCE_UNITS:
+        value = verified_optional(telemetry, name)
+        if value is not None:
+            native[name] = value
     # Pass only verified inputs into event/phase calculations. Geometry's reader
     # uses the original native channels, whose core contract was checked above.
     analyzer = SimpleNamespace(channels=native, telemetry=telemetry, track_length_m=length)
@@ -308,7 +313,8 @@ def build_passes(telemetry, corners, *, session_key, occurrence_offset_s=None,
                 candidate = dict(game='iracing', source='IRACING_IBT', method='body_rear_v1', phase=phase,
                                  validity=validity, lap=lap_number, start_s=offset+outcome_start, end_s=offset+outcome_end,
                                  session=session_key, scope=scope, corner=digest([VERSION, corner]),
-                                 window=digest([VERSION, window]), geometry=geometry_hash, calibration=calibration_hash,
+                                 window=digest([VERSION, window]), geometry=geometry_hash,
+                                 calibration=digest([calibration_hash,(input_measurements or {}).get('measurement_basis')]),
                                  tyre_epoch=digest([session_key, lap_number, 'UNKNOWN_TYRE_EPOCH']),
                                  setup=setup, checks=checks, conditions=conditions, controls=controls, metrics=phase_metrics)
                 cleaned = clean_pass(candidate)

@@ -91,6 +91,15 @@ def clean_pass(row):
             value = finite(values.get(name))
             result[key][name] = value if value is not None and lo <= value <= hi else None
     practical = row.get('practical')
+    if isinstance(practical,dict):
+        if ('measurement_basis' in practical) != ('settling_state' in practical):
+            return None
+        if 'measurement_basis' in practical:
+            basis=practical['measurement_basis']
+            if not isinstance(basis,str) or not _HASH.fullmatch(basis):return None
+        if ('settling_state' in practical and (not isinstance(practical['settling_state'],str)
+                or practical['settling_state'] not in ('not_observed','unavailable','unsettled','settled'))):
+            return None
     if (isinstance(practical, dict) and type(practical.get('schema_version')) is int
             and practical['schema_version'] == 1
             and all(isinstance(practical.get(k), str) and _HASH.fullmatch(practical[k])
@@ -103,6 +112,10 @@ def clean_pass(row):
         # tire state, causal input effects or strict reference eligibility.
         result['practical'] = {k: practical[k] for k in ('schema_version', 'run_hash',
             'producer_generation', 'stint_id', 'window_complete', 'phase_complete', 'phase_method')}
+        for key in ('measurement_basis','settling_state'):
+            if key in practical:result['practical'][key]=practical[key]
+        if practical.get('source_basis') == 'lmu_sdk_body_beta_v1':
+            result['practical']['source_basis'] = practical['source_basis']
         if 'traffic_clear' in practical:
             value = practical['traffic_clear']
             result['practical']['traffic_clear'] = value if type(value) is bool else None

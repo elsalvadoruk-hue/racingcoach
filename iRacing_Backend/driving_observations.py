@@ -11,10 +11,15 @@ import threading
 import time
 import numpy as np
 from driving_learning import finite
+from pedal_intent import reconcile_pedal
+from body_settling import measure_settling
+from coaching_evidence import basis,verified_optional,OPTIONAL_FIELDS
 
 FRAME_CHANNELS = {
     'session_time': 'SessionTime', 'distance_pct': 'LapDistPct', 'speed_mps': 'Speed',
     'brake': 'Brake', 'throttle': 'Throttle', 'steering_rad': 'SteeringWheelAngle',
+    'brake_raw':'BrakeRaw','throttle_raw':'ThrottleRaw','gear':'Gear',
+    'pitch_rate':'PitchRate','roll_rate':'RollRate',
     'yaw_rate': 'YawRate', 'abs_active': 'BrakeABSactive', 'vert_accel_mps2': 'VertAccel',
     'lat_accel_mps2': 'LatAccel', 'long_accel_mps2': 'LongAccel',
     'fuel_l': 'FuelLevel', 'track_temp_c': 'TrackTempCrew', 'tire_compound': 'PlayerTireCompound',
@@ -110,6 +115,12 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
         speed, brake, throttle = (values[k] for k in ('speed_mps', 'brake', 'throttle'))
         if np.any(speed < 3) or np.any((brake < 0) | (brake > 1) | (throttle < 0) | (throttle > 1)):
             return None, 'PAUSE_OR_INVALID_INPUT'
+        def optional(field):
+            values=[f.get(field) for f in frames]
+            return np.array(values,dtype=float) if any(value is not None for value in values) else None
+        intent=reconcile_pedal(clock,throttle,raw=optional('throttle_raw'),gear=optional('gear'),
+                               raw_verified=True,pedal='throttle')
+        driver_throttle=intent['values']
         at = lambda value, x: float(np.interp(x, distance, value))
         entered = window['primary_entry_pct']
         metrics = dict(time_s=at(clock, end)-at(clock, start),
@@ -126,14 +137,16 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
             releases = releases[(releases > index) & (distance[releases] <= window['first_exit_pct'])]
             if len(releases):
                 metrics['release_m'] = float((distance[releases[-1]]-start)*length)
-        active = np.flatnonzero((throttle[1:] > .2) & (throttle[:-1] <= .2))+1
+        active = np.flatnonzero((driver_throttle[1:] > .2) & (driver_throttle[:-1] <= .2))+1
         active = active[distance[active] >= window['apex_pct']]
-        if len(active):
+        search=np.flatnonzero(distance>=window['apex_pct'])
+        search=slice(max(0,int(search[0])-1),len(distance)) if len(search) else slice(0,0)
+        if len(active) and np.all(np.isfinite(driver_throttle[search])):
             metrics['throttle_start_m'] = float((distance[active[0]]-start)*length)
         after = distance >= window['apex_pct']
         # Count lift episodes at a fixed time grid, not each noisy telemetry tick.
         grid = np.arange(clock[0], clock[-1], .1)
-        pedal = np.interp(grid, clock, throttle)
+        pedal = np.interp(grid, clock, driver_throttle)
         grid_distance = np.interp(grid, clock, distance)
         lifted = False
         peak_pedal = 0.
@@ -147,7 +160,7 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
                 lifted = True
             elif lifted and p >= peak_pedal-.05:
                 lifted = False
-        metrics['relifts'] = relifts
+        metrics['relifts'] = relifts if np.all(np.isfinite(driver_throttle)) else None
         for metric, channel, scale in (('abs_duty','abs_active',1.), ('yaw_rms','yaw_rate',1.),
                                        ('lat_g','lat_accel_mps2',9.80665), ('long_g','long_accel_mps2',9.80665)):
             samples = [finite(float(f[channel])) if type(f.get(channel)) is bool else finite(f.get(channel)) for f in frames]
@@ -171,10 +184,10 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
             # The rumble signal must coincide with the measured impact, not a different kerb later.
             verified = any(abs(clock[i]-clock[peak]) <= .15 and (finite(f.get(f'{w}_rumble')) or 0) > 0
                            for i,f in enumerate(frames) for w in ('LF','RF','LR','RR'))
-            quiet = np.abs(vert-baseline) < 1.
-            settled = [i for i in range(peak+1,len(clock)) if clock[i] >= clock[peak]+.2
-                       and clock[-1]-clock[i] >= .3 and np.all(quiet[i:np.searchsorted(clock,clock[i]+.3)+1])]
-            metrics['settling_s'] = float(clock[settled[0]]-clock[peak]) if len(settled) else None
+        pitch,roll=optional('pitch_rate'),optional('roll_rate')
+        recovered=measure_settling(clock,vert,shocks,pitch_rate=pitch,roll_rate=roll)
+        metrics['settling_s']=recovered['settling_s']
+        body_method='driving_stability_v2' if pitch is not None or roll is not None else 'driving_stability_v1'
         conditions = {}
         for key, channel in (('fuel', 'fuel_l'), ('temp', 'track_temp_c'), ('compound', 'tire_compound'), ('wet', 'track_wetness')):
             samples = [finite(f.get(channel)) for f in frames]
@@ -193,6 +206,8 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
                    source=source, run=str(run), lap=int(lap), created=time.time(),
                    start_pct=start, end_pct=end, entry_pct=entered, conditions=conditions, controls=controls, setup=setup,
                    metrics=metrics, impact_verified=verified,
+                   measurement_basis=basis(intent['method'],body_method),
+                   settling_state=recovered['angular_state'],
                    traffic='SOLO' if all(f.get('traffic_context') == 'SOLO' for f in frames) else 'UNKNOWN')
         row['id'] = digest([row['scope'], run, lap, window['id']])
         return row, None
@@ -203,6 +218,11 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
 def from_telemetry(analyzer, corners):
     telemetry = analyzer.telemetry
     native = telemetry.channels
+    if telemetry.metadata.get('game','iracing')=='iracing':
+        native=dict(native)
+        for name in OPTIONAL_FIELDS.values():
+            value=verified_optional(telemetry,name)
+            if value is not None:native[name]=value
     required = ('SessionTime', 'LapDistPct', 'Speed', 'Brake', 'Throttle')
     if any(key not in native for key in required):
         return [], {'INPUT_MISSING': 1}
