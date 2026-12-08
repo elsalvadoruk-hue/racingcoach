@@ -288,6 +288,7 @@ class SpotterAudio:
 
     def prepare(self):
         with self.lock:
+            voice = self.voice()
             self.directory.mkdir(parents=True, exist_ok=True)
             clips = {}
             for key, texts in VARIANTS.items():
@@ -297,6 +298,8 @@ class SpotterAudio:
                     data = path.read_bytes() if path.exists() else b''
                     if len(data) < 100:
                         data = base64.b64decode(self.speech.synthesize(text, role='spotter'), validate=True)
+                        if self.voice() != voice:
+                            raise ValueError('준비 중 목소리가 변경되었습니다. 선택한 목소리로 다시 준비하세요.')
                         if len(data) < 100:
                             raise ValueError('스포터 음성을 준비하지 못했습니다. 음성 연결을 확인하세요.')
                         temporary = path.with_suffix('.tmp')
@@ -313,5 +316,7 @@ class SpotterAudio:
                     continue
                 if len(data) >= 100:
                     clips[key] = {'text': text, 'audio_base64': base64.b64encode(data).decode('ascii')}
-            return {'voice': self.voice(), 'clips': clips, 'cached': True,
+            if self.voice() != voice:
+                raise ValueError('준비 중 목소리가 변경되었습니다. 선택한 목소리로 다시 준비하세요.')
+            return {'voice': voice, 'clips': clips, 'cached': True,
                     'clip_count': sum(len(v.get('variants', [v])) for v in clips.values())}

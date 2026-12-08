@@ -86,14 +86,20 @@ def digest(path: Path) -> str:
 
 def listing(folder: Path) -> dict[str, str]:
     """Every file of a shared copy with its hash, by its path with forward slashes."""
+    from make_share_copy import tree_files
     return {path.relative_to(folder).as_posix(): digest(path)
-            for path in sorted(folder.rglob("*")) if path.is_file() and "__pycache__" not in path.parts}
+            for path in sorted(tree_files(folder))}
 
 
 def version_of(folder: Path) -> str:
-    found = re.search(r'^APP_VERSION = "([^"]+)"', (folder / "iRacing_Backend" / "backend_api.py").read_text(encoding="utf-8"), re.MULTILINE)
+    source = folder / "iRacing_Backend" / "backend_api.py"
+    try:
+        text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"공유본 버전 파일을 읽을 수 없습니다: {source}. make_share_copy로 만든 새 공유본 폴더를 지정하세요.") from error
+    found = re.search(r'^APP_VERSION = "([^"]+)"', text, re.MULTILINE)
     if not found:
-        raise ValueError("버전을 찾을 수 없습니다: " + str(folder))
+        raise ValueError("APP_VERSION을 찾을 수 없습니다: " + str(source))
     return found[1]
 
 
@@ -133,23 +139,30 @@ def main() -> int:
         print(f"{args.old} 버전의 기록이 없습니다: {baseline}")
         return 1
     folder = args.new.resolve()
-    new_version = version_of(folder)
+    try:
+        new_version = version_of(folder)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"패치를 만들 수 없습니다: {error}")
+        return 1
     if new_version == args.old:
         print(f"새 폴더의 버전이 {args.old} 그대로입니다. APP_VERSION을 올리고 공유본을 다시 만드세요.")
         return 1
-    old = json.loads(baseline.read_text(encoding="utf-8"))["files"]
-    new = listing(folder)
+    out = (args.out or ROOT / "share" / f"iracing-coach-patch-{args.old}-to-{new_version}.zip").resolve()
+    if out.is_relative_to(folder) or out in (baseline.resolve(), (RELEASES / f'{new_version}.json').resolve()):
+        print('패치를 만들 수 없습니다: 출력은 새 공유본과 버전 기록 원본을 덮어쓰지 않는 별도 경로로 지정하세요.')
+        return 1
+    try:
+        old = json.loads(baseline.read_text(encoding="utf-8"))["files"]
+        new = listing(folder)
+        release = release_notes(folder, new_version)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"패치를 만들 수 없습니다: {error}")
+        return 1
     chosen = choose(old, new)
     clips = sum(1 for path in chosen if path.startswith(LARGE[:2]))
     requirements = any(path.startswith("iRacing_Backend/requirements") and old.get(path) != new[path] for path in chosen)
     install = "\n   이번 업데이트는 필요한 패키지가 바뀌었습니다. 켜기 전에 설치.bat을 한 번 더 실행하세요.\n" if requirements else ""
-    out = (args.out or ROOT / "share" / f"iracing-coach-patch-{args.old}-to-{new_version}.zip").resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        release = release_notes(folder, new_version)
-    except ValueError as error:
-        print(f"패치를 만들 수 없습니다: {error}")
-        return 1
     note = NOTE.format(old=args.old, new=new_version, clips=clips, install=install, notes=release)
     # The same text beside the zip, to read or post without opening it.
     out.with_name(f"패치 방법 {args.old}-to-{new_version}.txt").write_text(note, encoding="utf-8-sig")

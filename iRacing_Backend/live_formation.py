@@ -231,6 +231,7 @@ class FormationBrief:
     FIRST_AT, LAST_AT = .02, .78   # of the lap driven: where the first call and the send-off belong
     PAUSE_S = 6.              # at least this much quiet after a call, however the lap is paced
     SENTENCE_S = 3.2          # how long a sentence is taken to last
+    LINE_TIME_SHORTAGE = '스타트라인까지 남은 시간이 부족해 남은 안내를 생략했습니다.'
 
     def __init__(self, calls=DEFAULT_CALLS):
         self.calls = calls
@@ -276,6 +277,8 @@ class FormationBrief:
             self.reset()
             self.run = run_id
         if sample.get('session_state') != 3:
+            if self.active and sample.get('session_state') == 4:
+                self.completed = True
             self.active = False
             self.last_pct = self.last_at = None
             return None
@@ -296,15 +299,22 @@ class FormationBrief:
         at = now if at is None else at
         if self.origin is None:
             self.origin, self.span = pct, 1 - pct
+        crossed = False
         if self.last_pct is not None:
             step = (pct - self.last_pct) % 1
             if step >= .2 or self.last_at is not None and not 0 <= at - self.last_at <= 2:
                 self.blocked = '위치 점프 또는 연결 공백으로 이번 구간의 안내를 중지했습니다.'
             else:
                 self.driven += step
+                crossed = pct < self.last_pct
         self.last_pct, self.last_at = pct, at
-        if self.driven >= self.span:
-            self.completed = True
+        if crossed and self.blocked in (None, self.LINE_TIME_SHORTAGE):
+            # A grid can be just before the line. Crossing it while the sim
+            # still confirms parade laps is a continuation, not the race start.
+            # Extend only after observing the crossing; late/short segments
+            # retain their conservative pre-line budget. Gaps/jumps stay vetoes.
+            self.span += 1.
+            self.blocked = None
         if self.blocked or self.completed:
             return None
         if not allow_output:
@@ -320,14 +330,15 @@ class FormationBrief:
         if self.driven / self.span < due:
             return None
         topic = self.plan[self.said]
-        self.said += 1
         chosen = usable(topic, known)
         if not chosen:
+            self.said += 1
             return None
         length = finite(facts.get('track_length_m'))
         if length and (self.span - self.driven) * length / speed < len(chosen) * self.SENTENCE_S + 2:
-            self.blocked = '스타트라인까지 남은 시간이 부족해 남은 안내를 생략했습니다.'
+            self.blocked = self.LINE_TIME_SHORTAGE
             return None
+        self.said += 1
         self.next_at = now + len(chosen) * self.SENTENCE_S + self.PAUSE_S
         return topic[0], topic[1], chosen
 

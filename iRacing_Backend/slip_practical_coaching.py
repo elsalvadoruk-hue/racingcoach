@@ -44,6 +44,174 @@ MAX_AGE_S = 1800.
 MAX_LAP_AGE = 3
 TIME_MARGIN_S = .04
 SLIP_CONTRAST_DEG = .25
+# Research cutoffs describe unspoken hypotheses only. They are not calibrated
+# grip limits or additions to ACTION_SPECS/the prepared speech catalog.
+SHADOW_POLICY = 'slip_candidate_hypothesis_v1'
+SHADOW_SPECS = {
+    'entry_speed_higher': ('entry_speed',1,'entry'),
+    'throttle_gentler': ('throttle_ramp_per_s',-1,'exit'),
+}
+SHADOW_OPPOSITES = {'entry_speed_higher':'slip_entry_speed_lower',
+                    'throttle_gentler':None}
+MAX_READINESS = 64
+
+
+def _failed_stage(failures):
+    if any(code.startswith(('LATEST_','SOURCE_','TRAFFIC_')) for code in failures):return 'SOURCE'
+    if any(code.startswith(('REFERENCE_','PRIOR_','CONDITIONS_','CONTROLS_','WET_','INPUT_OR_BODY_')) for code in failures):return 'COMPARISON'
+    if 'TIME_LOSS_WITHIN_ERROR' in failures:return 'TIME_LOSS'
+    if any(code.startswith(('INPUT_','SLIP_','THROTTLE_','ENTRY_','RELIFT_')) for code in failures):return 'INPUT_DIFFERENCE'
+    return 'STABILITY_OR_MEASUREMENT'
+
+
+def _comparison_measurements(latest, reference, feature):
+    value=dict(time_loss_s=None,time_margin_s=None,input_delta=None,slip_delta_deg=None,
+        input_field=feature,input_unit=MEASURE_UNITS.get(feature),input_delta_basis='latest_minus_reference')
+    if reference is None:return value
+    a,b=latest['metrics'],reference['metrics']
+    def difference(key):
+        x,y=finite(a.get(key)),finite(b.get(key))
+        return x-y if x is not None and y is not None else None
+    error=[finite(row['metrics'].get('time_error_s')) for row in (latest,reference)]
+    return dict(value,time_loss_s=difference('time_s'),
+        time_margin_s=sum(error)+TIME_MARGIN_S if all(value is not None for value in error) else None,
+        input_delta=difference(feature),slip_delta_deg=difference('peak_deg'))
+
+
+def _pass_readiness(rows, now, *, kind='corner', selected=()):
+    """Explain the same comparisons as selection without granting a live cue."""
+    ordered=sorted(rows,key=lambda row:(row['end_s'],row['id']))[-8:]
+    if not ordered:return None
+    latest=ordered[-1]
+    result=dict(pass_id=latest['id'],session=latest['session'],lap=latest['lap'],
+        corner=latest['corner'],window=latest['window'],phase=latest['phase'],kind=kind,
+        stint_id=latest['practical']['stint_id'],end_s=latest['end_s'],
+        game=latest['game'],source=latest['source'],run_hash=latest['practical']['run_hash'],
+        stage='COMPARISON',coaching_eligible=False,actions=[])
+    for action,(feature,direction,phase,window_kind) in ACTION_SPECS.items():
+        if latest['phase']!=phase or kind!=window_kind:continue
+        pairs=[(earlier,_pair_checks(latest,earlier,now,feature,direction)) for earlier in ordered[:-1]]
+        chosen=next((model for model in selected if model['action']==action),None)
+        reference=next((row for row,checks in reversed(pairs) if all(checks.values())),None)
+        if reference is None and pairs:reference=pairs[-1][0]
+        checks=next((checks for row,checks in pairs if row is reference),{})
+        failures=[name for name,value in checks.items() if not value] if pairs else ['PRIOR_COMPARISON_REQUIRED']
+        result['actions'].append(dict(action=action,reference_id=reference['id'] if reference else None,
+            comparison_count=len(pairs),failed_checks=failures,selected=chosen is not None,
+            stage='SELECTED' if chosen else _failed_stage(failures),shadow_only=False,
+            observed=_comparison_measurements(latest,reference,feature)))
+    if any(item['selected'] for item in result['actions']):result['stage']='SELECTED'
+    elif latest['validity'] not in ('VALID','PROVISIONAL'):result['stage']='SOURCE_INVALID'
+    elif not result['actions']:result['stage']='NO_ACTION_FOR_PHASE'
+    else:result['stage']=result['actions'][0]['stage']
+    return result
+
+
+def _pair_checks(latest, earlier, now, feature, direction):
+    """One source for the production comparison and its diagnostic failure codes."""
+    a,b=latest['metrics'],earlier['metrics']
+    known=lambda row,keys:all(finite(row.get(key)) is not None for key in keys)
+    core=('time_s','time_error_s','peak_deg','end_speed')
+    metrics=known(a,(*core,feature)) and known(b,('time_s','time_error_s','peak_deg',feature))
+    input_known=finite(a.get(feature)) is not None and finite(b.get(feature)) is not None
+    slip_known=finite(a.get('peak_deg')) is not None and finite(b.get('peak_deg')) is not None
+    time_known=known(a,('time_s','time_error_s')) and known(b,('time_s','time_error_s'))
+    old_exit,new_exit=(finite(row['practical'].get('exit_speed_mps')) for row in (earlier,latest))
+    return dict(
+        LATEST_INVALID=latest['validity'] in ('VALID','PROVISIONAL'),
+        LATEST_TRAFFIC_UNCONFIRMED=latest['practical'].get('traffic_clear') is True,
+        LATEST_STALE=0<=now-latest['end_s']<=MAX_AGE_S,
+        REFERENCE_INCOMPLETE=earlier['validity']=='VALID',
+        REFERENCE_NOT_PRIOR=earlier['lap']<latest['lap'] and earlier['end_s']<latest['start_s'],
+        REFERENCE_STALE=0<=now-earlier['end_s']<=MAX_AGE_S,
+        REFERENCE_TRAFFIC_UNCONFIRMED=earlier['practical'].get('traffic_clear') is True,
+        CONDITIONS_OR_INPUT_BASIS_CHANGED=_comparable(earlier,latest),
+        METRICS_UNAVAILABLE=metrics,
+        INPUT_NOT_COMPARABLE=_input_comparable(a,b,feature),
+        EXIT_SPEED_UNCONFIRMED=(feature!='throttle_start_m' or
+            old_exit is not None and new_exit is not None and old_exit>=new_exit-.5),
+        INPUT_CONTRAST_TOO_SMALL=input_known and (b[feature]-a[feature])*direction>=CONTRAST[feature]-1e-10,
+        SLIP_CONTRAST_TOO_SMALL=slip_known and abs(a['peak_deg'])-abs(b['peak_deg'])>=SLIP_CONTRAST_DEG,
+        TIME_LOSS_WITHIN_ERROR=time_known and a['time_s']-b['time_s']>a['time_error_s']+b['time_error_s']+TIME_MARGIN_S,
+        STABILITY_NOT_CONFIRMED=_stable(earlier,latest))
+
+
+def _shadow_checks(latest, earlier, now, action):
+    """Stricter evidence for an unspoken research candidate, never a live action."""
+    a,b=latest['metrics'],earlier['metrics']
+    feature,direction,_=SHADOW_SPECS[action]
+    condition_known=all(finite(row['conditions'].get(key)) is not None
+        for row in (latest,earlier) for key in ('fuel','temp','compound','wet'))
+    measured=all(finite(row['metrics'].get(key)) is not None for row in (latest,earlier)
+        for key in ('time_s','time_error_s','peak_deg','entry_speed','end_speed','corrections','relifts','settling_s',feature))
+    basis=all(isinstance(row['practical'].get('measurement_basis'),str)
+              and row['practical'].get('settling_state')=='settled' for row in (latest,earlier))
+    time_known=all(finite(row['metrics'].get(key)) is not None for row in (latest,earlier)
+                   for key in ('time_s','time_error_s'))
+    input_known=finite(a.get(feature)) is not None and finite(b.get(feature)) is not None
+    slip_known=finite(a.get('peak_deg')) is not None and finite(b.get('peak_deg')) is not None
+    checks=dict(
+        LATEST_INVALID=latest['validity'] in ('VALID','PROVISIONAL'),
+        SOURCE_NOT_LIVE=practical_source_allowed(latest) and practical_source_allowed(earlier),
+        REFERENCE_INCOMPLETE=earlier['validity']=='VALID',
+        REFERENCE_NOT_PRIOR=earlier['lap']<latest['lap'] and earlier['end_s']<latest['start_s'],
+        SOURCE_STALE=all(0<=now-row['end_s']<=MAX_AGE_S for row in (latest,earlier)),
+        TRAFFIC_UNCONFIRMED=all(row['practical'].get('traffic_clear') is True for row in (latest,earlier)),
+        CONDITIONS_OR_INPUT_BASIS_CHANGED=_comparable(earlier,latest),
+        CONDITIONS_UNKNOWN=condition_known,
+        CONTROLS_UNKNOWN=all(finite(row['controls'].get(key)) is not None
+            for row in (latest,earlier) for key in ('bb','abs','tc')),
+        WET_OR_UNKNOWN=all(row['conditions'].get('wet')==0 for row in (latest,earlier)),
+        INPUT_OR_BODY_BASIS_UNCONFIRMED=basis,
+        METRICS_UNAVAILABLE=measured,
+        TIME_LOSS_WITHIN_ERROR=time_known and a['time_s']-b['time_s']>a['time_error_s']+b['time_error_s']+TIME_MARGIN_S,
+        STABILITY_NOT_CONFIRMED=measured and _stable(earlier,latest))
+    if action=='entry_speed_higher':
+        checks.update(INPUT_CONTRAST_TOO_SMALL=input_known and b[feature]-a[feature]>=CONTRAST['entry_speed'],
+            SLIP_CONTRAST_TOO_SMALL=slip_known and abs(b['peak_deg'])-abs(a['peak_deg'])>=SLIP_CONTRAST_DEG)
+    else:
+        start_known=all(finite(row['metrics'].get('throttle_start_m')) is not None for row in (latest,earlier))
+        entry_known=finite(a.get('entry_speed')) is not None and finite(b.get('entry_speed')) is not None
+        old_exit,new_exit=(finite(row['practical'].get('exit_speed_mps')) for row in (earlier,latest))
+        checks.update(INPUT_CONTRAST_TOO_SMALL=input_known and b[feature]>0 and a[feature]>=b[feature]*1.3,
+            THROTTLE_START_CHANGED=start_known and abs(a['throttle_start_m']-b['throttle_start_m'])<=CONTRAST['throttle_start_m'],
+            ENTRY_SPEED_CHANGED=entry_known and abs(a['entry_speed']-b['entry_speed'])<=3.,
+            RELIFT_OR_UNKNOWN=a.get('relifts')==0 and b.get('relifts')==0,
+            EXIT_SPEED_UNCONFIRMED=old_exit is not None and new_exit is not None and old_exit>new_exit,
+            SLIP_CONTRAST_TOO_SMALL=slip_known and abs(a['peak_deg'])-abs(b['peak_deg'])>=SLIP_CONTRAST_DEG)
+    return checks
+
+
+def _shadow_select(rows, now, *, kind='corner'):
+    ordered=sorted(rows,key=lambda row:(row['end_s'],row['id']))[-8:]
+    if not ordered or kind!='corner':return [],[]
+    latest=ordered[-1]
+    models,audits=[],[]
+    for action,(feature,direction,phase) in SHADOW_SPECS.items():
+        if latest['phase']!=phase:continue
+        pairs=[(row,_shadow_checks(latest,row,now,action)) for row in ordered[:-1]]
+        reference=next((row for row,checks in reversed(pairs) if all(checks.values())),None)
+        explained=reference or (pairs[-1][0] if pairs else None)
+        checks=next((checks for row,checks in pairs if row is explained),{})
+        failures=[name for name,value in checks.items() if not value] if pairs else ['PRIOR_COMPARISON_REQUIRED']
+        audit=dict(action=action,reference_id=explained['id'] if explained else None,
+            comparison_count=len(pairs),failed_checks=failures,selected=reference is not None,
+            stage='RESEARCH_REVIEW_REQUIRED' if reference else _failed_stage(failures),shadow_only=True,
+            observed=_comparison_measurements(latest,explained,feature))
+        audits.append(audit)
+        if reference is None:continue
+        a,b=latest['metrics'],reference['metrics']
+        models.append(dict(action=action,feature=feature,direction=direction,phase=phase,
+            state='SHADOW_HYPOTHESIS',stage='RESEARCH_REVIEW_REQUIRED',shadow_only=True,
+            policy_version=SHADOW_POLICY,opposite_action=SHADOW_OPPOSITES[action],
+            gain_s=a['time_s']-b['time_s'],margin_s=a['time_error_s']+b['time_error_s']+TIME_MARGIN_S,
+            comparison_evidence=_evidence(a,b),evidence_ids=[reference['id'],latest['id']],
+            support=[reference,latest],evaluation_scope='corner',coaching_eligible=False,
+            causal=False,learning_eligible=False,tyre_warmth='UNVERIFIED',
+            _slip_practical=True,_trial_baseline=latest,_trial_reference=reference,
+            _slip_trial=digest([SHADOW_POLICY,reference['id'],latest['id'],action]),
+            _latest_lap=latest['lap'],_latest_end=latest['end_s']))
+    return models,audits
 
 
 def _comparable(a, b):
@@ -120,31 +288,14 @@ def _select(rows, now, *, kind='corner'):
     found=[]
     for action,(feature,direction,phase,window_kind) in ACTION_SPECS.items():
         if latest['phase']!=phase or kind!=window_kind:continue
-        contrast=CONTRAST[feature]
         if a.get(feature) is None:
             continue
         options=[]
         for earlier in ordered[:-1]:
             b=earlier['metrics']
-            if (earlier['validity']!='VALID' or earlier['lap']>=latest['lap']
-                    or earlier['practical'].get('traffic_clear') is not True
-                    or earlier['end_s']>=latest['start_s']
-                    or not 0<=now-earlier['end_s']<=MAX_AGE_S
-                    or not _comparable(earlier,latest)
-                    or any(b.get(key) is None for key in ('time_s','time_error_s','peak_deg',feature))):
-                continue
-            if not _input_comparable(a,b,feature):
-                continue
-            if feature=='throttle_start_m':
-                old_exit=finite(earlier['practical'].get('exit_speed_mps'))
-                latest_exit=finite(latest['practical'].get('exit_speed_mps'))
-                if old_exit is None or latest_exit is None or old_exit<latest_exit-.5:continue
+            if not all(_pair_checks(latest,earlier,now,feature,direction).values()):continue
             gain=a['time_s']-b['time_s']
             error=a['time_error_s']+b['time_error_s']
-            if ((b[feature]-a[feature])*direction<contrast-1e-10
-                    or abs(a['peak_deg'])-abs(b['peak_deg'])<SLIP_CONTRAST_DEG
-                    or gain<=error+TIME_MARGIN_S or not _stable(earlier,latest)):
-                continue
             options.append((earlier,gain,error))
         if not options:
             continue
@@ -261,9 +412,13 @@ class PracticalSlipCoaching(SlipCoaching):
         super().reset()
         self._cooldown={}
         self._owner=None
+        self._delivery_diagnostics={}
+        self._delivery_gate={}
+        self._last_failed_checks=[]
         self.reason='NORMAL_PASSES_REQUIRED'
 
     def approved_texts(self, action):
+        if action in SHADOW_SPECS:return ()
         if action in ACTION_SPECS and action not in ACTION_FEATURES:
             from driving_phrases import VARIANTS
             return tuple(VARIANTS.get(action,()))
@@ -313,6 +468,7 @@ class PracticalSlipCoaching(SlipCoaching):
             if corner and active.get(window['id'])==window:
                 bindings[(corner_key(corner,window),digest([SOURCE_VERSION,window]))]=(corner,window)
         grouped=defaultdict(dict)
+        source_rejections=defaultdict(int)
         conflicts=set()
         for raw in raw_rows:
             row=_clean(raw)
@@ -325,12 +481,21 @@ class PracticalSlipCoaching(SlipCoaching):
                     # A newer incomplete source window is a tombstone, not
                     # permission to reuse an older complete bad traversal.
                     row=dict(marker,validity='INVALID')
-            if row is None or row['end_s']>now or row['game']!=source_game:
+            if row is None:
+                reason=('RECORDED_OR_UNTRUSTED_SOURCE' if isinstance(raw,dict)
+                    and (raw.get('source') not in ('IRACING_LIVE','LMU_PYTHON')
+                         or raw.get('sample') is True or raw.get('replay_only') is True)
+                    else 'SOURCE_VALIDITY_OR_TRAVERSAL_UNCONFIRMED')
+                source_rejections[reason]+=1
+                continue
+            if row['end_s']>now or row['game']!=source_game:
+                source_rejections['SOURCE_CLOCK_OR_GAME_MISMATCH']+=1
                 continue
             meta=row['practical']
             if (row['session']!=producer.session or row['scope']!=scope
                     or meta['run_hash']!=digest(producer.run_id) or meta['producer_generation']!=producer.generation
                     or meta['stint_id']!=producer.practical_stint_id or (row['corner'],row['window']) not in bindings):
+                source_rejections['SOURCE_CONTEXT_MISMATCH']+=1
                 continue
             if (row['session'],row['lap']) in state[1]:
                 row=dict(row,validity='INVALID')
@@ -344,7 +509,8 @@ class PracticalSlipCoaching(SlipCoaching):
         grouped={group:{lap:row for lap,row in lookup.items()
                         if (group,row['session'],lap) not in conflicts}
                  for group,lookup in list(grouped.items())[-192:]}
-        models,retained,diagnostics=[],[],[]
+        if conflicts:source_rejections['CONFLICTING_PASS']=len(conflicts)
+        models,retained,diagnostics,readiness,shadow_models=[],[],[],[],[]
         for group,lookup in grouped.items():
             rows=[row for row in lookup.values() if (group,row['session'],row['lap']) not in conflicts]
             retained.extend(rows)
@@ -352,25 +518,48 @@ class PracticalSlipCoaching(SlipCoaching):
             first=rows[0]
             attempted=attempts.get((first['session'],first['corner'],first['window'],first['practical']['stint_id']))
             if attempted and attempted['lap']>max(row['lap'] for row in rows):
+                source_rejections['LATEST_ATTEMPT_UNAVAILABLE']+=1
                 continue  # A newer unavailable traversal cannot revive an old cue.
             corner,window=bindings[(rows[0]['corner'],rows[0]['window'])]
             selected=_select(rows,now,kind=window['kind'])
+            audit=_pass_readiness(rows,now,kind=window['kind'],selected=selected)
+            shadow_selected,shadow_audits=_shadow_select(rows,now,kind=window['kind'])
+            if audit is not None:
+                audit['actions'].extend(shadow_audits)
+                readiness.append(audit)
             diagnostic=_rate_diagnostic(rows,now,kind=window['kind'])
-            for candidate in selected+([diagnostic] if diagnostic else []):
+            for candidate in selected+shadow_selected+([diagnostic] if diagnostic else []):
                 candidate.update(kind=window['kind'],window=window['id'],members=list(window['members']),
                     entry_pct=corner['entry_pct'],_slip_serial=serial,_slip_generation=key[1],
                     _source_key=key,_source_scope=scope,_source_setup=source_setup,
                     _source_session=producer.session)
-                (diagnostics if candidate is diagnostic else models).append(candidate)
+                (diagnostics if candidate is diagnostic else shadow_models if candidate.get('shadow_only') else models).append(candidate)
         vetoes=[]
-        for model in models:
+        rejected_shadow=set()
+        for model in models+shadow_models:
             reason=_attach_chain(model,grouped,bindings,attempts)
-            if reason:vetoes.append(dict(model,conflict_reason=reason))
+            for audit in readiness:
+                if audit['pass_id']==model['_trial_baseline']['id']:
+                    for item in audit['actions']:
+                        if item['action']==model['action'] and model.get('_chain_context'):
+                            item.update(evaluation_scope='connected_section',
+                                connected_time_loss_s=model['gain_s'],connected_time_margin_s=model['margin_s'])
+            if reason:
+                if model.get('shadow_only'):rejected_shadow.add(model['_slip_trial'])
+                else:vetoes.append(dict(model,conflict_reason=reason))
+                for audit in readiness:
+                    if audit['pass_id']==model['_trial_baseline']['id']:
+                        for item in audit['actions']:
+                            if item['action']==model['action']:
+                                item.update(selected=False,stage='CONNECTED_SECTION_WITHHELD')
+                                item['failed_checks'].append(reason)
         rejected={model['_slip_trial'] for model in vetoes}
         models=sorted((model for model in models if model['_slip_trial'] not in rejected),
                       key=lambda model:(-(model['gain_s']-model['margin_s']),model['_slip_trial']))
         publication=dict(key=key,state=state,serial=serial,rows=tuple(retained[-1800:]),
             models=tuple(models[:64]),vetoes=tuple(vetoes[:64]),diagnostics=tuple(diagnostics[:24]),
+            readiness=tuple(readiness[-MAX_READINESS:]),source_rejections=dict(source_rejections),
+            shadow_models=tuple(model for model in shadow_models if model['_slip_trial'] not in rejected_shadow)[:32],
             scope=scope,setup_fingerprint=source_setup,session=producer.session)
         with shadow.lock:
             if (serial!=self.serial or self._owner is not shadow or key!=self._lifecycle(shadow)
@@ -399,7 +588,9 @@ class PracticalSlipCoaching(SlipCoaching):
         return True
 
     def _current(self, current, now, *, token=None, result=False, required_s=2.5):
-        if not self._source_current(current):return False
+        self._last_failed_checks=[]
+        if not self._source_current(current):
+            self._last_failed_checks=['source_context'];return False
         safety=dict(self._observed['safety'])
         pending_key='sole_driving_result_token' if result else 'sole_driving_token'
         if (isinstance(token,str) and safety.get(pending_key)==token
@@ -411,10 +602,15 @@ class PracticalSlipCoaching(SlipCoaching):
         flags=('source_fresh','on_track','not_replay','solo','practical_no_flags','no_warning',
                'outside_corner','quiet_inputs','practical_no_overlap','practical_no_question',
                'practical_no_radio','practical_no_urgent')
-        if (finite(now) is None or stamp is None or not 0<=now-stamp<1.
-                or any(safety.get(key) is not True for key in flags)
-                or quiet is None or quiet<.5 or clear is None or finite(required_s) is None
-                or required_s<0 or clear-(now-stamp)<max(2.5,required_s)):
+        self._last_failed_checks=[key for key in flags if safety.get(key) is not True]
+        if finite(now) is None or stamp is None or not 0<=now-stamp<1.:
+            self._last_failed_checks.append('safety_timestamp')
+        if quiet is None or quiet<.5:self._last_failed_checks.append('quiet_duration')
+        if (clear is None or stamp is None or finite(now) is None
+                or finite(required_s) is None or required_s<0
+                or clear-(now-stamp)<max(2.5,required_s)):
+            self._last_failed_checks.append('remaining_clear_duration')
+        if self._last_failed_checks:
             self.reason='SAFETY_UNCONFIRMED';return False
         return True
 
@@ -435,7 +631,7 @@ class PracticalSlipCoaching(SlipCoaching):
         if require_candidate and not any(row['_slip_trial']==model.get('_slip_trial')
                 and row['action']==model.get('action') for row in published['models']):
             return False
-        if require_candidate:
+        if require_candidate or model.get('shadow_only'):
             # Updated before worker queue submission, including dropped jobs.
             # Check only this cue's evidence; unrelated corners stay usable.
             for row in model['support']:
@@ -466,23 +662,56 @@ class PracticalSlipCoaching(SlipCoaching):
 
     def applicable(self, model, current, now):
         duration=finite(model.get('_prepared_seconds'))
-        if (not self._current(current,now,token=model.get('_slip_token'),
-                              required_s=duration+.5 if duration is not None else 2.5)
-                or not self._model_source(model,current,require_candidate=True)):
+        if not self._current(current,now,token=model.get('_slip_token'),
+                              required_s=duration+.5 if duration is not None else 2.5):
+            return False
+        if not self._model_source(model,current,require_candidate=True):
+            self.reason='SOURCE_EVIDENCE_CHANGED';self._last_failed_checks=['source_evidence']
             return False
         frame=current[1];lap=frame['lap_number']
         if (not 0<lap-model['_latest_lap']<=MAX_LAP_AGE
-                or not 0<=now-model['_latest_end']<=MAX_AGE_S
-                or not self._conditions_current(model,frame)):
+                or not 0<=now-model['_latest_end']<=MAX_AGE_S):
+            self.reason='CANDIDATE_STALE';self._last_failed_checks=['candidate_age_or_lap']
+            return False
+        if not self._conditions_current(model,frame):
+            self.reason='CURRENT_CONDITIONS_CHANGED';self._last_failed_checks=['current_conditions']
             return False
         previous=self._cooldown.get((model['_source_key'],model['_slip_slot']))
-        return model.get('_slip_cue_claimed') is True or previous is None or lap-previous>=2
+        allowed=model.get('_slip_cue_claimed') is True or previous is None or lap-previous>=2
+        if not allowed:self.reason='CUE_COOLDOWN';self._last_failed_checks=['cue_cooldown']
+        return allowed
 
     def candidates(self, current, definitions, now, audio_ready, audio_seconds=None):
         # The exact prepared clip duration is known only after the inherited
         # catalog/readiness check. Recheck the real remaining clear interval.
-        return [model for model in super().candidates(current,definitions,now,audio_ready,audio_seconds)
+        result=[model for model in super().candidates(current,definitions,now,audio_ready,audio_seconds)
                 if self.applicable(model,current,now)]
+        self._delivery_gate=dict(stage='READY' if result else self.reason,
+            failed_checks=list(self._last_failed_checks),at=finite(now),candidate_count=len(result),
+            coaching_eligible=False,_source_key=(self._published or {}).get('key'))
+        return result
+
+    def record_delivery(self, identifier, status, model, *, current, now, dropped_parts=0):
+        """Observe existing receipts only; cannot claim a slot or authorize speech."""
+        if (not isinstance(identifier,str) or not 0<len(identifier)<=256
+                or status not in ('queued','started','completed','failed','cancelled','expired','interrupted','muted')
+                or finite(now) is None or type(dropped_parts) is not int or not 0<=dropped_parts<=256
+                or not isinstance(model,dict) or current is None
+                or model.get('_run')!=current[2]
+                or not self._model_source(model,current,require_candidate=False)):
+            return
+        stage='completed_partial' if status=='completed' and dropped_parts else status
+        old=self._delivery_diagnostics.get(identifier)
+        if old and old.get('delivered'):return
+        transitions=list(old.get('transitions',())) if old else []
+        if not transitions or transitions[-1]['stage']!=stage:
+            transitions.append(dict(stage=stage,at=float(now)))
+        self._delivery_diagnostics[identifier]=dict(event_id=identifier,action=model['action'],
+            window=model['window'],phase=model['phase'],lap=model.get('_lap'),
+            evidence_ids=list(model['evidence_ids'])[:4],stage=stage,delivered=stage=='completed',
+            dropped_parts=dropped_parts,transitions=transitions[-6:],
+            _source_key=model['_source_key'])
+        while len(self._delivery_diagnostics)>32:self._delivery_diagnostics.pop(next(iter(self._delivery_diagnostics)))
 
     def _evidence_current(self, model, current, now):
         if finite(now) is None or not self._model_source(model,current,require_candidate=False):return False
@@ -604,11 +833,48 @@ class PracticalSlipCoaching(SlipCoaching):
     def status(self, current=None, now=None):
         def summaries(key):
             fields=('action','family','reason','actionable','text','members','kind','phase','gain_s','margin_s',
-                    'evaluation_scope','evaluation_members','comparison_evidence')
+                    'evaluation_scope','evaluation_members','comparison_evidence','stage','shadow_only',
+                    'policy_version','opposite_action','coaching_eligible','causal','tyre_warmth','evidence_ids')
             return [{field:deepcopy(model[field]) for field in fields if field in model}
                     for model in (self._published or {}).get(key,())
                     if self._evidence_current(model,current,now)][:8]
+        current_source=current is not None and finite(now) is not None and self._source_current(current)
+        publication=self._published or {}
+        readiness=deepcopy(list(publication.get('readiness',()))[-16:]) if current_source else []
+        # Invalidation and attempts are published before the worker runs. A
+        # diagnostic must not advertise an old pair as selected during that gap.
+        by_id={row['id']:row for row in publication.get('rows',())}
+        for audit in readiness:
+            observed=self._observed or {}
+            invalidated=observed.get('invalidated',())
+            attempted=observed.get('attempts',{}).get((audit['session'],audit['corner'],audit['window'],audit['stint_id']))
+            latest_invalid=(audit['session'],audit['lap']) in invalidated
+            superseded=attempted and attempted['lap']>audit['lap']
+            for item in audit['actions']:
+                reference=by_id.get(item.get('reference_id'))
+                reason=('LATEST_INVALIDATED' if latest_invalid else 'LATEST_ATTEMPT_UNAVAILABLE' if superseded else
+                        'REFERENCE_INVALIDATED' if reference is not None
+                            and (reference['session'],reference['lap']) in invalidated else None)
+                if reason:
+                    item.update(selected=False,stage='SOURCE')
+                    item['failed_checks']=list(dict.fromkeys([*item['failed_checks'],reason]))
+            if any(item['selected'] for item in audit['actions']):
+                audit['stage']='SELECTED' if any(item['selected'] and not item['shadow_only'] for item in audit['actions']) else 'RESEARCH_REVIEW_REQUIRED'
+            elif latest_invalid or superseded:audit['stage']='SOURCE_INVALID'
+        deliveries=[{key:deepcopy(value) for key,value in row.items() if not key.startswith('_')}
+            for row in self._delivery_diagnostics.values()
+            if current_source and row['_source_key']==publication.get('key')][-16:]
         return dict(mode='OBSERVATIONAL_TRIAL',version=VERSION,automatic_enabled=True,
             live_validated=False,physical_validation=False,learning_eligible=False,causal=False,
             reason=self.reason,candidate_count=len(self._published['models']) if self._published else 0,
-            observed_candidates=summaries('models'),measured_comparisons=summaries('diagnostics'))
+            observed_candidates=summaries('models'),measured_comparisons=summaries('diagnostics'),
+            candidate_readiness=readiness,source_rejections=deepcopy(publication.get('source_rejections',{}))
+                if current_source else {},
+            shadow_policy=SHADOW_POLICY,
+            shadow_thresholds=dict(status='RESEARCH_HYPOTHESIS',slip_contrast_deg=SLIP_CONTRAST_DEG,
+                entry_speed_difference_mps=CONTRAST['entry_speed'],throttle_ramp_ratio=1.3,
+                throttle_start_difference_m=CONTRAST['throttle_start_m'],time_margin_s=TIME_MARGIN_S),
+            shadow_candidates=summaries('shadow_models'),
+            delivery_gate={key:deepcopy(value) for key,value in self._delivery_gate.items() if not key.startswith('_')}
+                if current_source and self._delivery_gate.get('_source_key')==publication.get('key') else {},
+            delivery_history=deliveries)

@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import UtilityWorkspace from './UtilityWorkspace';
 
 let mockReferenceProps, mockVoiceReviewProps;
@@ -51,4 +51,32 @@ test('history keeps personalization, actual saved notes, review editing and sess
   expect(screen.getByRole('button', { name: '대화 기록 새로고침' })).toBeEnabled();
   mockVoiceReviewProps.onRefresh(); mockVoiceReviewProps.onOpenCorner({ corner_id: 'C3' });
   expect(w.runAnalysis).toHaveBeenCalledWith({ includeAI: false }); expect(onOpenCorner).toHaveBeenCalledWith({ corner_id: 'C3' });
+});
+
+test('voice notes show their empty state when every saved note belongs to local recognition', () => {
+  const localOnly = runtime();
+  localOnly.host.notes = [{ id: 2, text: 'local question', reply: '', created_at: 1,
+    context: { local_question: { total_ms: 100, result: 'data_unavailable' } } }];
+  render(<UtilityWorkspace workspace="history" runtime={localOnly} />);
+  fireEvent.click(screen.getByText('음성 답변·코너 메모'));
+  expect(screen.getByText('아직 대화가 없습니다')).toBeVisible();
+});
+
+test('local history refresh prevents duplicate requests and displays a recoverable failure', async () => {
+  const host = runtime();
+  let reject;
+  const pending = new Promise((resolve, fail) => { reject = fail; });
+  pending.catch(() => {}); // Observe the UI without an unhandled rejection in the red implementation.
+  host.host.refreshNotes.mockReturnValueOnce(pending).mockResolvedValueOnce(undefined);
+  render(<UtilityWorkspace workspace="history" runtime={host} />);
+  fireEvent.click(screen.getByText('로컬 음성 인식 기록', {selector:'summary span'}));
+  const refresh = screen.getByRole('button', {name:'기록 새로고침', exact:true});
+  fireEvent.click(refresh);
+  expect(refresh).toBeDisabled();
+  await act(async () => { reject(new Error('synthetic unavailable')); });
+  expect(screen.getByRole('alert')).toHaveTextContent('음성 기록을 불러오지 못했습니다.');
+  expect(refresh).toBeEnabled();
+  await act(async () => { fireEvent.click(refresh); });
+  expect(host.host.refreshNotes).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });

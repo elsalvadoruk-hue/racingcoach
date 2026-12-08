@@ -22,6 +22,7 @@ import local_speech_enhancement as enhancement
 import pit_command_audio
 import local_question_audio as question_audio
 import slip_question
+from speech_capture_diagnostics import CaptureDiagnostics, metadata as capture_metadata, input_guidance
 from local_question_dialogue import Dialogue, identity
 from personal_speech_mappings import PersonalSpeechMappings, speech_history
 
@@ -49,6 +50,7 @@ class LocalQuestion(LocalOwner):
     speak: bool = True
     allow_pit_commands: bool = False
     dialogue_id: str = Field(default='', max_length=100)
+    delivery: CaptureDiagnostics | None = None
 
 
 class LocalInstall(LocalOwner):
@@ -79,6 +81,7 @@ class ReadbackCheck(LocalOwner):
 class SpeechTest(LocalOwner):
     audio_base64: str = Field(max_length=480000)
     game: Literal['iracing', 'lmu'] = 'iracing'
+    delivery: CaptureDiagnostics | None = None
 
 
 class DialogueEvent(LocalOwner):
@@ -133,22 +136,39 @@ class LocalQuestions:
 
     async def dialogue_event(self, event, payload):
         consent = require_logs()
-        if self.runtime.owner != payload.owner:
-            raise HTTPException(409, '마이크 사용자가 바뀌었습니다.')
+        def check_owner():
+            if self.runtime.owner != payload.owner:
+                raise HTTPException(409, '마이크 사용자가 바뀌었습니다.')
+            if require_logs() != consent:
+                raise HTTPException(403, '로그 보내기 설정이 바뀌어 질문을 취소했습니다.')
+        check_owner()
         context = await asyncio.to_thread(self.coach.live.context, include_recent=False)
+        check_owner()
         scope = self.scope(payload.owner, context, consent)
         if not self.same_session(context):
             with self.dialogue_lock:
-                self.dialogue.clear()
-            return {'accepted':False, 'dialogue':None, 'cancelled':True}
+                previous = self.dialogue.state
+                cancelled = bool(previous and previous['id'] == payload.dialogue_id
+                                 and previous['scope'][0] == payload.owner)
+                if cancelled:
+                    self.dialogue.clear()
+            return {'accepted':False, 'dialogue':None, 'cancelled':cancelled}
         if event == 'begin' and payload.capture_id:
             try:
                 capture = await asyncio.to_thread(self.coach.capture_context, payload.capture_id)
             except ValueError:
                 return {'accepted':False}
+            check_owner()
             if not self.same_session(capture):
                 return {'accepted':False}
         with self.dialogue_lock:
+            check_owner()
+            previous = self.dialogue.state
+            # A request that waited for position metadata belongs only to its
+            # original prompt. valid(scope) clears mismatches, so reject an
+            # old ID/scope before it can erase a newer question's context.
+            if previous and (previous['id'] != payload.dialogue_id or previous['scope'] != scope):
+                return {'accepted':False, 'dialogue':None, 'cancelled':False}
             if event == 'ready':
                 s = self.dialogue.valid(scope)
                 if not s or s['capture_id'] != payload.capture_id:
@@ -244,7 +264,8 @@ class LocalQuestions:
                   **pit_voice_commands.recognition_fields(command, text), 'classifier_version':VERSION,
                   'result':'command_pending', 'model':self.runtime.model, 'engine':'sherpa-onnx' if self.runtime.model=='sensevoice' else 'faster-whisper',
                   'asr_ms':asr.get('asr_ms'), 'audio_saved':False, 'total_ms':0, 'sent':[],
-                  'log_consent_at':context.get('speech_consent_at'), 'request_owner':payload.owner}
+                  'log_consent_at':context.get('speech_consent_at'), 'request_owner':payload.owner,
+                  **capture_metadata(payload, asr)}
         if recognition:
             detail.update({key: recognition[key] for key in (
                 'normalized_text', 'correction_status', 'corrections', 'personal_mapping', 'builtin_mapping') if key in recognition})
@@ -466,13 +487,14 @@ class LocalQuestions:
                 audible = []
                 if reason in ('prepared', 'prepared_partial'):
                     reason = 'text_partial' if missing_data or missing_audio else 'text_only'
-            warning = error or (result.get('correction_note') if reason in ('unsupported', 'ambiguous', 'unsupported_game') else '') or REASONS.get(reason, '')
+            capture_detail = capture_metadata(payload, asr)
+            warning = error or (input_guidance(capture_detail.get('audio_quality')) if reason == 'no_speech' else '') or (result.get('correction_note') if reason in ('unsupported', 'ambiguous', 'unsupported_game') else '') or REASONS.get(reason, '')
             if reason not in ('stale', 'recognition_failed') and (missing_data or missing_audio):
                 warning = ' · '.join(([item['message'] for item in missing_reasons] if missing_reasons else
                                      ['주행 데이터 부족: ' + ', '.join(missing_data)] if missing_data else [])
                                      + (['음원 없음: ' + ', '.join(missing_audio)] if missing_audio else []))
             elapsed = round((time.perf_counter()-start)*1000)
-            detail = {**result, 'result': reason, 'model': self.runtime.model, 'engine': 'sherpa-onnx' if self.runtime.model=='sensevoice' else 'faster-whisper',
+            detail = {**result, **capture_detail, 'result': reason, 'model': self.runtime.model, 'engine': 'sherpa-onnx' if self.runtime.model=='sensevoice' else 'faster-whisper',
                       'requested_at': time.time() - (time.perf_counter() - start),
                       'classifier_version': VERSION, 'asr_ms': asr.get('asr_ms'), 'cpu_ms': asr.get('cpu_ms'),
                       'classify_ms': classify_ms, 'total_ms': elapsed,
@@ -509,13 +531,27 @@ class LocalQuestions:
                     'dialogue_outcome':{'status':dialogue_meta['action'], 'confirmed':dialogue_meta.get('confirmed'),
                                         'reply_capture_id':payload.capture_id}})
             dialogue = None
+            try:
+                same_consent = require_logs() == consent_at
+            except HTTPException:
+                same_consent = False
             with self.dialogue_lock:
-                if reason == 'clarification_needed' and self.same_session(context) and self.runtime.owner == payload.owner:
+                current_owner = same_consent and self.same_session(context) and self.runtime.owner == payload.owner
+                if not current_owner:
+                    # Storage yielded after the last live check. Retain the
+                    # historical note, but do not publish old audio or recreate
+                    # its followup after a run, owner or consent transition.
+                    parts, audible = [], []
+                    if context.get('connected') or not same_consent or self.runtime.owner != payload.owner:
+                        warning = REASONS['stale']
+                    if self.dialogue.state and self.dialogue.state['scope'] == scope:
+                        self.dialogue.clear()
+                elif reason == 'clarification_needed':
                     dialogue = self.dialogue.offer(scope, payload.capture_id, result['proposed_topic'],
                         prompt=prompt, choices=result['choices'], context=context)
                 elif topic and spoken and not additional_topics and reason in ('prepared','prepared_partial','text_only','text_partial','audio_unavailable'):
                     dialogue = self.dialogue.offer(scope, payload.capture_id, topic, context=current, detail=answer_detail)
-                else:
+                elif self.dialogue.state and self.dialogue.state['scope'] == scope:
                     self.dialogue.clear()
             return {'note': public_note(note), 'audio_parts': parts, 'audio_base64': parts[0] if parts else None,
                     'spoken_text': ' '.join(audible),
@@ -754,7 +790,8 @@ def register(router, coach, buttons):
         command = intent.get('command')
         if require_logs() != consent_at:
             raise HTTPException(403, '로그 보내기 설정이 바뀌어 테스트를 취소했습니다.')
-        detail={**intent,'test':True,'model':payload.model,'engine':'sherpa-onnx' if payload.model=='sensevoice' else 'faster-whisper',
+        capture_detail = capture_metadata(payload, result)
+        detail={**intent, **capture_detail,'test':True,'model':payload.model,'engine':'sherpa-onnx' if payload.model=='sensevoice' else 'faster-whisper',
                 'result':result.get('reason') or intent.get('reason'), 'asr_ms':result.get('asr_ms'),
                 'topic_name':command['name'] if command else TOPICS[intent['topic']][1] if intent['topic'] else '',
                 'command':command, 'classifier_version':VERSION, 'cpu_ms':result.get('cpu_ms'),
@@ -762,7 +799,8 @@ def register(router, coach, buttons):
         if command:
             detail['command_parser_version'] = pit_voice_commands.VERSION
         await asyncio.to_thread(coach.store.save,result.get('text',''),{'game':payload.game,'local_question':detail},'LOCAL_VOICE')
-        return {**result, **intent, 'audio_reason': result.get('reason'),
+        return {**result, **intent, **capture_detail, 'audio_quality': capture_detail.get('audio_quality'),
+                'audio_reason': result.get('reason'),
                 'topic_name': (command['name']+' · 테스트에서는 전송 안 함') if command else TOPICS[intent['topic']][1] if intent['topic'] else '',
                 'command': command,
                 'total_ms': round((time.perf_counter()-start)*1000), 'saved': True}

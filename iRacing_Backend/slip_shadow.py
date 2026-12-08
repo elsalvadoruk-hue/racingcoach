@@ -197,6 +197,26 @@ class SlipShadow:
             builder = build_exit_feedback if recent['kind'] == 'exit' else build_feedback
             diagnostics = [dict(builder(row, history, epoch=job.generation,
                                         exit_at=exit_at)['readiness'], phase=row['phase']) for row in rows]
+            if recent['kind']!='exit':
+                # Reuse the production comparison gates on this worker. This
+                # detached diagnostic cannot add a candidate or live permission.
+                from slip_practical import _clean, _group
+                from slip_practical_coaching import _pass_readiness, _select, _shadow_select
+                cleaned_history={}
+                for raw in history:
+                    candidate=_clean(raw)
+                    if candidate is not None:cleaned_history.setdefault(_group(candidate),[]).append(candidate)
+                for row,diagnostic in zip(rows,diagnostics):
+                    cleaned=_clean(row)
+                    if cleaned is None:continue
+                    prior=[candidate for candidate in cleaned_history.get(_group(cleaned),())
+                           if candidate['end_s']<=cleaned['end_s']]
+                    selected=_select(prior,cleaned['end_s'])
+                    coaching=_pass_readiness(prior,cleaned['end_s'],selected=selected)
+                    if coaching is not None:
+                        _,hypotheses=_shadow_select(prior,cleaned['end_s'])
+                        coaching['actions'].extend(hypotheses)
+                        diagnostic['coaching']=coaching
             evaluated.append((recent, diagnostics))
         with self.lock:
             if job.generation != self.generation or job.run_id != self.run_id:

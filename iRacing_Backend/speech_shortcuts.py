@@ -1,6 +1,7 @@
 """Independent microphone shortcuts sharing the existing native input pump."""
 import asyncio
 import json
+import time
 
 from fastapi import HTTPException, WebSocketDisconnect
 from radio_buttons import HID, keyboard
@@ -90,8 +91,20 @@ class SpeechShortcuts:
 
     def emit(self, channel, down):
         for q, kind in list(self.listeners.items()):
-            if kind == channel and not q.full():
-                q.put_nowait({'type': 'ptt', 'down': down})
+            if kind == channel:
+                # A slow listener must retain the newest state, especially a
+                # release. Keep the bounded recent edges in their original order.
+                if q.full():
+                    q.get_nowait()
+                q.put_nowait({'type': 'ptt', 'down': down, '_queued_mono': time.monotonic()})
+
+    def poll_batch(self, states, held, game, capturing=False):
+        # Initial attachment and game changes still prime from the final held
+        # state. Old reports must not start a microphone already held on attach.
+        if self.primed and game == self.game:
+            for state in states:
+                self.poll(state, game, capturing)
+        self.poll(held, game, capturing)
 
     def poll(self, held, game, capturing=False):
         # Game identifies the live context, not the foreground window. None is
@@ -132,6 +145,10 @@ class SpeechShortcuts:
                         break
                     event = item.result()
                     if event.get('type') == 'ptt' or 'error' in event:
+                        queued = event.pop('_queued_mono', None)
+                        if queued is not None:
+                            event['queue_ms'] = round(min(120000., max(0., (time.monotonic() - queued) * 1000)), 3)
+                            event['sent_at'] = time.time()
                         await socket.send_json(event)
                 finally:
                     item.cancel()

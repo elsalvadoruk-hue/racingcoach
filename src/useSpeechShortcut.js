@@ -38,10 +38,10 @@ export default function useSpeechShortcut(apiBase, channel, enabled, onDown, onU
   useEffect(() => {
     if(!enabled || !code) return undefined;
     let socket,timer,closed=false,held=null,nativeReady=false,pressed=false;
-    const press=down=>{
+    const press=(down,details)=>{
       if(pressed===down)return;
       pressed=down;
-      if(down)current.current.onDown?.();else current.current.onUp?.();
+      if(down)current.current.onDown?.(details);else current.current.onUp?.(details);
     };
     function connect() {
       const url=new URL(apiBase+'/api/live-coach/speech-shortcuts/events/'+channel);
@@ -55,7 +55,9 @@ export default function useSpeechShortcut(apiBase, channel, enabled, onDown, onU
         if(event.type==='ready')nativeReady=true;
         if(event.type==='ptt'){
           nativeReady=true;held=null;
-          press(event.down===true);
+          const transport=typeof event.sent_at==='number'?Date.now()-event.sent_at*1000:undefined;
+          press(event.down===true,{source:'native',release:event.down===false,queue_ms:event.queue_ms,
+            transport_ms:Number.isFinite(transport)&&transport>=0?transport:undefined});
         }
         if(event.error){nativeReady=false;held=null;press(false);current.current.onError?.(event.error);}
       };
@@ -74,11 +76,11 @@ export default function useSpeechShortcut(apiBase, channel, enabled, onDown, onU
       // Native input receives this key even while another app has focus. Once
       // connected, it owns both edges so DOM events/blur cannot cut it short.
       if(nativeReady)return;
-      held=e.keyCode;press(true);
+      held=e.keyCode;press(true,{source:'keyboard'});
     }
     function up(e) {
       if(held!==e.keyCode) return;
-      e.preventDefault(); held=null;press(false);
+      e.preventDefault(); held=null;press(false,{source:'keyboard',release:true});
     }
     const blur=()=>{if(held!==null){held=null;press(false);}};
     window.addEventListener('keydown',down);window.addEventListener('keyup',up);window.addEventListener('blur',blur);

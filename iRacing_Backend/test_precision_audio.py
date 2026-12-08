@@ -50,13 +50,17 @@ class PrecisionAudioTests(unittest.TestCase):
         report=next(r for r in reports if r['key']=='fuel_short')
         self.assertEqual(report['speech_text'],wording('fuel_borderline')[1]);self.assertTrue(report['prepared_only'])
         self.assertFalse(any(r['key'] in ('pit_soon','pit_two','pit_window') for r in reports))
-        self.assertGreater(report_speech_budget(report),3.504)
+        # Urgent resource warnings may interrupt; a complete-sentence window
+        # must not delay them even when the warning uses a fixed recording.
+        self.assertGreaterEqual(report['priority'], 2)
+        self.assertIsNone(report_speech_budget(report))
         view.update(game='lmu',energy_pct=35.,energy_laps=5.,energy_pct_per_lap=7.,
                     energy_planning_laps=5.,energy_planning_pct_per_lap=7.,energy_planning_shortfall_pct=7.,
                     energy_evidence={'verdict':'BORDERLINE'},energy_target_pct_per_lap=5.)
         reports=engine.candidates(view,dict(session_time=100.,on_pit_road=False,lap_number=5,distance_pct=.1),{})
         report=next(r for r in reports if r.get('speech_text')==wording('energy_borderline')[1])
-        self.assertTrue(report['prepared_only']);self.assertGreater(report_speech_budget(report),3.336)
+        self.assertTrue(report['prepared_only']);self.assertGreaterEqual(report['priority'], 2)
+        self.assertIsNone(report_speech_budget(report))
         self.assertFalse(any(r['key']=='ve_need_stop' for r in reports))
 
     def result(self,state='IMPROVED'):

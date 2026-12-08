@@ -2,6 +2,16 @@ import React from 'react';
 import {render,screen,fireEvent} from '@testing-library/react';
 import LocalSpeechHistory from './LocalSpeechHistory';
 
+test('a recognized rival question waiting for position data is distinct from recognition failure',()=>{
+ render(<LocalSpeechHistory notes={[{id:'behind',created_at:1,text:'뒤차란 거리.',reply:'아직 데이터가 부족함.',
+  service_error:'순위 집계와 주행 위치가 달라 확인 중입니다.',context:{local_question:{
+   topic:'behind',topic_name:'뒤차 간격',result:'data_unavailable',total_ms:170,
+   missing_reasons:[{code:'position_reconciling'}]}}}]}/>);
+ expect(screen.getByText(/질문 연결 완료 · 비교 차량 확인 중/)).toBeInTheDocument();
+ expect(screen.getByText('순위 집계와 주행 위치가 달라 확인 중입니다.')).toBeInTheDocument();
+ expect(screen.queryByText(/인식 실패/)).not.toBeInTheDocument();
+});
+
 test('recognition tests show linked questions and commands without claiming missing answers',()=>{
  render(<LocalSpeechHistory notes={[
   {id:'q',created_at:1,text:'뒤차 거리',reply:'',context:{local_question:{test:true,topic_name:'뒤차 간격',total_ms:50}}},

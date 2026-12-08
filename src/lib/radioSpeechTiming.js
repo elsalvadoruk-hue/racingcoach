@@ -1,0 +1,39 @@
+import { DEFAULT_RATE, MULTIPART_DEFAULT_RATE, RATE_MIN, RATE_MAX } from '../voiceAudio';
+
+// Match useAudioOutput's absolute rate selection, including its clamp/rounding.
+export function speechPlaybackRate(event, audio, playback = {}) {
+  if (event.key === 'formation_brief') return DEFAULT_RATE;
+  const multipart = Array.isArray(audio) && audio.length > 1;
+  const value = multipart ? playback.rate : event.engineer === 'spotter' ? playback.spotterRate : playback.pitwallRate;
+  const fallback = multipart ? MULTIPART_DEFAULT_RATE : DEFAULT_RATE;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.round(Math.max(RATE_MIN, Math.min(RATE_MAX, value)) * 100) / 100 : fallback;
+}
+
+export function selectedAudioTiming(timing, audio) {
+  const parts = Array.isArray(audio) ? audio : [audio];
+  if (timing?.version !== 1 || timing.basis !== 'selected_audio_bytes' || !parts.length || parts.length > 32
+    || parts.some(part => typeof part !== 'string' || !part)
+    || !Array.isArray(timing.part_seconds) || timing.part_seconds.length !== parts.length
+    || !Array.isArray(timing.part_sha256) || timing.part_sha256.length !== parts.length
+    || timing.part_seconds.some(value => !Number.isFinite(value) || value <= 0 || value > 120)
+    || timing.part_sha256.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) return null;
+  const duration = timing.part_seconds.reduce((sum, value) => sum + value, 0);
+  return Number.isFinite(timing.duration_s) && Math.abs(duration - timing.duration_s) <= .001
+    ? { duration, parts: parts.length } : null;
+}
+
+export function radioSpeechBudget(event, prepared, playback, rateOverride) {
+  // Side calls use their independent priority-3 path. Safety radio also may
+  // interrupt: a complete-sentence window must never block priority 2/3.
+  if (event.priority >= 2) return null;
+  const measured = selectedAudioTiming(prepared?.audioTiming, prepared?.audio);
+  if (measured) {
+    const rate = rateOverride ?? speechPlaybackRate(event, prepared.audio, playback);
+    // There is no deliberate inter-part gap or overlap in useAudioOutput.
+    // Keep a small transition reserve plus the existing half-second margin.
+    return measured.duration / rate + .05 * (measured.parts - 1) + .5;
+  }
+  const estimates = [event.speech_required_s, prepared?.speechRequiredS].filter(Number.isFinite);
+  return estimates.length ? Math.max(...estimates) : undefined;
+}

@@ -1,5 +1,6 @@
 """Isolated transport validation; fixtures do not establish actual live readiness."""
 from copy import deepcopy
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -252,8 +253,13 @@ class NativeCanvasIntegrationTests(unittest.TestCase):
                 assert ref() is None
             print('main-thread-release-and-worker-gc-ok')
         ''')
+        root = Path(__file__).resolve().parents[1]
+        environment = dict(os.environ)
+        environment['PYTHONPATH'] = os.pathsep.join((
+            str(root), str(root / 'iRacing_Backend'), str(root / 'scripts'),
+            environment.get('PYTHONPATH', '')))
         result = subprocess.run([sys.executable, '-X', 'utf8', '-B', '-c', script],
-                                cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                cwd=root, env=environment, capture_output=True,
                                 text=True, encoding='utf-8', timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('main-thread-release-and-worker-gc-ok', result.stdout)

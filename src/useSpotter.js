@@ -7,6 +7,9 @@ import useVoiceLibrary, { cleanVoiceSettings, voiceSelections } from './lib/voic
 import { readAlerts, voiceEventAllowed } from './lib/voiceAlerts';
 import { banterObservation } from './banterObservation';
 import { createRadioAttempt, radioDiagnostic, createRadioWait, observeRadioWait, snapshotRadioWait, observeRadioPreparation, observeRadioWindow } from './lib/radioDiagnostics';
+import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate } from './lib/radioSpeechTiming';
+import { lapAlreadyStarted, rememberLapStart } from './lib/lapDeliveryLedger';
+import { safetyAudioClass } from './lib/safetyAudio';
 
 const SETTINGS_KEY = 'iracing.spotter.settings';
 export const RADIO_RENDER_TIMEOUT_MS = 8000;
@@ -70,7 +73,7 @@ const overlapClip = (clips, key, audioKey, variant, chooseReviewed) => {
 // The existing bumper threshold is .7s. Include the car ahead as well as behind.
 const closeBattle = frame => Boolean(frame.occupied) || (frame.radio?.traffic?.nearby || []).some(car => car.close === true
   || (typeof car.gap_estimate_s === 'number' && car.gap_estimate_s >= 0 && car.gap_estimate_s <= .7));
-const needsClearTraffic = event => event.immediate || event.group === 'control_advice';
+const needsClearTraffic = event => event.immediate || event.deferred_lap || event.group === 'control_advice';
 export default function useSpotter(apiBase, audioOutput, { busy = false, specialists = true, racePlanEnabled = false, level = 'all', wallAlerts: requestedWallAlerts, recordDelivery, classApproaches } = {}) {
   const wallAlerts = useMemo(() => !requestedWallAlerts || specialists ? requestedWallAlerts
     : Object.fromEntries(Object.keys(requestedWallAlerts).map(key => [key, key === 'race_tire_push' && requestedWallAlerts[key]])), [requestedWallAlerts, specialists]);
@@ -126,11 +129,14 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     return () => preparePitEntry?.();
   }, [enabled, standby, readyGame, activeGame, preparePitEntryClips, preparePitEntry]);
   const output = useRef(null);
-  output.current = { play, muted, volume, busy, specialists, racePlanEnabled, audioBusy, canStartLap: audioOutput.canStartLap, level, wallAlerts, recordDelivery, classApproaches, standby, activeGame };
+  output.current = { play, muted, volume, busy, specialists, racePlanEnabled, audioBusy, canStartLap: audioOutput.canStartLap, level, wallAlerts, recordDelivery, classApproaches, standby, activeGame,
+    playback: audioOutput.applied || audioOutput };
   const alertRevision = useRef(0);
   const reentryStarted = useRef({ run: null, cars: new Map() });
   const rendered = useRef(new Map()), lastView = useRef(0);
+  const startedLaps = useRef(new Map());
   const logEvent = useCallback((event, status, reason = '', droppedParts, playback) => {
+    rememberLapStart(startedLaps.current, event, status);
     const radio = state.current.radio || {};
     const omitted = droppedParts ?? rendered.current.get(event.id)?.droppedParts;
     const waiting = snapshotRadioWait(event.queueWait);
@@ -249,6 +255,10 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     setSettingsBusy(true);
     try {
       if (('voice' in patch && patch.voice !== settings.voice) || ('custom_pack' in patch && patch.custom_pack !== settings.custom_pack) || ('voice_packs' in patch && JSON.stringify(patch.voice_packs) !== JSON.stringify(settings.voice_packs))) {
+        // A changed voice/pack owns different bytes and durations. In-flight
+        // old responses must lose ownership even if alert settings are equal.
+        alertRevision.current += 1;
+        cancelRender('voice_changed'); rendered.current.clear();
         // Another voice is another set of clips: fetched now when the spotter is on, at the next start otherwise.
         await library.trackSelection(async () => {
         if (enabled) {
@@ -331,7 +341,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     };
     if (audio && !settings.muted && settings.volume > 0) {
       try { return await settings.play(audio, 'audio/mpeg', { priority: 3, interrupt: true,
-        channel: 'spotter', valid, onStatus: status, diagnostics }); }
+        safety: safetyAudioClass({ key, priority: 3 }), channel: 'spotter', valid, onStatus: status, diagnostics }); }
       catch { status('failed', 'playback_error'); return false; }
     }
     if (!audio && mounted.current && valid()) {
@@ -379,15 +389,22 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     if (settings.standby) return;
     const workloadFor = (e) => e.brief ? (state.current.radio?.brief_quiet ?? state.current.radio?.quiet) : state.current.radio?.quiet;
     // The server applies the driver's hold (no start while braking/steering or shortly before it).
-    const requiredFor = (e) => {
-      const prepared = rendered.current.get(e.id)?.speechRequiredS;
-      return Number.isFinite(prepared)
-        ? Math.max(prepared, Number.isFinite(e.speech_required_s) ? e.speech_required_s : 0) : e.speech_required_s;
+    const cachedTiming = e => {
+      const clip = clips.current?.[e.audio_key || e.key];
+      const chosen = eventTakes.current.get(e.id);
+      const variants = chosen ? [chosen] : clip?.reviewed ? clip.variants : [clip?.variants?.[e.variant] || clip];
+      // Before a reviewed take is chosen, reserve the longest measured take.
+      // Once selected, the exact take replaces it before playback is allowed.
+      if (!variants?.length || variants.some(variant => !selectedAudioTiming(variant?.audio_timing, variant?.audio_base64))) return undefined;
+      const variant = variants.reduce((longest, item) => item.audio_timing.duration_s > longest.audio_timing.duration_s ? item : longest);
+      return { audio: variant.audio_base64, audioTiming: variant.audio_timing };
     };
-    const fits = (e) => informationFits(state.current.radio, requiredFor(e), e.brief === true);
+    const requiredFor = (e, rate) => radioSpeechBudget(e,
+      rendered.current.get(e.id) || (e.cached ? cachedTiming(e) : undefined), output.current.playback, rate);
+    const fits = (e, rate) => informationFits(state.current.radio, requiredFor(e, rate), e.brief === true);
     const observeWindow = (e) => observeRadioWindow(e.queueWait, e.immediate ? 'immediate' : e.brief ? 'brief' : 'strict',
       requiredFor(e), informationWindow(state.current.radio, e.brief === true), state.current.radio?.speech_learned_laps);
-    const quietFor = (e) => e.immediate || (workloadFor(e) && fits(e));
+    const quietFor = (e, rate) => e.immediate || (workloadFor(e) && fits(e, rate));
     // Reuse each queue entry's bounded summary across fresh frames. No additional
     // state updates, timers, delivery rows or requests are made for observations.
     const observeQueue = (selected, globalReason) => {
@@ -420,6 +437,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         : Date.now() - lastFrame.current > 600 ? 'stale_frame' : null;
     if (globalReason) { observeQueue(null, globalReason); return; }
     const events = [...radioQueue.current.values()].filter((event) => !heard.current.has(event.id)
+      && !lapAlreadyStarted(startedLaps.current, event)
       && !processing.current.has(event.id) && Date.now() < event.local_expires
       && Date.now() >= (playbackFailures.current.get(event.id)?.retryAt || 0)
       && voiceEventAllowed(event, applied.current.alerts, settings.wallAlerts)
@@ -461,6 +479,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     };
     const announcedSeconds = reentry && Number(event.reentry_take?.split('_')[1]);
     const valid = () => mounted.current && !output.current.standby && ticket === epoch.current && state.current.radio?.connected
+      && !lapAlreadyStarted(startedLaps.current, event)
       && (!reentry || ((!announcedSeconds || arrivalSeconds() >= announcedSeconds)
         && !(reentryStarted.current.run === event.run_id && event.reentry_contacts?.some(id => {
           const earlier = reentryStarted.current.cars.get(id);
@@ -495,6 +514,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           }
           return;
         }
+        rendered.current.set(event.id, { audio, audioTiming: variant?.audio_timing });
       } else if (rendered.current.has(event.id)) {
         ({ audio, mime, droppedParts } = rendered.current.get(event.id));
       } else if (!settings.muted && settings.volume > 0) {
@@ -574,6 +594,9 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           spokenText = [clip.text, result.spoken_text].filter(Boolean).join(' ');
         }
         if (audio) rendered.current.set(event.id, { audio, mime, droppedParts, spokenText,
+          // A client-prepended fallback is not the server's measured payload.
+          // Retain the estimate unless every selected part is accounted for.
+          audioTiming: result.audio_fallback_key ? undefined : result.audio_timing,
           speechRequiredS: result.event.speech_required_s });
       }
       // Rendering is complete before native playback starts. Expiring a pending
@@ -591,6 +614,9 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       pending = { controller: new AbortController(), cancelled: false, event };
       pendingPlayback.current.set(event.id, pending);
       observeRadioWait(event.queueWait, 'playback_pending');
+      const measuredTiming = selectedAudioTiming(rendered.current.get(event.id)?.audioTiming, audio);
+      const playbackRate = event.key === 'formation_brief' ? DEFAULT_RATE
+        : measuredTiming ? speechPlaybackRate(event, audio, output.current.playback) : undefined;
       const started = silent || await output.current.play(audio, mime, {
         diagnostics,
         confirmAudible: reentry || rival || ['race_plan', 'control_advice', 'rain_advice'].includes(event.group) || Boolean(event.class_notice),
@@ -599,10 +625,11 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         pitBoxDistance: /^pit_box_\d+$/.test(event.key) ? Number(event.key.slice(8)) : undefined,
         channel: event.engineer === 'spotter' ? 'spotter' : 'pitwall',
         // Keep the formation briefing at the pace chosen by listening.
-        rate: event.key === 'formation_brief' ? DEFAULT_RATE : undefined,
+        rate: playbackRate,
         priority: routineStrategy ? 0 : reentry ? 1.5 : event.priority, routineReport: routineStrategy,
         interrupt: event.priority >= 2 || Boolean(event.immediate && output.current.canStartLap?.()),
-        valid: () => valid() && (event.priority >= 2 || quietFor(event)),
+        safety: safetyAudioClass(event),
+        valid: () => valid() && (event.priority >= 2 || quietFor(event, playbackRate)),
         windowSeconds: reentry ? arrivalSeconds : rival ? rivalSeconds : undefined,
         startDeadline: event.local_expires,
         workloadValid: event.immediate ? undefined : event.key.startsWith('pit_box_') || event.key.startsWith('traffic_') ? valid : event.priority < 2 ? () => workloadFor(event) && !occupied(state.current, applied.current.alerts)

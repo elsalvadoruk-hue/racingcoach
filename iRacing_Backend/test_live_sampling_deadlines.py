@@ -97,13 +97,13 @@ class LiveSamplingDeadlineTests(unittest.TestCase):
         for a,b in zip(observed[2:],observed[3:]):
             self.assertAlmostEqual(b-a,1/30,places=9)
 
-    def test_iracing_keeps_its_existing_post_tick_wait_contract(self):
+    def test_iracing_deadlines_include_processing_instead_of_adding_it_each_tick(self):
         tick_cost=.007
         hotkey_cost=.004
         observed,stop,sdk,_=self.run_loop(game='iracing',tick_cost=tick_cost,hotkey_cost=hotkey_cost)
         for a,b in zip(observed,observed[1:]):
-            self.assertAlmostEqual(b-a,1/30+tick_cost+hotkey_cost,places=9)
-        self.assertTrue(all(seconds==1/30 for seconds in stop.waits))
+            self.assertAlmostEqual(b-a,1/30,places=9)
+        self.assertTrue(all(0<seconds<=1/30 for seconds in stop.waits))
         sdk.shutdown.assert_called_once_with()
 
     def test_lmu_failed_or_disconnected_ticks_keep_the_existing_backoffs(self):
@@ -119,7 +119,7 @@ class LiveSamplingDeadlineTests(unittest.TestCase):
         gaps=[b-a for a,b in zip(observed,observed[1:])]
         self.assertAlmostEqual(gaps[0],1/30,places=9)
         self.assertAlmostEqual(gaps[1],1/30,places=9)
-        self.assertAlmostEqual(gaps[2],1/30+.011,places=9)
+        self.assertAlmostEqual(gaps[2],1/30,places=9)
         self.assertAlmostEqual(gaps[3],1/30,places=9)
 
     def test_exception_retry_keeps_one_second_and_normal_wait_then_resets_lmu_phase(self):

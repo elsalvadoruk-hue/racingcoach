@@ -6,7 +6,6 @@ from speech_feedback import notify_recognition
 import base64
 import contextlib
 from collections import OrderedDict
-from functools import lru_cache
 from pathlib import Path
 import importlib.util
 import io
@@ -38,6 +37,7 @@ from spotter import SpotterAudio
 from radio_audio import CALLS as FIXED_CALLS, RadioAudioCache, fixed_catalog, spoken_form, texts as fixed_texts
 import radio_phrases
 from radio_policy import HOLD_DEFAULT_S, report_speech_budget
+from speech_timing import prepared_clip_seconds as _prepared_clip_seconds, prepared_audio_timing, timed_spotter_manifest
 from instant_answers import instant_answer
 from radio_phrases import ACKS
 from live_controls import control_answer
@@ -228,6 +228,7 @@ class RadioDeliveryEvent(BaseModel):
     waiting: RadioQueueDiagnostics | None = None
     button_request: ButtonRequestDiagnostics | None = None
     frontend_version: str | None = Field(default=None, max_length=64, pattern=r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
+    frontend_asset: str | None = Field(default=None, max_length=80, pattern=r'^main\.[a-fA-F0-9]{8,64}\.js$')
     backend_version: str | None = Field(default=None, max_length=64, pattern=r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
 
 
@@ -548,16 +549,6 @@ def control_question(text):
     return (any(word in upper for word in ('ABS', '에이비에스', 'TC', '티씨', '트랙션', '바이어스', '브레이크밸런스', '비밸'))
             and any(word in upper for word in ('추천', '바꿔', '바꿀', '어떻게', '올려', '내려', '올릴', '내릴', '조정', '조절', '괜찮', '적당', '맞아'))
             and not any(word in upper for word in ('얼마', '몇', '현재값', '지금값')))
-
-
-@lru_cache(maxsize=16)
-def _prepared_clip_seconds(encoded):
-    """Measure the exact prepared bytes; changed packs/files get a new key."""
-    import soundfile as sf
-    payload = encoded.split(',', 1)[1] if encoded.startswith('data:') else encoded
-    raw = base64.b64decode(payload, validate=True)
-    seconds = sf.info(io.BytesIO(raw)).duration
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 class VoiceCoach:
@@ -1040,6 +1031,7 @@ class VoiceCoach:
                 return result
             packs = getattr(self, 'custom_packs', None) if payload.speak else None
             voice_pack = packs.selections.get(report['engineer']) if packs is not None else None
+            voice = role_voice(report['engineer']) if payload.speak else None
             with self.lock:
                 # Selection above always rechecks the live situation and workload.
                 # Preparation is not delivery: a long wait must not create a new
@@ -1052,7 +1044,7 @@ class VoiceCoach:
                         and p['decision'].get('speech_parts') == report.get('speech_parts')
                         and p['decision'].get('speech_text') == report.get('speech_text')
                         and p['decision'].get('speech_key') == report.get('speech_key')
-                        and p.get('voice_pack') == voice_pack and p['speak'] == payload.speak
+                        and p.get('voice_pack') == voice_pack and p.get('voice') == voice and p['speak'] == payload.speak
                         and p['options'] == options and p.get('alerts') == payload.alerts)), None)
                 if pending:
                     self.pending_report = pending
@@ -1091,32 +1083,44 @@ class VoiceCoach:
                             audio = await asyncio.to_thread(self.fixed_audio.clip, report['speech_key'])
                 except Exception as exc:
                     warning = service_error(exc)
-            # Cloud latency/disconnect/session changes must not deliver old race advice.
-            latest = self.live.context()
-            if ((packs is not None and packs.selections.get(report['engineer']) != voice_pack)
-                    or not latest.get('connected') or latest['snapshot']['run_id'] != snapshot['run_id']
-                    or not 0 <= latest['snapshot']['session_time'] - snapshot['session_time'] <= 15):
+            decision = report
+
+            def current_decision():
+                # Both audio preparation and note storage yield to live updates.
+                # Recheck the same decision after each boundary, including its voice.
+                with self.live.lock:
+                    latest = self.live.context()
+                    if ((packs is not None and packs.selections.get(decision['engineer']) != voice_pack)
+                            or (payload.speak and role_voice(decision['engineer']) != voice)
+                            or not latest.get('connected') or latest['snapshot']['run_id'] != snapshot['run_id']
+                            or not 0 <= latest['snapshot']['session_time'] - snapshot['session_time'] <= 15):
+                        return None
+                    current_view = self.live.race_view(**options)
+                    decision_context = {**latest, 'finish_save_audio_ready': self.finish_save_audio_ready} if payload.speak else latest
+                    current = self.live.pit_wall.candidates(current_view, latest['snapshot'], decision_context, notes)
+                    if payload.basic_spotter:
+                        owned = ('yellow', 'finish', 'class_traffic') if payload.alerts is None and self.live.radio.traffic_enabled else ('yellow', 'finish')
+                        current = [c for c in current if c['key'] not in owned]
+                    current = reports_enabled(current, payload.alerts)
+                    current = self.available_reports(current, payload, latest['snapshot']['run_id'], latest['snapshot']['session_time'])
+                    if payload.speak:
+                        current = [c for c in current if self.prepared_report_ready(c)]
+                    selected = self.live.pit_wall.select(current, latest['snapshot'], selection_level, cached_audio=True, fit_audio=payload.speak)
+                    fields = ('key', 'token', 'text', 'engineer', 'speech_key', 'speech_text', 'speech_parts')
+                    return selected if selected and all(selected.get(key) == decision.get(key) for key in fields) else None
+
+            selected = current_decision()
+            if selected is None:
                 return result
-            with self.live.lock:
-                current_view = self.live.race_view(**options)
-                decision_context = {**latest, 'finish_save_audio_ready': self.finish_save_audio_ready} if payload.speak else latest
-                current = self.live.pit_wall.candidates(current_view, latest['snapshot'], decision_context, notes)
-                if payload.basic_spotter:
-                    owned = ('yellow', 'finish', 'class_traffic') if payload.alerts is None and self.live.radio.traffic_enabled else ('yellow', 'finish')
-                    current = [c for c in current if c['key'] not in owned]
-                current = reports_enabled(current, payload.alerts)
-                current = self.available_reports(current, payload, latest['snapshot']['run_id'], latest['snapshot']['session_time'])
-                if payload.speak:
-                    current = [c for c in current if self.prepared_report_ready(c)]
-                selected = self.live.pit_wall.select(current, latest['snapshot'], selection_level, cached_audio=True, fit_audio=payload.speak)
-                if not selected or selected['key'] != report['key'] or selected['token'] != report['token'] or selected['text'] != report['text'] or selected.get('speech_key') != report.get('speech_key'):
-                    return result
             report = audible
             note_context = {**context, 'backend_version': getattr(self, 'app_version', None),
                             'engineer': report['engineer'], 'pit_wall': view, 'report_key': report['key'], 'report_delivery': 'PREPARED',
                             'spoken_text': report.get('spoken_text'), 'speech_source': 'FIXED_CACHE'}
             note = await asyncio.to_thread(self.store.save, '자동 보고 · ' + ROLES[report['engineer']]['label'], note_context, 'AUTO_REPORT')
             note = await asyncio.to_thread(self.store.update, note['id'], reply=report['text'], reply_source='LOCAL' if report['engineer'] == 'coach' else 'MEASURED', service_error=warning)
+            selected = current_decision()
+            if selected is None:
+                return result
             response = {'note': public_note(note), 'audio_base64': audio, 'audio_parts': parts, 'warning': warning,
                         'alert_categories': report.get('alert_categories') or [category(report['key'])],
                         'engineer': report['engineer'], 'priority': report['priority'],
@@ -1130,7 +1134,7 @@ class VoiceCoach:
             with self.lock:
                 self.pending_report = {'run_id': snapshot['run_id'], 'at': snapshot['session_time'],
                     'decision': selected, 'response': response, 'speak': payload.speak, 'options': options, 'alerts': payload.alerts,
-                    'audible': report, 'voice_pack': voice_pack}
+                    'audible': report, 'voice_pack': voice_pack, 'voice': voice}
                 self.prepared_reports.append(self.pending_report)
                 self.prepared_reports = self.prepared_reports[-8:]
             return {**result, 'pit_wall': view, 'report': response}
@@ -1364,6 +1368,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                     manifest = await asyncio.to_thread(coach.custom_packs.spotter, spotter_audio)
                 else:
                     manifest = await asyncio.to_thread(spotter_audio.prepare)
+                manifest = await asyncio.to_thread(timed_spotter_manifest, manifest)
                 return compact_spotter_audio(manifest) if request.headers.get('accept') == COMPACT_SPOTTER_AUDIO else manifest
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=service_error(exc)) from exc
@@ -1396,9 +1401,16 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                 item = coach.live.radio.get(identifier, coach.live.clock())
                 return selected_race_event(item, getattr(coach, 'custom_packs', None))
 
+        def audio_selection(item):
+            role = item.get('engineer', 'spotter')
+            selections = getattr(getattr(coach, 'custom_packs', None), 'selections', {})
+            selected = selections.get(role) if isinstance(selections, dict) else None
+            return role, role_voice(role), selected
+
         event = current_event()
         if event is None:
             return {'event': None}
+        selected_audio = audio_selection(event)
         if event.get('key') in ('repair_check', 'damage_check'):
             # Read only complete prepared sentences. A cold numeric detail must
             # neither hold the cloud lock nor trigger automatic synthesis.
@@ -1430,9 +1442,11 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                             fallback = 'optional_repair'
                         else:
                             return {'event': None, 'missing_prepared_audio': True}
+            timing = (await asyncio.to_thread(prepared_audio_timing, parts)
+                      if not fallback and event.get('priority', 0) < 2 else None)
             with coach.live.lock:
                 current = coach.live.radio.get(identifier, coach.live.clock())
-            if current is None:
+            if current is None or audio_selection(current) != selected_audio:
                 return {'event': None}
             if not parts and not fallback:
                 return {'event': None, 'missing_prepared_audio': True}
@@ -1440,7 +1454,7 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                     'audio_parts': parts, 'audio_base64': parts[0] if parts else None,
                     'audio_fallback_key': fallback, 'spoken_text': ' '.join(spoken),
                     'audio_mime': 'audio/mpeg', 'dropped_parts': dropped,
-                    'prepared_detail_omitted': bool(dropped)}
+                    'prepared_detail_omitted': bool(dropped), **({'audio_timing': timing} if timing else {})}
         # A cached mandatory sentence can play immediately during a cloud question.
         on_disk, cached_only = coach.radio_audio_mode(event)
         # Background preparation may read existing audio only. It must never
@@ -1491,14 +1505,19 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
                 if prepared_only:
                     return {'event': None, 'missing_prepared_audio': True}
                 raise HTTPException(status_code=422, detail=service_error(exc)) from exc
+            # Urgent calls interrupt; measuring their whole sentence must not
+            # add another wait to the safety playback path.
+            timing = (await asyncio.to_thread(prepared_audio_timing, parts or audio)
+                      if event.get('priority', 0) < 2 else None)
             current = current_event()
-            if current is None:
+            if current is None or audio_selection(current) != selected_audio:
                 return {'event': None}
             if event.get('numeric_audio_missing'):
                 current = {**current, **{key:event[key] for key in ('spoken_text','speech_text','numeric_audio_missing')},
                            'speech_parts':None}
             return {'event': {k: v for k, v in current.items() if k != 'condition'}, 'audio_base64': audio,
-                    'audio_parts': parts, 'audio_mime': 'audio/mpeg', 'dropped_parts': dropped_parts}
+                    'audio_parts': parts, 'audio_mime': 'audio/mpeg', 'dropped_parts': dropped_parts,
+                    **({'audio_timing': timing} if timing else {})}
 
     @router.post('/spotter/radio/{identifier}/ack')
     def acknowledge_radio(identifier: str):

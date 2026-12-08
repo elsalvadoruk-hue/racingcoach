@@ -325,6 +325,8 @@ class RadioAudioCache:
         from public_audio_recovery import replacement
         if replacement(role, text) != text:
             raise ValueError('이 기존 공개 녹음은 무음입니다. 준비된 대체 표현을 사용해 주세요.')
+        from race_engineer import role_voice
+        voice = role_voice(role)
         path = self.path(role, text)
         with self.lock:
             if path.name in self.memory:
@@ -338,12 +340,15 @@ class RadioAudioCache:
                 self.pending[path.name] = threading.Event()
         if other is not None:
             # The same wording is being synthesized right now: wait and reuse it.
-            other.wait(30)
+            if not other.wait(30):
+                raise TimeoutError('자동 안내 음성 준비가 지연되었습니다. 잠시 후 다시 시도하세요.')
             return self.phrase(role, text)
         if len(data) < 100:
             # Different clips synthesize side by side; only the bookkeeping is locked.
             try:
                 data = base64.b64decode(self.speech.synthesize(text, role=role), validate=True)
+                if role_voice(role) != voice:
+                    raise ValueError('준비 중 목소리가 변경되었습니다. 선택한 목소리로 다시 준비하세요.')
                 if len(data) < 100:
                     raise ValueError('자동 안내 음성을 준비하지 못했습니다. 화면의 측정값을 확인하세요.')
                 temporary = path.with_suffix('.tmp')

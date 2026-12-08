@@ -87,7 +87,7 @@ def duration(seconds):
     return (f'{minutes}분 ' if minutes else '') + f'{remainder:.2f}초'
 
 
-QUALI_KEYS = ('lap_time', 'personal_best', 'corner_focus', 'straight_brief')
+QUALI_KEYS = ('lap_time', 'personal_best', 'corner_focus', 'straight_brief', 'lap_time_deferred', 'personal_best_deferred')
 QUALI_SILENT = ('traffic_', 'close_', 'hazard_', 'class_traffic')
 # Flags about other cars or the race start mean nothing on a lone qualifying lap. Green, white and
 # the chequered flag are called; so are the driver's own black flag and repair signal.
@@ -103,7 +103,8 @@ CLASS_NOTICE_S = 12.  # Generic notices from either crew member about the same c
 CLASS_CALL_SIDES = {'traffic_faster_behind': 'behind', 'traffic_slower_ahead': 'ahead'}
 LOCAL_YELLOW = 0x108
 FULL_COURSE_CAUTION = 0xC000
-INFORMATION_CALLS = frozenset(('position', 'quali_result', 'quali_p1', 'consistent', 'pace_detail', 'incident_coaching'))
+INFORMATION_CALLS = frozenset(('position', 'quali_result', 'quali_p1', 'consistent', 'pace_detail', 'incident_coaching',
+                               'lap_time_deferred', 'personal_best_deferred'))
 LAP_CALL_START_S = 2.      # Start at the line or skip it, including delayed SDK publication.
 POSITION_CALL_S = 40.      # a place is only said while it still holds, so it can wait out a run of corners
 BLACK_CALL_S = 18.         # A longer gap can conceal a clear and a new penalty.
@@ -148,7 +149,7 @@ class RaceRadio:
 
     def reset(self, *, keep_run=False, keep_flags=False):
         retained = ({key: getattr(self, key) for key in
-                     ('run_id', 'briefed', 'briefing_delivered', 'position_said', '_position_delivery_serial', '_deliveries',
+                     ('run_id', 'source_game', 'briefed', 'briefing_delivered', 'position_said', '_position_delivery_serial', '_deliveries',
                       'result_called', 'result', 'finish_issued', 'class_notices',
                       'white_completed', 'white_until',
                       'black_event', 'black_completed', 'black_seen_at', 'pit_service_issued',
@@ -160,10 +161,13 @@ class RaceRadio:
                 retained['blue_since'] = None
         sent = {key: at for key, at in self.sent.items()
                 if key in TIRE_ADVICE or key in ('briefing', 'track_very_wet')} if retained else {}
-        pending = [e for e in self.pending if e['key'] in ('finish', 'black', 'white')
+        if retained:
+            retained['deferred_lap'] = self.deferred_lap
+        pending = [e for e in self.pending if e['key'] in ('finish', 'black', 'white') or e.get('deferred_lap')
                    or e['group'] in ('pit_service', 'rain_advice')
                    or keep_flags and (e.get('condition') or (None,))[0] in ('flag', 'blue')] if retained else []
         self.run_id = None
+        self.source_game = None
         self.corner_revision = None
         self.fuel_low_stage = 0
         self.blue_since, self.blue_called = None, False
@@ -191,6 +195,7 @@ class RaceRadio:
         self.history.clear()
         self.tainted = False
         self.pending_lap = None
+        self.deferred_lap = None
         self.position_candidate = None
         self.position_since = None
         self.position_changed = False
@@ -251,6 +256,8 @@ class RaceRadio:
 
     def emit(self, key, now, text=None, role='spotter', priority=1, ttl=18, condition=None, cooldown=30, group=None, delay=0, speech_key=None, speech_text=None,
              speech_parts=None, part_categories=None, screen_parts=None, alert_category=None, immediate=False, prepared_only=False):
+        if key == 'yellow' and not self._local_yellow_allowed():
+            return
         # iRacing can raise start bits in Offline Testing too. Their race wording
         # needs an actual race; safety flags keep their existing independent rules.
         if key in RACE_START_CALLS and not self._race_start_allowed():
@@ -370,6 +377,13 @@ class RaceRadio:
             del self._deliveries[next(iter(self._deliveries))]
 
     def delivery(self, identifier, status, *, dropped_parts=0, session_time=None):
+        deferred = self.deferred_lap
+        if (deferred and deferred['run_id'] == self.run_id
+                and identifier in (deferred.get('original_id'), deferred.get('deferred_id'))
+                and status in ('started', 'completed', 'interrupted')):
+            # A partial sentence can already have communicated the lap result.
+            # A late original receipt also invalidates its deferred sibling.
+            deferred['started_id'] = identifier
         if identifier == self.black_event and status == 'completed' and not dropped_parts:
             self.black_completed = True
         if self.rain_event and identifier == self.rain_event[0] and status == 'completed' and not dropped_parts:
@@ -464,12 +478,26 @@ class RaceRadio:
         built = radio_phrases.build(key, self.variant_counts.get(key, 0), **(values or {}))
         return self.emit(key, now, built['text'], role=options.pop('role', built['engineer']), speech_text=built['text'], **options)
 
-    def ingest(self, sample, run_id, now, metadata=None):
-        if (self.run_id != run_id or self.last_sample is not None and
+    def _local_yellow_allowed(self):
+        # LMU's sector array has no verified player-location mapping.
+        # mUnderYellow confirms a full-course caution taken at the line, not
+        # a local warning. Keep raw flags for other consumers; measured ahead
+        # hazards, full-course caution and red use their own existing calls.
+        return self.source_game != 'lmu'
+
+    def ingest(self, sample, run_id, now, metadata=None, *, game=None):
+        incoming_game = game if game in ('iracing', 'lmu') else (metadata or {}).get('game')
+        incoming_game = incoming_game if incoming_game in ('iracing', 'lmu') else None
+        game_changed = (incoming_game is not None and self.source_game is not None
+                        and incoming_game != self.source_game)
+        if (game_changed or self.run_id != run_id or self.last_sample is not None and
                 (now - self.last_sample > .5 or sample['session_time'] < self.latest.get('session_time', 0))):
-            same_run = self.run_id == run_id and sample['session_time'] >= self.latest.get('session_time', 0)
+            same_run = (not game_changed and self.run_id == run_id
+                        and sample['session_time'] >= self.latest.get('session_time', 0))
             self.reset(keep_run=same_run, keep_flags=same_run and self.last_sample is not None and 0 <= now-self.last_sample <= 2.)
         self.run_id = run_id
+        if incoming_game is not None:
+            self.source_game = incoming_game
         if metadata is not None:
             self.metadata = dict(metadata)
             self.metadata_at = now
@@ -632,6 +660,7 @@ class RaceRadio:
             self.emit(f'pit_box_{threshold}', now, priority=2, ttl=.8,
                       condition=('pit_box', threshold), cooldown=0, group='pit_box')
         self._laps(sample, previous, now)
+        self._defer_lap(now)
         self._position(sample, now)
         self._warnings(sample, previous, now)
         self._weather(sample, now)
@@ -911,11 +940,24 @@ class RaceRadio:
                     parts = [radio_phrases.build('personal_best_read' if record else 'lap_time_read', 0, lap=last)['text']]
                     categories, screen = categories[:1], screen[:1]
                 remaining = completed['at'] + LAP_CALL_START_S - now
+                event = None
                 if remaining > 0:
-                    self.emit(key, now, ' '.join(screen), ttl=remaining,
+                    event = self.emit(key, now, ' '.join(screen), ttl=remaining,
                               condition=('lap', lap), group='lap_time', cooldown=0,
                               speech_text=' '.join(parts), speech_parts=parts, part_categories=categories, screen_parts=screen,
                               immediate=True)
+                if completed['clean']:
+                    token = f'{self.run_id}:lap:{int(lap)}:{completed["at"]}'
+                    self.deferred_lap = dict(run_id=self.run_id, game=self.source_game, lap=lap,
+                        time_s=last, best_s=best if record else None, key=key, token=token,
+                        original_id=event['id'] if event else None, deferred_id=None, started_id=None,
+                        ready_at=completed['at']+LAP_CALL_START_S,
+                        expires_at=completed['at']+(40. if record else 25.),
+                        text=screen[0], speech=radio_phrases.build('personal_best_read' if record else 'lap_time_read',0,lap=last)['text'],
+                        promoted=False)
+                    if event:
+                        event['lap_delivery_key'] = token
+                        self.track_delivery(event)
                 if completed['clean']:
                     self.laps.append({'lap': lap, 'time': last, 'incidents': incidents})
                     wet = num(s.get('track_wetness'))
@@ -940,6 +982,30 @@ class RaceRadio:
                 recent = [l['incidents'] for l in self.laps if l['incidents'] is not None]
                 if recent and incidents - min(recent) >= 4:
                     self.emit('incident_coaching', now, '최근 완주랩 사이에 인시던트가 늘었습니다. 원인은 아직 확인되지 않았습니다. 다음 랩은 평소보다 여유를 두고 달리고, 주행 후 문제 구간을 함께 확인하겠습니다.', role='coach', delay=6, cooldown=180, condition=('racing', None))
+
+    def _defer_lap(self, now):
+        candidate = self.deferred_lap
+        if not candidate:
+            return
+        if (candidate['run_id'] != self.run_id or candidate['game'] != self.source_game
+                or self.latest.get('lap_completed') != candidate['lap'] or now >= candidate['expires_at']
+                or self.latest.get('on_pit_road') is True or self.latest.get('session_state') != 4
+                or num(self.latest.get('lap_last_s')) != candidate['time_s']
+                or candidate['best_s'] is not None and num(self.latest.get('lap_best_s')) != candidate['best_s']):
+            self.deferred_lap = None
+            return
+        if candidate['promoted'] or candidate['started_id'] or now < candidate['ready_at']:
+            return
+        candidate['promoted'] = True
+        event = self.emit(candidate['key']+'_deferred',now,candidate['text'],
+            ttl=candidate['expires_at']-now,condition=('deferred_lap',candidate['token']),
+            group='lap_time',cooldown=0,prepared_only=True,speech_text=candidate['speech'],
+            alert_category=category(candidate['key']))
+        if event:
+            candidate['deferred_id'] = event['id']
+            event.update(deferred_lap=True,lap_delivery_key=candidate['token'],
+                         original_event_id=candidate['original_id'],completed_lap=candidate['lap'])
+            self.track_delivery(event)
 
     def _black_flag(self, active, old_flags, now):
         if not active:
@@ -1116,6 +1182,8 @@ class RaceRadio:
                             for car in self.traffic.view(now)['nearby']))
 
     def valid(self, event, now):
+        if event.get('key') == 'yellow' and not self._local_yellow_allowed():
+            return False
         if event.get('key') == 'white' and self.white_completed:
             return False
         if event.get('key') == 'finish' and str(self.metadata.get('session_type') or '').lower() in ('', 'race'):
@@ -1141,6 +1209,16 @@ class RaceRadio:
         if event.get('position_value') is not None and self.current_position() != event['position_value']:
             return False
         kind, value = event.get('condition') or (None, None)
+        if kind == 'deferred_lap':
+            candidate = self.deferred_lap
+            flags = num(s.get('session_flags'))
+            return bool(candidate and value == candidate['token'] and candidate['run_id'] == self.run_id
+                        and candidate['game'] == self.source_game and s.get('lap_completed') == candidate['lap']
+                        and candidate['started_id'] in (None,event['id']) and now < candidate['expires_at']
+                        and num(s.get('lap_last_s')) == candidate['time_s']
+                        and (candidate['best_s'] is None or num(s.get('lap_best_s')) == candidate['best_s'])
+                        and s.get('on_pit_road') is False and s.get('session_state') == 4
+                        and flags is not None and not int(flags) & 0xC011)
         if kind == 'reentry_approach':
             return self.traffic_enabled and self.reentry_approach.valid(value, now)
         if kind == 'class_pass':

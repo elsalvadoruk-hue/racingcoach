@@ -720,6 +720,73 @@ test('a recovered recording uses its longer budget after rendering and logs the 
   expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/render'))).toHaveLength(1);
 });
 
+test('selected whole audio duration replaces the text estimate at the applied role speed', async () => {
+  audio.applied = { muted: false, volume: 1, spotterRate: 1.3, pitwallRate: 1, rate: 1.1 };
+  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  await enable(result);
+  const event = radioEvent('position', { speech_required_s: 9 });
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: { ...event }, audio_base64: 'selected',
+    audio_timing: { version: 1, basis: 'selected_audio_bytes', duration_s: 2.6,
+      part_seconds: [2.6], part_sha256: ['a'.repeat(64)] } }) }));
+  const message = radioFrame([event]);
+  Object.assign(message.radio, { workload_in_s: 2.6, speech_hold_s: 1 });
+  await act(async () => send(sockets[0], message));
+  await waitFor(() => expect(audio.play).toHaveBeenCalledWith('selected', 'audio/mpeg', expect.any(Object)));
+  const options = audio.play.mock.calls[0][2];
+  expect(options.rate).toBe(1.3);
+  expect(options.valid()).toBe(true);
+  unmount();
+});
+
+test.each([2, 3])('urgent priority %s bypasses whole sentence fit and can interrupt', async priority => {
+  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  await enable(result);
+  const event = radioEvent('red', { priority, speech_required_s: 30 });
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: { ...event }, audio_base64: 'urgent',
+    audio_timing: { version: 1, basis: 'selected_audio_bytes', duration_s: 10,
+      part_seconds: [10], part_sha256: ['b'.repeat(64)] } }) }));
+  const message = radioFrame([event], false);
+  Object.assign(message.radio, { workload_in_s: 0, speech_hold_s: 1 });
+  await act(async () => send(sockets[0], message));
+  await waitFor(() => expect(audio.play).toHaveBeenCalledWith('urgent', 'audio/mpeg',
+    expect.objectContaining({ interrupt: true, priority })));
+  expect(audio.play.mock.calls[0][2].valid()).toBe(true);
+  expect(audio.play.mock.calls[0][2].safety).toBe('red');
+  unmount();
+});
+
+test('fresh overlap marks explicit safety preemption and becomes invalid after the frame expires', async () => {
+  jest.useFakeTimers();
+  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  await enable(result);
+  send(sockets[0], frame(2, 'left'));
+  expect(audio.play).toHaveBeenCalledWith('left', 'audio/mpeg', expect.objectContaining({ priority: 3, interrupt: true, safety: 'overlap' }));
+  const options = audio.play.mock.calls[0][2];
+  expect(options.valid()).toBe(true);
+  act(() => jest.advanceTimersByTime(601));
+  expect(options.valid()).toBe(false);
+  unmount();
+});
+
+test('changing voice invalidates queued old payloads and their timing before the next playback window', async () => {
+  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  await enable(result);
+  const event = radioEvent('position', { speech_required_s: 9 });
+  let voice = 'old';
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/prepare') ? manifest : {
+    event: { ...event }, audio_base64: voice, audio_timing: { version: 1, basis: 'selected_audio_bytes', duration_s: 2.6,
+      part_seconds: [2.6], part_sha256: [(voice === 'old' ? 'a' : 'b').repeat(64)] } } }));
+  const message = lead => ({ ...radioFrame([event]), radio: { ...radioFrame([event]).radio, workload_in_s: lead, speech_hold_s: 1 } });
+  await act(async () => send(sockets[0], message(1.5)));
+  expect(audio.play).not.toHaveBeenCalled();
+  voice = 'new';
+  await act(async () => result.current.changeSettings({ voice: 'Aoede' }));
+  await act(async () => send(sockets[0], message(20)));
+  await waitFor(() => expect(audio.play).toHaveBeenCalledWith('new', 'audio/mpeg', expect.any(Object)));
+  expect(audio.play.mock.calls.some(([payload]) => payload === 'old')).toBe(false);
+  unmount();
+});
+
 test('brief rank uses gentle-steering road, records its budget and still rechecks workload before start', async () => {
   const recordDelivery = jest.fn();
   const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));

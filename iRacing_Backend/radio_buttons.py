@@ -375,18 +375,27 @@ class ButtonRadio:
                 changes = native.changes()
                 edges = []
                 held_before = previous_keys.union(*previous.values())
+                speech = getattr(self, 'speech_inputs', None)
+                speech_states = []
                 for group, values in changes:
                     if group == 'removed':
-                        previous = {k: v for k, v in previous.items() if not k.startswith(values)}
+                        remaining = {k: v for k, v in previous.items() if not k.startswith(values)}
+                        changed = remaining != previous
+                        previous = remaining
                     else:
+                        changed = previous.get(group) != values
                         edges.extend(sorted(values - previous.get(group, set())))
                         previous[group] = values
+                    if speech and changed:
+                        # Preserve actual HID edges inside one bounded native
+                        # slice. Axis-only repeats do not need another snapshot.
+                        speech_states.append(previous_keys.union(*previous.values()))
                 captures = [q for q, capture in self.clients.items() if capture]
-                speech = getattr(self, 'speech_inputs', None)
                 assigned = self.shortcuts.get(game, []) + (speech.shortcuts() if speech else [])
                 now_keys = native.shortcuts_down(assigned)
                 if speech:
-                    speech.poll(now_keys.union(*previous.values()), self.coach.live.game, bool(captures))
+                    speech.poll_batch(speech_states, now_keys.union(*previous.values()),
+                                      self.coach.live.game, bool(captures))
                 if captures:
                     if edges:
                         for queue in captures:
@@ -402,7 +411,9 @@ class ButtonRadio:
                             seen.add(row['id'])
                             self.emit(row, game)
                 previous_keys, last_game = now_keys, game
-                await asyncio.sleep(.016)
+                # Native slices remain bounded, but a busy queue must catch up
+                # instead of accumulating 16ms of extra delay on every slice.
+                await asyncio.sleep(0 if getattr(native, 'backlogged', False) else .016)
         except (OSError, AttributeError) as exc:
             for q in self.clients:
                 if q.empty():

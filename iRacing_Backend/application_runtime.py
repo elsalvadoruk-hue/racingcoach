@@ -7,6 +7,7 @@ import threading
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from asgi_watchdog import AsgiWatchdog
 from ibt_reader import TelemetryFileBusy, IBT_FILE_WAIT_MESSAGE, IBTFormatError
 from telemetry_repository import TelemetryFileChanged
 from lmu_telemetry import LmuTelemetryFormatError,LmuTelemetryUnavailable
@@ -33,11 +34,15 @@ async def managed_lifespan(live, overlay, warm_references, tire_overlay=None):
     overlay.start_monitor(live.overlay_state, lambda detail=False: live.overlay_state(detail=detail, graph=False))
     # Reference checks remain in the background; first analysis never waits.
     threading.Thread(target=warm_references, name="garage61-check", daemon=True).start()
+    watchdog = AsgiWatchdog(lambda: {'run_id': getattr(live, 'run_id', None),
+                                    'game': getattr(live, 'game', None)})
     try:
         if tire_overlay is not None:
             await asyncio.to_thread(tire_overlay.start)
+        await watchdog.start()
         yield
     finally:
+        await watchdog.close()
         if getattr(live, 'local_speech_runtime', None) is not None:
             await asyncio.to_thread(live.local_speech_runtime.close)
         if tire_overlay is not None:

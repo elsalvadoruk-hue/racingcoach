@@ -297,6 +297,14 @@ def syllables(text):
     return len(re.findall('[가-힣]', re.sub(r'\d+', lambda m: sino(int(m[0])), text))) or 1
 
 
+def _selected_voice(role, expected=None):
+    from race_engineer import role_voice
+    current = role_voice(role)
+    if expected is not None and current != expected:
+        raise ValueError('준비 중 목소리가 변경되었습니다. 선택한 목소리로 다시 준비하세요.')
+    return current
+
+
 class Pieces:
     """The cut pieces on disk (data/radio_audio/pieces/*.ogg), one per voice and piece, cut on first use.
 
@@ -311,9 +319,9 @@ class Pieces:
         self.lock, self.busy = threading.Lock(), {}
         self._usual = {}
 
-    def path(self, role, key):
-        from race_engineer import role_voice
-        digest = hashlib.sha256(json.dumps([VERSION, role_voice(role), *key], ensure_ascii=False).encode()).hexdigest()
+    def path(self, role, key, voice=None):
+        voice = _selected_voice(role) if voice is None else voice
+        digest = hashlib.sha256(json.dumps([VERSION, voice, *key], ensure_ascii=False).encode()).hexdigest()
         return self.directory / f'{digest}.ogg'
 
     @staticmethod
@@ -322,17 +330,20 @@ class Pieces:
         return path if path.exists() else path.with_suffix('.wav') if path.with_suffix('.wav').exists() else None
 
     def on_disk(self, role, text):
+        voice = _selected_voice(role)
         found = plan(text)
-        return bool(found) and all(self.stored(self.path(role, piece.key)) for piece in found[0])
+        return (bool(found) and all(self.stored(self.path(role, piece.key, voice=voice)) for piece in found[0])
+                and _selected_voice(role) == voice)
 
-    def _usual_file(self, role):
-        from race_engineer import role_voice
+    def _usual_file(self, role, voice=None):
+        voice = _selected_voice(role) if voice is None else voice
         # One file per voice: several voices are prepared side by side in separate processes.
-        return self.directory / f'usual-{hashlib.sha256(role_voice(role).encode()).hexdigest()[:12]}.json'
+        return self.directory / f'usual-{hashlib.sha256(voice.encode()).hexdigest()[:12]}.json'
 
-    def usual(self, role, kind):
+    def usual(self, role, kind, voice=None):
         """The usual (pitch at the start in Hz, seconds per syllable) of a kind of piece in this voice, once known."""
-        path = self._usual_file(role)
+        voice = _selected_voice(role, voice)
+        path = self._usual_file(role, voice=voice)
         with self.lock:
             if path.name not in self._usual:
                 try:
@@ -344,9 +355,11 @@ class Pieces:
                 return None
             return float(np.median([p for p, _ in kept])), float(np.median([r for _, r in kept]))
 
-    def remember(self, role, kind, value):
-        path = self._usual_file(role)
+    def remember(self, role, kind, value, voice=None):
+        voice = _selected_voice(role, voice)
+        path = self._usual_file(role, voice=voice)
         with self.lock:
+            _selected_voice(role, voice)
             kept = self._usual.setdefault(path.name, {}).setdefault(kind, [])
             kept.append(list(value))
             del kept[:-200]
@@ -371,12 +384,15 @@ class Pieces:
         except Exception:
             return None
 
-    def make(self, role, piece):
+    def make(self, role, piece, voice=None):
         """Synthesize the source sentence until a take is fit to keep: the piece's samples, or None."""
-        usual = self.usual(role, piece.kind) if piece.kind else None
+        voice = _selected_voice(role, voice)
+        usual = self.usual(role, piece.kind, voice=voice) if piece.kind else None
         fallback = []
         for _ in range(TAKES):
+            _selected_voice(role, voice)
             audio, _rate = read_wav(base64.b64decode(self.speech.synthesize(piece.carrier, role=role, encoding='wav')))
+            _selected_voice(role, voice)
             parts = cut(audio, piece.count, keep_first=piece.keep_first, **piece.cutting)
             if not parts and piece.keep_first:
                 # The voice did not stop at the full stop: the one pause there is the one asked for.
@@ -390,10 +406,11 @@ class Pieces:
             pace = len(found) / RATE / syllables(piece.says)
             near = (abs(np.log(onset / usual[0])), abs(np.log(pace / usual[1]))) if usual and onset else (0., 0.)
             heard = self.hear(found)
+            _selected_voice(role, voice)
             right = heard is None or heard_as(heard, piece.says)
             if right and near[0] <= PITCH_SPREAD and near[1] <= RATE_SPREAD:
                 if onset:
-                    self.remember(role, piece.kind, (onset, pace))
+                    self.remember(role, piece.kind, (onset, pace), voice=voice)
                 return found
             fallback.append((not right, sum(near), found))
         if not fallback:
@@ -401,8 +418,9 @@ class Pieces:
         # None fit: the nearest of those heard right, else (the recognizer's habit, "방금 랩" as "방금 내") any.
         return min(fallback, key=lambda item: (item[0], item[1]))[2]
 
-    def piece(self, role, piece):
-        path = self.path(role, piece.key)
+    def piece(self, role, piece, voice=None):
+        voice = _selected_voice(role, voice)
+        path = self.path(role, piece.key, voice=voice)
         with self.lock:
             event = self.busy.get(path.name)
             if event is None and not self.stored(path):
@@ -411,15 +429,24 @@ class Pieces:
             else:
                 mine = False
         if event is not None and not mine:
-            event.wait(120)                      # the same piece is being made right now
+            if not event.wait(120):             # the same piece is being made right now
+                raise TimeoutError('숫자 음성 조각 준비가 지연되었습니다. 잠시 후 다시 시도하세요.')
         if not mine:
-            return load(self.stored(path))
+            _selected_voice(role, voice)
+            stored = self.stored(path)
+            if stored is None:
+                raise FileNotFoundError('준비된 숫자 음성 조각이 없습니다.')
+            found = load(stored)
+            _selected_voice(role, voice)
+            return found
         try:
-            found = self.make(role, piece)
+            found = self.make(role, piece, voice=voice)
+            _selected_voice(role, voice)
             if found is None:
                 raise ValueError('숫자 음성 조각을 만들지 못했습니다. 화면의 값을 확인하세요.')
             self.directory.mkdir(parents=True, exist_ok=True)
             save(path, found)
+            _selected_voice(role, voice)
             return found
         finally:
             with self.lock:
@@ -430,10 +457,15 @@ class Pieces:
         found = plan(text)
         if not found:
             return None
+        # One numeric sentence owns one voice, even across separate disk reads,
+        # recognition calls, retries and concurrent producers of its pieces.
+        voice = _selected_voice(role)
         pieces, gaps = found
-        parts = [self.piece(role, piece) for piece in pieces]
+        parts = [self.piece(role, piece, voice=voice) for piece in pieces]
         joined = join(parts, gaps) if len(parts) > 1 else parts[0]
-        return 'data:audio/wav;base64,' + base64.b64encode(write_wav(joined)).decode('ascii')
+        encoded = 'data:audio/wav;base64,' + base64.b64encode(write_wav(joined)).decode('ascii')
+        _selected_voice(role, voice)
+        return encoded
 
 
 def pitch(samples, rate=RATE, low=70, high=320, window=.04, hop=.01, threshold=.15):

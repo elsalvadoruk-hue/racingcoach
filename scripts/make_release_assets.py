@@ -106,7 +106,7 @@ def make_app(root: Path, out: Path, allow_dirty: bool = False) -> Path:
                            capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     if dirty and not allow_dirty:
         raise ValueError("커밋하지 않은 변경이 있습니다. 릴리스 태그와 같은 내용이 되도록 커밋한 뒤 만드세요.")
-    from make_share_copy import bundled_bridge_files, is_race_audio, tire_reader_files
+    from make_share_copy import bundled_bridge_files, is_race_audio, tire_reader_files, validate_source_file
     bridges = bundled_bridge_files(root) + tire_reader_files(root)
     committed = git_files(root)
     check_local_python_dependencies(root, committed)
@@ -116,6 +116,8 @@ def make_app(root: Path, out: Path, allow_dirty: bool = False) -> Path:
     names = [name for name in committed if not name.replace('\\', '/').lower().startswith('runtime/')] + sorted(path.relative_to(root).as_posix() for path in (root / "build").rglob("*") if path.is_file())
     target = out / app_update.APP_ASSET.format(version=version)
     names = sorted({name for name in names if not is_race_audio(name)})
+    for name in names:
+        validate_source_file(root / name, root)
     out.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
     with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:

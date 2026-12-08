@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import packageInfo from '../package.json';
+import { runningClientAsset } from './lib/clientAsset';
 
 const needsImmediateReceipt = ({ key, status, dropped_parts: dropped }) =>
   (key === 'reentry_approach' && !dropped && (status === 'started' || status === 'completed'))
@@ -15,7 +16,9 @@ export default function useRadioDiagnostics(apiBase) {
   const notifyShadow = useRef(null);
   const notifyReceipt = useRef(null);
   const record = useCallback((event, status, reason = '') => {
-    queue.current.push({ ...event, frontend_version: packageInfo.version, status, reason, at: Date.now() / 1000 });
+    const asset = runningClientAsset();
+    queue.current.push({ ...event, frontend_version: packageInfo.version,
+      ...(asset ? { frontend_asset: asset } : {}), status, reason, at: Date.now() / 1000 });
     if (queue.current.length > 512) { queue.current.shift(); dropped.current += 1; }
     if (needsImmediateReceipt({ ...event, status })) notifyReceipt.current?.();
   }, []);

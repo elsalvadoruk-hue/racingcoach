@@ -22,6 +22,16 @@ test('no input pump when off and local/cloud events remain separate',async()=>{
  fireEvent.keyDown(window,{key:'F8',code:'F8',keyCode:119});
  expect(down).toHaveBeenCalledTimes(1);
 });
+
+test('native press forwards queue and transport evidence without its binding or device identity',async()=>{
+ const down=jest.fn();
+ renderHook(()=>useSpeechShortcut('http://localhost:24158','local',true,down));
+ await waitFor(()=>expect(sockets).toHaveLength(1));
+ act(()=>sockets[0].onmessage({data:JSON.stringify({type:'ptt',down:true,queue_ms:12,
+  sent_at:Date.now()/1000-.025,deviceId:'private-device'})}));
+ expect(down).toHaveBeenCalledWith(expect.objectContaining({source:'native',queue_ms:12,transport_ms:expect.any(Number)}));
+ expect(JSON.stringify(down.mock.calls)).not.toContain('private-device');
+});
 test('changing one shortcut preserves the other and empty binding creates no socket',async()=>{
  const view=renderHook(()=>useSpeechShortcut('http://localhost:24158','local',true));
  await waitFor(()=>expect(view.result.current.binding).toBeTruthy());

@@ -9,6 +9,7 @@ import {ConsentDialog} from './SessionLogAutoSend';
 import LocalSpeechSettings from './LocalSpeechSettings';
 import SpeechShortcutField from './SpeechShortcutField';
 import LocalSpeechCorrection from './LocalSpeechCorrection';
+import LocalSpeechInputStatus from './LocalSpeechInputStatus';
 import LocalSpeechDialogue from './LocalSpeechDialogue';
 
 export function SpeechLogRequirement({radio}) {
@@ -57,14 +58,14 @@ export default function LocalSpeechDialog({apiBase,radio,hideTrigger=false}) {
           <Button variant="outline" disabled={!radio.enabled || radio.busy} onClick={radio.start}>질문 녹음 시작</Button>
           {recording && !radio.testing && <Button variant="destructive" onClick={radio.finish}><Square data-icon="inline-start"/>녹음 완료 · 전송</Button>}
         </div><p role="status">{radio.phase==='sending'?'음성을 인식하고 있습니다.':recording?'듣고 있습니다 · 최대 10초':radio.enabled?'대기 중 · '+(radio.shortcut?.binding?.label || '단축키 미지정'):needsInstall?'꺼짐 · 위에서 인식기 설치를 완료하세요.':'꺼짐 · 음성 인식 켜기로 시작하세요.'}</p>
-        <FieldDescription>한 번 켜면 다음 앱 실행 때 같은 마이크에서 자동으로 준비합니다. 직접 끄면 자동 시작도 해제됩니다. 대기 중에는 마이크와 인식 연산을 멈추고 모델만 메모리에 유지합니다.</FieldDescription></Field>
+        <FieldDescription>한 번 켜면 다음 앱 실행 때 같은 마이크에서 자동으로 준비합니다. 직접 끄면 자동 시작도 해제됩니다. 대기 중에는 마이크를 닫고 인식 연산을 멈춥니다. 모델과 일시정지한 녹음 처리기는 다음 입력에 재사용합니다.</FieldDescription></Field>
         {radio.error && <Alert variant="destructive"><AlertDescription>{radio.error}</AlertDescription></Alert>}
         <LocalSpeechDialogue radio={radio}/>
         {radio.commandResult && <Alert><AlertTitle>피트 명령 결과</AlertTitle><AlertDescription>{radio.commandResult.message}</AlertDescription></Alert>}
         <Field><FieldLabel>마이크 인식 테스트</FieldLabel><div className="flex flex-wrap gap-2">
           {recording && radio.testing ? <Button variant="destructive" onClick={radio.finish}>테스트 녹음 완료</Button> : <Button variant="outline" disabled={!radio.enabled || radio.busy} onClick={radio.startTest}>인식 테스트 시작</Button>}
         </div><FieldDescription>주행 없이 인식을 확인합니다. 피트 명령을 전송하거나 답변을 재생하지 않습니다. 결과는 기록 화면에 저장하고 개선용 로그로 보냅니다.</FieldDescription>
-        {result && <div aria-label="음성 인식 테스트 결과"><p>인식: {result.text || '인식된 문장 없음'}</p><LocalSpeechCorrection detail={result}/><p>연결 질문: {result.topic_name || (result.audio_reason==='no_speech'?'목소리 없음':result.audio_reason==='uncertain_audio'?'음성 인식 불확실':'지원 질문 미확인')}</p><p>처리 {(result.total_ms/1000).toFixed(2)}초 · 기록에 저장됨</p></div>}</Field>
+        {result && <div aria-label="음성 인식 테스트 결과"><p>인식: {result.text || '인식된 문장 없음'}</p><LocalSpeechCorrection detail={result}/><LocalSpeechInputStatus detail={result}/><p>연결 질문: {result.topic_name || (result.audio_reason==='no_speech'?'목소리 없음':result.audio_reason==='uncertain_audio'?'음성 인식 불확실':'지원 질문 미확인')}</p><p>처리 {(result.total_ms/1000).toFixed(2)}초 · 기록에 저장됨</p></div>}</Field>
         <SpeechShortcutField apiBase={apiBase} shortcut={radio.shortcut} disabled={radio.enabled || radio.busy} label="로컬 질문 단축키"/>
         <Field orientation="horizontal"><FieldLabel htmlFor="local-speech-answer">답변·피트 복창을 음성으로 듣기</FieldLabel><Switch id="local-speech-answer" checked={radio.speak} onCheckedChange={radio.setSpeak}/></Field>
         {!needsInstall && modelSettings}

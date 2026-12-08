@@ -4,8 +4,16 @@ import ctypes as c
 from ctypes import wintypes as w
 import hashlib
 from pathlib import Path
+import time
 
 from tire_reader.window_visibility import GAME_PROCESSES
+
+
+# Raw Input can keep arriving while a game is running. A poll must return to
+# the shared HTTP/WebSocket loop even when the native queue never becomes empty.
+POLL_MESSAGES = 64
+POLL_REPORTS = 64
+POLL_SECONDS = .004
 
 
 class Registration(c.Structure):
@@ -65,11 +73,14 @@ class WindowsButtons:
             self.destroy(self.window)
             raise error
         self.devices = {}
+        self._pending_reports = None
+        self.backlogged = False
         self.held_shortcuts = {}
         self.last_pid = None
         self.game = None
 
     def close(self):
+        self._pending_reports = None
         regs = (Registration * len(self.usages))(*(Registration(p, u, 1, None) for p, u in self.usages))
         self.register(regs, len(regs), c.sizeof(Registration))
         self.destroy(self.window)
@@ -143,8 +154,30 @@ class WindowsButtons:
 
     def changes(self):
         changes = []
+        # An exhausted slice must resume after yielding to ASGI, rather than
+        # adding the idle poll delay while old wheel reports are still queued.
+        self.backlogged = True
         message = w.MSG()
-        while self.peek(c.byref(message), self.window, 0, 0, 1):
+        deadline = time.monotonic() + POLL_SECONDS
+        messages = reports = 0
+        while time.monotonic() < deadline:
+            pending = getattr(self, '_pending_reports', None)
+            if pending is not None:
+                if reports >= POLL_REPORTS:
+                    break
+                device, payload, stride, offset = pending
+                changes.extend(self.report(device, payload[offset:offset + stride]))
+                reports += 1
+                offset += stride
+                self._pending_reports = ((device, payload, stride, offset)
+                                         if offset < len(payload) else None)
+                continue
+            if messages >= POLL_MESSAGES:
+                break
+            if not self.peek(c.byref(message), self.window, 0, 0, 1):
+                self.backlogged = False
+                break
+            messages += 1
             if message.message == 0xfe and message.wParam == 2:
                 entry = self.devices.pop(message.lParam, None)
                 if entry:
@@ -158,9 +191,12 @@ class WindowsButtons:
                         header = Header.from_buffer(data)
                         stride, count = (w.DWORD * 2).from_buffer(data, header_size)
                         payload = data.raw[header_size + 8:]
-                        if header.kind == 2 and stride and stride * count <= len(payload):
-                            for start in range(0, stride * count, stride):
-                                changes.extend(self.report(header.device, payload[start:start + stride]))
+                        if header.kind == 2 and stride and count and stride * count <= len(payload):
+                            # Own these bytes before dispatch releases the native
+                            # message. Resume every remaining report in FIFO order
+                            # before peeking another message; press/release edges
+                            # must survive a yield, including multi-report packets.
+                            self._pending_reports = (header.device, payload[:stride * count], stride, 0)
             self.dispatch(c.byref(message))
         return changes
 

@@ -1,4 +1,5 @@
 import useVoiceAutoResume from '../useVoiceAutoResume';
+import useCoachNotes from '../useCoachNotes';
 import VoiceVolumeSlider from './VoiceVolumeSlider';
 import { createClassApproaches } from '../lib/classApproaches';
 import DrivingLearning from './DrivingLearning';
@@ -121,7 +122,7 @@ export function CornerCoach({ coach, connected, controls }) {
 export default function LiveCoach({ apiBase, visible, onSaved, children, monitor = false }) {
   const { selectedGame, activeGame, setLiveGame } = useGame();
   const [status, setStatus] = useState(null);
-  const [notes, setNotes] = useState([]);
+  const [notes, setNotes, refreshNotes] = useCoachNotes(apiBase);
   const [armed, setArmed] = useState(false);
   const [openedMicrophone, setOpenedMicrophone] = useState(null);
   const [inputDevice, setInputDevice, appliedInput] = useGameSettings(readInput, storeInput);
@@ -167,6 +168,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   const recoveryGeneration = useRef(null); recoveryGeneration.current = audioOutput.recoveryGeneration;
   blocked.current = audioOutput.isPriorityBlocked; busyAudio.current = audioOutput.audioBusy;
   const recorder = useRef(null), microphoneEpoch = useRef(0), state = useRef({ phase: 'idle', armed: false });
+  const textCapture = useRef(null);
   const spotter = useSpotter(apiBase, audioOutput, { busy: phase !== 'idle' || localRadio.busy, specialists: wallEnabled && appliedWall.level !== 'off',
     racePlanEnabled: wallEnabled && speak && !appliedAudio.muted && appliedAudio.volume > 0,
     level: appliedWall.level, wallAlerts: appliedWall.alerts, recordDelivery, classApproaches });
@@ -190,7 +192,8 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     lastActiveGame.current = activeGame; reportEpoch.current += 1; microphoneEpoch.current += 1;
     state.current.armed = false; setArmed(false); clearTimeout(timeout.current);
     recorder.current?.close(); recorder.current = null;
-    if (state.current.phase !== 'sending') { state.current.phase = 'idle'; setPhase('idle'); }
+    const textPending=textCapture.current;textCapture.current=null;
+    if (textPending || state.current.phase !== 'sending') { state.current.phase = 'idle'; setPhase('idle'); }
   }, [activeGame]);
   const driving = useRef(null);
   driving.current = spotter.enabled && spotter.view?.radio?.connected ? spotter.view.radio : status?.snapshot;
@@ -240,8 +243,13 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         }
       } catch {reportPlayback('not_played','validation_failed');return false;}
     }
-    if (!(parts?.length ? valid() : baseValid())) {reportPlayback('cancelled','state_changed');return false;}
-    if (!parts?.length) {reportPlayback('not_played',response.warning?'no_playable_answer':'text_only');return true;}
+    if (!parts?.length) {
+      const result=response.note.context?.local_question?.result;
+      reportPlayback('not_played',['no_speech','uncertain_audio','recognition_failed','not_connected'].includes(result)
+        ?result:response.warning?'no_playable_answer':'text_only');
+      return baseValid();
+    }
+    if (!valid()) {reportPlayback('cancelled','state_changed');return false;}
     const played=await play(parts.length === 1 ? parts[0] : parts, 'audio/mpeg', {
       priority: 4, channel: 'pitwall', valid, whilePlaying, startDeadline: isSlip ? slipGuard.startDeadline : Date.now() + 5000,
       onStatus: (state, reason, playback) => {
@@ -292,12 +300,12 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       }, 300);
     } });
   }, [play, recordDelivery, deliveryEvent, activeGame]);
-  const submit = useCallback(async (body) => {
+  const submit = useCallback(async (body, isCurrent = () => true) => {
     changePhase('sending');
     try {
       const response = await request('/utterances', { ...body, reply: options.current.mode !== 'memo',
         analysis_mode: options.current.mode === 'ai' ? 'ai' : 'measured', speak: options.current.speak });
-      if (!mounted.current) return;
+      if (!mounted.current || !isCurrent()) return;
       setNotes((current) => [response.note, ...current.filter((note) => note.id !== response.note.id)].slice(0, 200));
       // An answer made of prepared sentences arrives as several clips and plays as one call.
       const answerAudio = response.audio_parts?.length > 1 ? response.audio_parts : response.audio_base64;
@@ -306,46 +314,75 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       setLastAudio(answerAudio || null);
       saved.current?.(response.note);
       if (answerAudio && options.current.speak) await speakAnswer(answerAudio, response.note);
-    } catch (failure) { if (mounted.current) setError(errorMessage(failure)); }
-    finally { turn.current = null; changePhase('idle'); }
-  }, [request, speakAnswer]);
+    } catch (failure) { if (mounted.current && isCurrent()) setError(errorMessage(failure)); }
+    finally { if(isCurrent()){turn.current = null;changePhase('idle');} }
+  }, [request, speakAnswer, setNotes]);
+  const cloudCapture = useRef(null);
+  const captureCloudAudio = useCallback(capture => {
+    if(!capture.audio){
+      capture.audio=Promise.resolve(capture.microphone.finish());
+      capture.audio.catch(()=>{});
+    }
+    return capture.audio;
+  },[]);
   const finish = useCallback(async () => {
     cloudReadyCue.current?.pause();cloudReadyCue.current=null;
-    if (state.current.phase === 'starting') { stopRequested.current = true; return; }
+    if (state.current.phase === 'starting') {
+      stopRequested.current = true;
+      const pending=cloudCapture.current;
+      if(pending?.inputReady)captureCloudAudio(pending);
+      else if(pending){
+        cloudCapture.current=null;clearTimeout(timeout.current);
+        pending.microphone.cancelCapture();changePhase('idle');
+      }
+      return;
+    }
     if (state.current.phase !== 'recording') return;
     clearTimeout(timeout.current);
-    const capture = recorder.current, position = turn.current, ticket = microphoneEpoch.current;
-    const current = () => mounted.current && ticket === microphoneEpoch.current && state.current.armed && recorder.current === capture;
+    const capture = recorder.current, position = turn.current, ticket = microphoneEpoch.current, operation=cloudCapture.current;
+    const current = () => mounted.current && ticket === microphoneEpoch.current && state.current.armed && recorder.current === capture && cloudCapture.current===operation;
     changePhase('sending');
     try {
-      const encoded = await capture.finish();
+      const encoded = await captureCloudAudio(operation);
       if (!current()) return;
-      await submit({ capture_id: position?.capture_id, audio_base64: encoded });
+      await submit({ capture_id: position?.capture_id, audio_base64: encoded },current);
     } catch (failure) { if (current()) setError(errorMessage(failure)); }
-    finally { if (mounted.current && (recorder.current === capture || turn.current === position)) changePhase('idle'); }
-  }, [submit]);
+    finally { if (cloudCapture.current===operation) {cloudCapture.current=null;if(mounted.current)changePhase('idle');} }
+  }, [submit,captureCloudAudio]);
   const start = useCallback(async (serial) => {
     if (!state.current.armed || state.current.phase !== 'idle' || localRadioRef.current.busy) return;
     reportEpoch.current += 1;
+    textCapture.current=null;
     stopSpeaking(); setError(''); stopRequested.current = false; changePhase('starting');
     const microphone = recorder.current, ticket = microphoneEpoch.current;
+    const operation={microphone};cloudCapture.current=operation;
+    const current=()=>mounted.current && state.current.armed && ticket===microphoneEpoch.current
+      && recorder.current===microphone && cloudCapture.current===operation;
+    timeout.current=setTimeout(()=>{
+      if(!current())return;
+      if(state.current.phase==='starting'){
+        cloudReadyCue.current?.pause();cloudReadyCue.current=null;
+        cloudCapture.current=null;microphone.cancelCapture();
+        setError('질문 위치 준비가 지연되어 녹음을 취소했습니다. 다시 시도하세요.');changePhase('idle');
+      }else finish();
+    },44000);
     try {
       // Freeze position at the configured shortcut edge, independently of STT delay.
       const [capture] = await Promise.all([
         request(`/captures${serial ? `?hotkey_serial=${serial}` : ''}`, {}),
         microphone.start().then(()=>{
-          const valid=()=>mounted.current && state.current.armed && ticket===microphoneEpoch.current
-            && recorder.current===microphone && !stopRequested.current && ['starting','recording'].includes(state.current.phase);
+          if(!current())return;
+          operation.inputReady=true;
+          const valid=()=>current() && !stopRequested.current && ['starting','recording'].includes(state.current.phase);
           if(valid())cloudReadyCue.current=microphoneReady(valid);
         }),
       ]);
-      if (!mounted.current || !state.current.armed || ticket !== microphoneEpoch.current || recorder.current !== microphone) { microphone.close(); return; }
+      if (!current()) return;
       turn.current = capture;
       changePhase('recording');
-      timeout.current = setTimeout(finish, 44000);
       if (stopRequested.current) await finish();
     } catch (failure) {
-      if (ticket === microphoneEpoch.current && mounted.current) { microphone.recording = false; setError(errorMessage(failure)); changePhase('idle'); }
+      if (current()) { clearTimeout(timeout.current);cloudReadyCue.current?.pause();cloudReadyCue.current=null;cloudCapture.current=null;microphone.cancelCapture();setError(errorMessage(failure));changePhase('idle'); }
     }
   }, [request, finish, stopSpeaking, microphoneReady]);
   const startRef = useRef(start), finishRef = useRef(finish);
@@ -371,9 +408,9 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     };
     // The desktop also watches drive-end events while the radio is off.
     load(); const id = setInterval(load, !visible && !armed && !wallEnabled && !spotter.enabled ? (monitor ? 2500 : 15000) : 1200);
-    if (visible) request('/notes').then((data) => { if (!stopped) setNotes(data.notes || []); }).catch(() => {});
+    if (visible) refreshNotes().catch(() => {});
     return () => { stopped = true; clearInterval(id); };
-  }, [monitor, visible, armed, wallEnabled, spotter.enabled, request, setLiveGame]);
+  }, [monitor, visible, armed, wallEnabled, spotter.enabled, request, refreshNotes, setLiveGame]);
   useEffect(() => {
     if (!visible && !wallEnabled) return undefined;
     let stopped = false, running = false, lastPoll = 0;
@@ -481,7 +518,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     reportPoll.current = poll;
     poll(); const timer = setInterval(poll, 2000);
     return () => { stopped = true; reportPoll.current = null; clearInterval(timer); };
-  }, [visible, wallEnabled, activeGame, request, play, isPriorityBlocked, recordDelivery, deliveryEvent, classApproaches]);
+  }, [visible, wallEnabled, activeGame, request, play, isPriorityBlocked, recordDelivery, deliveryEvent, classApproaches, setNotes]);
   useEffect(() => {
     if (!armed && !wallEnabled) return undefined;
     let socket, retry, stopped = false;
@@ -501,6 +538,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   }, [armed, wallEnabled, apiBase]);
 
   const prepare = async () => {
+    textCapture.current=null;
     const microphoneTicket = ++microphoneEpoch.current;
     setError('');
     if (armed) {
@@ -523,9 +561,15 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     reportEpoch.current += 1; stopSpeaking();
     setError('');
     const value = text;
+    const operation={},ticket=microphoneEpoch.current;textCapture.current=operation;
+    const current=()=>mounted.current && textCapture.current===operation && ticket===microphoneEpoch.current;
     changePhase('starting');
-    try { const capture = await request('/captures', {}); setText(''); await submit({ capture_id: capture.capture_id, text: value }); }
-    catch (failure) { setError(errorMessage(failure)); changePhase('idle'); }
+    try {
+      const capture = await request('/captures', {});
+      if(!current())return;
+      setText('');await submit({ capture_id: capture.capture_id, text: value },current);
+    }catch (failure) { if(current())setError(errorMessage(failure)); }
+    finally { if(textCapture.current===operation){textCapture.current=null;if(mounted.current)changePhase('idle');} }
   };
   const changeWallPreferences = (patch) => {
     if (selectedGame === activeGame) reportEpoch.current += 1;
@@ -536,6 +580,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     // Editing another game must not close the active game's stream.
     if (selectedGame !== activeGame) { setInputDevice(value === 'default' ? '' : value); return; }
     if (state.current.phase === 'sending') return;
+    textCapture.current=null;
     microphoneEpoch.current += 1;
     state.current.armed = false; setArmed(false); clearTimeout(timeout.current);
     recorder.current?.close(); recorder.current = null; changePhase('idle');
@@ -558,7 +603,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     inputDevice, activeMicrophone: armed ? openedMicrophone : null, changeInputDevice, audioOutput, spotter, wallEnabled, wallPreferences, wallView,
     prepare, start: () => start(), finish, setMode, setSpeak: (value) => { setSpeak(value); if (!value) stopSpeaking(); },
     toggleWall, changeWallPreferences, testVoice, testOutput, stopSpeaking,
-    refreshNotes: async () => { const data = await request('/notes'); if (mounted.current) setNotes(data.notes || []); },
+    refreshNotes,
     replay: lastAudio ? () => { stopSpeaking(); play(lastAudio, lastMime.current, { channel: lastChannel.current }); } : null });
   return <section id="live-coach" hidden={!visible} aria-label="실시간 음성 코치" className="flex flex-col gap-5">
     <SpotterPanel voiceLocked={wallEnabled} apiBase={apiBase} spotter={spotter} muted={muted} volume={volume} audioError={outputMessage} />

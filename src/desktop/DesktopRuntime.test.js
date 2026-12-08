@@ -99,6 +99,24 @@ test('LMU header overlay requests include its selected game', async () => {
   expect(global.fetch.mock.calls.every(([url]) => new URL(url).searchParams.get('game') === 'lmu')).toBe(true);
 });
 
+test.each([true,false])('switching games fences a pending overlay update (success=%s)', async success => {
+  let runtime, finishOld, pending;
+  global.fetch=jest.fn(async(url,options)=> options?.method==='PUT' && url.includes('iracing')
+    ? new Promise(resolve=>{finishOld=resolve;})
+    : {ok:true,json:async()=>({supported:true,auto_show:options?.method==='PUT'})});
+  const app=game=><GameContext.Provider value={{selectedGame:game,activeGame:game}}><DesktopRuntimeProvider apiBase={mockHost.apiBase}>{value=>{runtime=value;return null;}}</DesktopRuntimeProvider></GameContext.Provider>;
+  const view=render(app('iracing'));
+  await waitFor(()=>expect(runtime.overlay?.supported).toBe(true));
+  act(()=>{pending=runtime.change('overlay',true);});
+  view.rerender(app('lmu'));
+  await waitFor(()=>expect(runtime.overlayBusy).toBe(false));
+  expect(runtime.controls.overlay).toBe(false);
+  await act(async()=>runtime.change('overlay',true));
+  await act(async()=>{finishOld({ok:success,json:async()=>success?{supported:true,auto_show:false}:{detail:'old game error'}});await pending;});
+  expect(runtime.controls.overlay).toBe(true);
+  expect(runtime.message || '').not.toContain('old game error');
+});
+
 test('the persistent radio bridge forwards a new drive completion to desktop navigation', async () => {
   const lifecycle = { lifecycle_id: 'bridge-test', completed_serial: 0, phase: 'DRIVING', active_drive: true };
   mockHost.status.drive_lifecycle = lifecycle;

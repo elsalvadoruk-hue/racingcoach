@@ -55,6 +55,18 @@ test('uncertain audio is distinguished from an unsupported question in the test 
  expect(screen.getByLabelText('음성 인식 테스트 결과')).not.toHaveTextContent('지원 질문 미확인');
 });
 
+test('silent test gives microphone input guidance and measured duration without naming a device',()=>{
+ const radio={engine:{},phase:'idle',enabled:true,shortcut:{},speak:true,cancelTest:jest.fn(),
+ testResult:{text:'',topic_name:'',audio_reason:'no_speech',total_ms:6,
+  audio_quality:{duration_ms:2000,rms:0,peak:0,zero_ratio:1,gate:'below_threshold'}}};
+ render(<LocalSpeechDialog apiBase="http://test" radio={radio}/>);
+ fireEvent.click(screen.getByRole('button',{name:'음성 인식',exact:true}));
+ const result=screen.getByLabelText('음성 인식 테스트 결과');
+ expect(result).toHaveTextContent('녹음에 소리 신호가 없습니다.');
+ expect(result).toHaveTextContent('2.00초');
+ expect(result).not.toHaveTextContent('지원 질문 미확인');
+});
+
 test('test keeps recognition text visible beside the corrected question and reason',()=>{
  const radio={engine:{},phase:'idle',enabled:true,shortcut:{},speak:true,
  testResult:{text:'기차 간격',normalized_text:'뒤차 간격',topic_name:'뒤차 간격',total_ms:300,

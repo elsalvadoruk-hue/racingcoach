@@ -453,6 +453,9 @@ class DrivingLearningService:
     def queued(self, event, token):
         self.pending_calls[event['id']] = dict(token=token, expires_at=event['expires_at'])
         self.receipts[event['id']] = dict(model=deepcopy(self.calls[token]), completed=False, token=token)
+        if isinstance(self.slip_coaching,PracticalSlipCoaching):
+            self.slip_coaching.record_delivery(event['id'],'queued',self.calls[token],
+                current=self.current,now=self.updated_at)
         while len(self.receipts)>8:
             del self.receipts[next(iter(self.receipts))]
 
@@ -482,6 +485,9 @@ class DrivingLearningService:
         if model.get('_slip') and not self.slip_coaching.receipt_current(model,self.current):
             self.pending_calls.pop(identifier,None)
             return
+        if isinstance(self.slip_coaching,PracticalSlipCoaching):
+            self.slip_coaching.record_delivery(identifier,status,model,current=self.current,
+                now=self.updated_at,dropped_parts=dropped_parts)
         if status == 'started':
             self.announced = {(model['_run'],model['_lap'])}
             if model.get('_slip'):

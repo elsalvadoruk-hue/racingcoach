@@ -55,6 +55,10 @@ def feedback_context(live, run_id, now):
     if context['matched_run'] and radio is not None:
         context['sample'] = {key: scalar(radio.latest.get(key)) for key in FEEDBACK_FIELDS}
         context['sample_age_s'] = max(0., now - radio.last_sample) if radio.last_sample is not None else None
+        diagnostics = getattr(live, 'pipeline_diagnostics', None)
+        pipeline = diagnostics.snapshot() if diagnostics is not None else None
+        if pipeline is not None and pipeline.get('run_id') == run_id:
+            context['pipeline'] = pipeline
     return context
 
 
@@ -179,6 +183,10 @@ class SessionHealthRecorder:
             event = {'at': now, 'state': state, 'sample_age_s': round(age, 3),
                      'backend_version': self.backend_version,
                      **{key: scalar(sample.get(key)) for key in ('session_time', 'lap_number', 'on_track', 'is_replay', 'on_pit_road')}}
+            diagnostics = getattr(live, 'pipeline_diagnostics', None)
+            pipeline = diagnostics.snapshot() if diagnostics is not None else None
+            if pipeline is not None and pipeline.get('run_id') == run_id:
+                event['pipeline'] = pipeline
             if identity.get('spotter_profile') == 'ASPHALT_OVAL':
                 from oval_spotter import OVAL_FIELDS
                 event['oval'] = {key: scalar(sample.get(key)) for key in OVAL_FIELDS}

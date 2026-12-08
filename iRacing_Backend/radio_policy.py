@@ -59,6 +59,10 @@ ACTION_REPORTS = frozenset(('last_lap', 'pit_soon', 'pit_two', 'pit_fuel_plan', 
 
 
 def report_speech_budget(report):
+    # Safety reports may preempt a sentence. Do not require a whole-sentence
+    # road window, even when the selected report uses a prepared fixed clip.
+    if report['priority'] >= 2:
+        return None
     from precision_audio import is_fixed
     if is_fixed(report.get('engineer'), report.get('spoken_text')):
         return round(speech_seconds(report['spoken_text']) + .5, 3)
@@ -113,7 +117,9 @@ class TrackSpeechWindows:
             self.clean = True
         elif p is None or lap != p['lap_number']:
             self.cells = {}
-            self.clean = pct <= .03
+            # The first observed sample has no previous frame below. A real
+            # caution on that sample must still disqualify the learned lap.
+            self.clean = pct <= .03 and not int(sample.get('session_flags') or 0) & 0xC108
         if p:
             dt, delta = at - p['session_time'], pct - p['distance_pct']
             if not 0 < dt <= .5 or (lap == p['lap_number'] and not 0 <= delta < .05):

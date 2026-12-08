@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 import time
 import wave
+import hashlib
+
 
 
 def download_sensevoice(folder):
@@ -64,6 +66,7 @@ def main():
     sys.path.insert(0, args.packages)
     sys.path.insert(0, str(Path(__file__).parent))
     import local_speech_enhancement as enhancement
+    from speech_input import analyze_signal
     for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
         os.environ[key] = '2'
     os.environ['OMP_WAIT_POLICY'] = 'PASSIVE'
@@ -108,6 +111,11 @@ def main():
                              num_workers=1, local_files_only=True)
     print(json.dumps({'ready': True, 'enhancement_ready': denoiser is not None,
                       'load_ms': round((time.perf_counter()-started)*1000)}), flush=True)
+    fingerprint = hashlib.sha256()
+    for name in ('local_speech_worker.py', 'speech_input.py'):
+        fingerprint.update(name.encode('ascii') + b'\0')
+        fingerprint.update(Path(__file__).with_name(name).read_bytes().replace(b'\r\n', b'\n'))
+    fingerprint = fingerprint.hexdigest()
     for line in sys.stdin:
         try:
             start, cpu = time.perf_counter(), time.process_time()
@@ -119,8 +127,10 @@ def main():
                     print(json.dumps({'text': '', 'reason': 'enhancement_unavailable'}), flush=True)
                     continue
                 samples = np.asarray(denoiser(samples, 16000).samples, dtype=np.float32)
-            if np.sqrt(np.mean(samples * samples)) < .003:
-                result = {'text': '', 'reason': 'no_speech'}
+            quality = analyze_signal(samples)
+            quality['basis'] = 'denoised_pcm' if request.get('enhance') else 'decoded_pcm'
+            if quality['gate'] in ('below_threshold', 'invalid_signal'):
+                result = {'text': '', 'reason': 'no_speech' if quality['gate'] == 'below_threshold' else 'uncertain_audio'}
             elif args.engine == 'sensevoice':
                 stream = model.create_stream()
                 stream.accept_waveform(16000, samples)
@@ -138,7 +148,8 @@ def main():
                 text = ' '.join(s.text.strip() for s in usable).strip()[:500] if len(usable) == len(segments) else ''
                 result = {'text': text, 'reason': 'recognized' if text else 'uncertain_audio',
                           'avg_logprob': round(sum(s.avg_logprob for s in usable)/len(usable), 4) if usable else None}
-            result.update(asr_ms=round((time.perf_counter()-start)*1000), cpu_ms=round((time.process_time()-cpu)*1000))
+            result.update(audio_quality=quality, recognizer_fingerprint=fingerprint,
+                          asr_ms=round((time.perf_counter()-start)*1000), cpu_ms=round((time.process_time()-cpu)*1000))
         except Exception:
             result = {'error': '녹음을 인식하지 못했습니다. 마이크를 확인하고 다시 질문하세요.'}
         print(json.dumps(result, ensure_ascii=True), flush=True)

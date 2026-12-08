@@ -38,7 +38,10 @@ function RuntimeBridge({ host, children }) {
     if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '오버레이 상태를 확인하지 못했습니다.');
     return data;
   }, [apiBase, selectedGame]);
+  const overlayScope = useRef(requestOverlay); overlayScope.current = requestOverlay;
   useEffect(() => {
+    generation.current += 1; overlayMutation.current = false;
+    setOverlay(null); setOverlayBusy(false); setMessage('');
     let active = true;
     const refresh = async () => {
       if (overlayMutation.current) return;
@@ -80,10 +83,12 @@ function RuntimeBridge({ host, children }) {
     const audio = host.audioOutput;
     if (key === 'overlay') {
       if (overlayMutation.current) return;
-      overlayMutation.current = true; generation.current += 1; setOverlayBusy(true); setMessage('');
-      try { const data = await requestOverlay(value); if (mounted.current) setOverlay(data); }
-      catch (error) { if (mounted.current) setMessage(error.message); }
-      finally { overlayMutation.current = false; if (mounted.current) setOverlayBusy(false); }
+      const ticket = {};
+      const current = () => mounted.current && overlayScope.current === requestOverlay && overlayMutation.current === ticket;
+      overlayMutation.current = ticket; generation.current += 1; setOverlayBusy(true); setMessage('');
+      try { const data = await requestOverlay(value); if (current()) setOverlay(data); }
+      catch (error) { if (current()) setMessage(error.message); }
+      finally { if (current()) { overlayMutation.current = false; setOverlayBusy(false); } }
     } else if (key === 'spotter' && value !== host.spotter.enabled) await host.spotter.toggle();
     else if (key === 'pitwall' && value !== host.wallEnabled) host.toggleWall();
     else if (key === 'microphone') host.changeInputDevice(value);

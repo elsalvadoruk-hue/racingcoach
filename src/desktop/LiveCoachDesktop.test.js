@@ -26,6 +26,38 @@ beforeEach(() => {
   global.WebSocket = class { close() {} };
 });
 
+test('history refresh shares a pending read and cannot erase a question received meanwhile', async () => {
+  let host, resolveNotes, pending, duplicate;
+  const note = { id: 'new-question', created_at: 20, text: '현재 연료', reply: '24리터', context: {} };
+  global.fetch = jest.fn(async url => url.endsWith('/notes')
+    ? new Promise(resolve => { resolveNotes = resolve; })
+    : { ok: true, json: async () => url.endsWith('/captures') ? {capture_id:'new-question'}
+      : url.endsWith('/local-speech/utterances') ? {note} : {} });
+  render(<LiveCoach apiBase="http://localhost:24158" monitor visible={false}>{value => {host=value;return null;}}</LiveCoach>);
+  act(() => { pending=host.refreshNotes(); duplicate=host.refreshNotes(); });
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/notes'))).toHaveLength(1);
+  await act(async () => host.localRadio.prepare());
+  await act(async () => host.localRadio.start());
+  await act(async () => host.localRadio.finish());
+  expect(host.notes[0]).toEqual(note);
+  await act(async () => { resolveNotes({ok:true,json:async()=>({notes:[{id:'old',created_at:1,text:'이전',context:{}}]})}); await Promise.all([pending,duplicate]); });
+  expect(host.notes.map(item=>item.id)).toEqual(['new-question','old']);
+});
+
+test('an old server history response cannot replace the new server history', async () => {
+  let host, resolveOld, pending;
+  global.fetch = jest.fn(async url => url === 'http://old/api/live-coach/notes'
+    ? new Promise(resolve => {resolveOld=resolve;})
+    : {ok:true,json:async()=>({notes:[{id:'new-server',context:{}}]})});
+  const child = value => {host=value;return null;};
+  const view=render(<LiveCoach apiBase="http://old" visible={false}>{child}</LiveCoach>);
+  act(()=>{pending=host.refreshNotes();});
+  view.rerender(<LiveCoach apiBase="http://new" visible={false}>{child}</LiveCoach>);
+  await act(async()=>host.refreshNotes());
+  await act(async()=>{resolveOld({ok:true,json:async()=>({notes:[{id:'old-server',context:{}}]})});await pending;});
+  expect(host.notes.map(item=>item.id)).toEqual(['new-server']);
+});
+
 test.each([false,true])('Google finish awaits one recording and cancels on disarm=%s',async(disarm)=>{
   let host,complete,pending;
   mockFinish.mockImplementation(()=>new Promise(resolve=>{complete=resolve;}));

@@ -1,5 +1,118 @@
 import { VoiceRecorder } from '../voiceAudio';
 
+test('a suspended resume times out within the same readiness budget instead of hanging before it',async()=>{
+ jest.useFakeTimers();
+ const recorder=new VoiceRecorder(),track={enabled:false};
+ recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[]};
+ recorder.context={resume:()=>new Promise(()=>{}),suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{})};
+ recorder.node={port:{postMessage:jest.fn()},disconnect(){}};
+ try{
+  let outcome='pending';const pending=recorder.start().then(()=>{outcome='ready';},()=>{outcome='failed';});
+  await Promise.resolve();jest.advanceTimersByTime(1501);for(let n=0;n<8;n++)await Promise.resolve();
+  expect(outcome).toBe('failed');await pending;expect(track.enabled).toBe(false);
+ }finally{recorder.close();jest.useRealTimers();}
+});
+
+test('preparing reuses one suspended graph and releases every input, ignoring old tagged PCM',async()=>{
+ const oldContext=window.AudioContext,oldNode=global.AudioWorkletNode;
+ const tracks=[];const context={sampleRate:16000,audioWorklet:{addModule:jest.fn(async()=>{})},
+  resume:jest.fn(async()=>{}),suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{}),
+  createMediaStreamSource:()=>({connect(){},disconnect:jest.fn()}),createGain:()=>({gain:{},connect(){}})};
+ const port={postMessage:jest.fn(message=>{
+  if(message.recording)queueMicrotask(()=>port.onmessage({data:{type:'samples',capture_id:message.capture_id,samples:new Float32Array(8000)}}));
+  if(message.type==='finish')queueMicrotask(()=>port.onmessage({data:{type:'stopped',id:message.id}}));
+ })};
+ window.AudioContext=jest.fn(()=>context);global.AudioWorkletNode=jest.fn(()=>({port,connect(){},disconnect(){}}));
+ const getUserMedia=jest.fn(async()=>{
+  const track={enabled:true,stop:jest.fn(),getSettings:()=>({sampleRate:16000})};tracks.push(track);
+  return {active:true,getAudioTracks:()=>[track],getTracks:()=>[track]};
+ });
+ Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia}});
+ const recorder=new VoiceRecorder();
+ try{
+  await recorder.prepare();expect(getUserMedia).not.toHaveBeenCalled();
+  expect(context.suspend).toHaveBeenCalledTimes(1);
+  for(let n=0;n<3;n++){
+   await recorder.open();await recorder.start();
+   const expected=recorder.chunks.length;
+   port.onmessage({data:{type:'samples',capture_id:recorder.recordingId-1,samples:new Float32Array(128).fill(1)}});
+   expect(recorder.chunks).toHaveLength(expected);
+   await recorder.finish();recorder.releaseInput();expect(tracks[n].stop).toHaveBeenCalledTimes(1);
+   expect(recorder.stream).toBeNull();expect(context.close).not.toHaveBeenCalled();
+  }
+  expect(window.AudioContext).toHaveBeenCalledTimes(1);expect(context.audioWorklet.addModule).toHaveBeenCalledTimes(1);
+  recorder.close();expect(context.close).toHaveBeenCalledTimes(1);
+ }finally{recorder.close();window.AudioContext=oldContext;global.AudioWorkletNode=oldNode;}
+});
+
+test('closing during preparation discards a late graph without attaching or recording a microphone',async()=>{
+ let moduleReady;const oldContext=window.AudioContext,oldNode=global.AudioWorkletNode;
+ const context={audioWorklet:{addModule:()=>new Promise(resolve=>{moduleReady=resolve;})},close:jest.fn(async()=>{})};
+ window.AudioContext=jest.fn(()=>context);global.AudioWorkletNode=jest.fn();
+ const recorder=new VoiceRecorder();
+ try{
+  const pending=recorder.prepare(),rejected=expect(pending).rejects.toThrow('취소');
+  recorder.close();moduleReady();await rejected;
+  expect(global.AudioWorkletNode).not.toHaveBeenCalled();expect(recorder.context).toBeNull();
+ }finally{recorder.close();window.AudioContext=oldContext;global.AudioWorkletNode=oldNode;}
+});
+
+test('a failed resume promptly disables its own track and does not wait for the timeout',async()=>{
+ const recorder=new VoiceRecorder(),track={enabled:false};
+ recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[]};
+ recorder.context={resume:async()=>{throw Error('resume failed');},suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{})};
+ recorder.node={port:{postMessage:jest.fn()},disconnect(){}};
+ try{
+  await expect(recorder.start()).rejects.toThrow('resume failed');
+  expect(track.enabled).toBe(false);expect(recorder.recording).toBe(false);
+ }finally{recorder.close();}
+});
+
+test('opening input cannot bypass an in-flight graph suspension and race the next resume',async()=>{
+ const oldContext=window.AudioContext,oldNode=global.AudioWorkletNode;
+ let suspended;const context={audioWorklet:{addModule:async()=>{}},suspend:()=>new Promise(resolve=>{suspended=resolve;}),
+  close:jest.fn(async()=>{}),createGain:()=>({gain:{},connect(){}}),createMediaStreamSource:jest.fn(()=>({connect(){},disconnect(){}}))};
+ window.AudioContext=jest.fn(()=>context);global.AudioWorkletNode=jest.fn(()=>({port:{},connect(){},disconnect(){}}));
+ const track={stop:jest.fn(),getSettings:()=>({})};
+ Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
+ const recorder=new VoiceRecorder();
+ try{
+  const prepared=recorder.prepare();await Promise.resolve();
+  let opened=false;const input=recorder.open().then(()=>{opened=true;});
+  for(let n=0;n<8;n++)await Promise.resolve();
+  expect(opened).toBe(false);expect(context.createMediaStreamSource).not.toHaveBeenCalled();
+  suspended();await prepared;await input;expect(opened).toBe(true);
+ }finally{recorder.close();window.AudioContext=oldContext;global.AudioWorkletNode=oldNode;}
+});
+
+test('closing while permission is pending stops the late stream before creating an audio context',async()=>{
+ let permission;
+ const track={stop:jest.fn()},stream={getTracks:()=>[track]};
+ Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:()=>new Promise(resolve=>{permission=resolve;})}});
+ const oldContext=window.AudioContext;window.AudioContext=jest.fn(()=>{throw Error('late audio context');});
+ const recorder=new VoiceRecorder();
+ try{
+  const pending=recorder.open();const rejected=expect(pending).rejects.toThrow('취소');
+  recorder.close();permission(stream);await rejected;
+  expect(track.stop).toHaveBeenCalledTimes(1);expect(window.AudioContext).not.toHaveBeenCalled();
+ }finally{window.AudioContext=oldContext;recorder.close();}
+});
+
+test('canceling a pending resume preserves the prepared stream and cannot cancel the next recording',async()=>{
+ let resumed;const recorder=new VoiceRecorder(),track={enabled:false,stop:jest.fn()};
+ recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[track]};
+ recorder.context={resume:jest.fn().mockImplementationOnce(()=>new Promise(resolve=>{resumed=resolve;})).mockResolvedValue(),
+  suspend:jest.fn(async()=>{}),close:jest.fn(async()=>{})};
+ recorder.node={port:{postMessage:jest.fn(message=>{
+  if(message.recording)queueMicrotask(()=>recorder.receiveChunk(new Float32Array(8000)));
+ })},disconnect(){}};
+ const old=recorder.start();const rejected=expect(old).rejects.toThrow('취소');
+ recorder.cancelCapture();expect(track.enabled).toBe(false);expect(track.stop).not.toHaveBeenCalled();
+ const next=recorder.start();await next;
+ resumed();await rejected;
+ expect(recorder.recording).toBe(true);expect(track.enabled).toBe(true);recorder.close();
+});
+
 test('recording readiness waits for its first captured frame and retains that frame',async()=>{
  const recorder=new VoiceRecorder(),track={enabled:false};
  recorder.stream={active:true,getAudioTracks:()=>[track],getTracks:()=>[]};

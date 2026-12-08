@@ -5,6 +5,7 @@ from live_energy import EnergyWatch
 from live_views import LiveViews
 from live_reporting import LiveReporting
 from live_drive_lifecycle import DriveLifecycle, sdk_boolean
+from live_pipeline_diagnostics import PipelineDiagnostics
 
 from collections import deque
 import ctypes
@@ -21,6 +22,7 @@ from spotter import AlongsideSpeed, Spotter
 from race_radio import RaceRadio
 from qualifying_traffic import is_open_qualifying
 from radio_policy import TrackSpeechWindows, HOLD_DEFAULT_S
+from speech_window_cache import SpeechWindowCache
 import radio_phrases
 from live_corners import LiveCornerCoach, call_seconds, CALL_EARLY_S
 from live_formation import FormationBrief, RaceHistory, history_facts
@@ -142,6 +144,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.samples = deque(maxlen=self.SAMPLE_RATE_HZ * self.BUFFER_SECONDS)
         self.identity = {}
         self.game = 'iracing'
+        self.pipeline_diagnostics = PipelineDiagnostics()
         self._race_read_at, self._race_session = -math.inf, None
         self.run_id = None
         self.overlay_preparation = None
@@ -158,6 +161,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.energy = EnergyWatch()
         self.fuel_feedback = deque(maxlen=3)
         self.speech_windows = TrackSpeechWindows()
+        self.speech_window_cache = SpeechWindowCache()
         self.speech_hold_s = HOLD_DEFAULT_S   # seconds before braking/steering in which no call starts; below zero is off
         self.pit_wall = RaceEngineer()
         self.spotter = Spotter()
@@ -230,6 +234,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
+        if self.speech_window_cache is None:
+            self.speech_window_cache = SpeechWindowCache()
         self.timing_log.resume()
         self.driving_learning.resume()
         self.formation_archive.closing = False
@@ -240,6 +246,11 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=3)
+        if self.speech_window_cache is not None:
+            # Shutdown only: allow up to 3 more seconds after the reader join
+            # for pending writes; stuck OS I/O remains best effort. No reader I/O.
+            self.speech_window_cache.close(wait=True)
+            self.speech_window_cache = None
         self.traffic_log.close()
         self.driving_learning.close()
         self.formation_archive.close()
@@ -291,6 +302,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         now = self.clock()
         with self.lock:
             self.overlay_preparation = None
+            if identity.get('game') in ('iracing', 'lmu'):
+                self.game = identity['game']
             identity = {**identity, 'session_num': sample.get('session_num')}
             changed = identity != self.identity or (self.last_clock is not None and session_time < self.last_clock - 2)
             if changed or self.run_id is None:
@@ -347,7 +360,12 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if self.game == 'lmu':
                     self._observe_slip(identity,sample,now)
                 return
+            cache = self.speech_window_cache
+            if cache is not None:
+                cache.configure(self.speech_windows,identity={**identity,'game':self.game},sample=sample,run_id=self.run_id)
             self.speech_windows.ingest(sample)
+            if cache is not None:
+                cache.observe(self.speech_windows)
             sample = {**sample, **self.speech_windows.view(sample), 'speech_hold_s': self.speech_hold_s}
             if race is not None:
                 self.pit_wall.ingest(race, self.run_id, session_time)
@@ -377,7 +395,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.spotter.reset()
             else:
                 self.spotter.ingest(sample, self.run_id, now)
-            self.radio.ingest(sample, self.run_id, now, race)
+            self.radio.ingest(sample, self.run_id, now, race, game=self.game)
             self.radio.control_trials.observe(self.run_id, identity, self.radio.metadata.get('session_type'), now)
             if race is not None:
                 log = self.radio.control_trials
@@ -518,6 +536,10 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             if should_publish is not None and not should_publish(view):
                 return None
             view['game'] = self.game if self.state == 'CONNECTED' else None
+            diagnostics = getattr(self, 'pipeline_diagnostics', None)
+            pipeline = diagnostics.snapshot() if diagnostics is not None else None
+            if pipeline is not None and pipeline['run_id'] == self.run_id:
+                view['pipeline'] = pipeline
             view['radio'] = self.radio.view(now) if self.state == 'CONNECTED' else {'connected': False, 'events': [], 'history': [], 'capabilities': {}}
             view['settings'] = self.spotter_settings()
             view['banter_shadow'] = self.banter.view(now) if self.state == 'CONNECTED' else []
@@ -664,8 +686,19 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.setup_advisor.reset()
 
     def _tick(self, sdk):
+        started = time.monotonic()
+        wall = self.clock()
         try:
-            return self._read_tick(sdk)
+            result = self._read_tick(sdk)
+            diagnostics = getattr(self, 'pipeline_diagnostics', None)
+            if result and diagnostics is not None:
+                with self.lock:
+                    sample = self.samples[-1] if self.samples else {}
+                    accepted = (self.state == 'CONNECTED' and sample.get('run_id') == self.run_id
+                                and number(sample.get('wall_time')) is not None and sample['wall_time'] >= wall)
+                    diagnostics.observe(self.run_id, self.game, sample.get('session_time') if accepted else None, wall,
+                                        started, time.monotonic()-started)
+            return result
         except Exception:
             # Logic/read errors are not evidence that the driver left a game.
             with self.lock:
@@ -880,6 +913,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.message = str(exc) if isinstance(exc, RuntimeError) else '실시간 패키지 설치 필요 · 설치.bat를 실행하세요.'
         last_read = None   # end of the last tick that read data; a long gap starves the 2 s LMU window
         sample_deadline = None
+        scheduled_game = None
         sample_period = 1 / self.SAMPLE_RATE_HZ
         while not self.stop_event.is_set():
             iteration_started = time.monotonic()
@@ -920,22 +954,18 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.stop_event.wait(1)
                 self.stop_event.wait(1 / 30)
                 continue
-            if getattr(sdk, 'game', None) == 'lmu':
-                # The existing shared buffer is read once per scheduled tick.
-                # Include hotkey/read/processing time instead of adding a full
-                # sleep after it. Carry wake-up error to the next deadline;
-                # Windows waits may still wake later than requested.
-                finished = time.monotonic()
-                sample_deadline = (iteration_started + sample_period if sample_deadline is None
-                                   else sample_deadline + sample_period)
-                if sample_deadline <= finished:
-                    # A stalled worker cannot recover missed source samples.
-                    # Skip old slots rather than issue a catch-up read burst.
-                    sample_deadline += (math.floor((finished - sample_deadline) / sample_period) + 1) * sample_period
-                self.stop_event.wait(sample_deadline - finished)
-            else:
+            game = getattr(sdk, 'game', 'iracing')
+            if game != scheduled_game:
                 sample_deadline = None
-                self.stop_event.wait(1 / 30)
+                scheduled_game = game
+            # Both existing SDKs include work in their deadline. A delayed
+            # wake skips missed slots; no duplicate SDK or catch-up reads.
+            finished = time.monotonic()
+            sample_deadline = (iteration_started + sample_period if sample_deadline is None
+                               else sample_deadline + sample_period)
+            if sample_deadline <= finished:
+                sample_deadline += (math.floor((finished - sample_deadline) / sample_period) + 1) * sample_period
+            self.stop_event.wait(sample_deadline - finished)
         if sdk is not None:
             sdk.shutdown()
         self.state = 'STOPPED'

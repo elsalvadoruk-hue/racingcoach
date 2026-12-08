@@ -186,3 +186,8 @@
 *.pyc
 .env*
 !/.env.development
+
+!/scripts/test_patch_source_protection.py
+!/scripts/test_patch_version_validation.py
+!/scripts/test_share_destination.py
+!/scripts/test_share_overlap.py

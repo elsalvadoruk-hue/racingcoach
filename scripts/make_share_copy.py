@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import sys
 
@@ -81,26 +82,34 @@ def bundled_bridge_files(root: Path) -> list[str]:
             for path in (bundle / "manifest.json", bundle / "lmu_native_bridge.dll")]
 
 
-def copy_backend(root: Path, out: Path) -> None:
-    """Copy backend sources and verified bundles without build logs or object files."""
+def backend_files(root: Path) -> list[str]:
+    """Plan the explicit backend files, including verified runtime resources."""
     bridges = bundled_bridge_files(root)
     backend = root / "iRacing_Backend"
-    (out / "iRacing_Backend").mkdir(parents=True, exist_ok=True)
-    for path in sorted(backend.iterdir()):
+    names = []
+    for path in sorted(backend.iterdir()) if backend.is_dir() else []:
         if path.is_file() and path.name not in BACKEND_SKIP and (
                 path.suffix == ".py" or path.name.startswith("requirements") or path.name in ("lmu_native_bridge.cpp", "sensevoice_model.json")):
-            shutil.copy2(path, out / "iRacing_Backend" / path.name)
-    for name in bridges + tire_reader_files(root):
+            names.append(path.relative_to(root).as_posix())
+    names += bridges + tire_reader_files(root)
+    for name in names:
+        validate_source_file(root / name, root)
+    if (backend / 'live_damage.py').is_file():
+        from live_damage import DAMAGE_AUDIO_FALLBACKS
+        for key in DAMAGE_AUDIO_FALLBACKS:
+            names.append(f'iRacing_Backend/radio_fallbacks/{key}.ogg')
+    for name in names:
+        validate_source_file(root / name, root)
+    return names
+
+
+def copy_backend(root: Path, out: Path) -> None:
+    """Copy the preflighted program files without build logs or object files."""
+    names = backend_files(root)
+    for name in names:
         destination = out / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / name, destination)
-    if (backend / 'live_damage.py').is_file():
-        from live_damage import DAMAGE_AUDIO_FALLBACKS
-        target = out / 'iRacing_Backend' / 'radio_fallbacks'
-        target.mkdir(exist_ok=True)
-        for key in DAMAGE_AUDIO_FALLBACKS:
-            name = f'{key}.ogg'
-            shutil.copy2(backend / 'radio_fallbacks' / name, target / name)
 
 
 def tire_reader_files(root: Path) -> list[str]:
@@ -245,11 +254,50 @@ def is_race_audio(name: str) -> bool:
         '.mp3', '.wav', '.ogg', '.opus', '.m4a', '.flac')
 
 
-def copy_tree(source: Path, target: Path, skip=lambda path: False) -> int:
-    count = 0
-    for path in source.rglob("*"):
-        if path.is_dir() or "__pycache__" in path.parts or skip(path):
+def validate_tree_target(source: Path, target: Path) -> None:
+    source, target = source.resolve(), target.resolve()
+    if target.is_relative_to(source) or source.is_relative_to(target):
+        raise ValueError('복사 원본과 겹치는 폴더에는 공유본을 만들 수 없습니다. 별도 폴더를 지정하세요.')
+
+
+def source_alias(path: Path) -> bool:
+    # is_junction() is unavailable on the launcher's older Python versions.
+    return (path.is_symlink() or
+            getattr(path.lstat(), 'st_reparse_tag', 0) == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003))
+
+
+def validate_source_file(path: Path, root: Path) -> None:
+    path, root = path.absolute(), root.absolute()
+    if not path.is_relative_to(root):
+        raise ValueError('공유본 원본 범위 밖의 파일입니다.')
+    for part in (path, *path.parents):
+        if part == root:
+            break
+        if source_alias(part):
+            raise ValueError('공유본 원본에 파일 또는 폴더 링크가 있습니다. 일반 파일로 준비하세요.')
+    if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError('공유본 원본 파일이 없거나 허용한 범위 밖을 가리킵니다.')
+
+
+def tree_files(source: Path, skip=lambda path: False) -> list[Path]:
+    """Preflight the whole tree before writing; never traverse directory aliases."""
+    if source.exists() and source_alias(source):
+        raise ValueError('공유본 원본에 폴더 링크가 있습니다. 일반 폴더로 준비하세요.')
+    files = []
+    for path in source.rglob('*'):
+        if source_alias(path):
+            raise ValueError('공유본 원본에 폴더 링크가 있습니다. 일반 폴더로 준비하세요.')
+        if path.is_dir() or '__pycache__' in path.parts or skip(path):
             continue
+        validate_source_file(path, source)
+        files.append(path)
+    return files
+
+
+def copy_tree(source: Path, target: Path, skip=lambda path: False) -> int:
+    validate_tree_target(source, target)
+    count = 0
+    for path in tree_files(source, skip):
         destination = target / path.relative_to(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, destination)      # keeps times, so build/ stays newer than src/
@@ -395,12 +443,12 @@ def zip_share(out: Path) -> Path:
     import make_patch
     target = out.with_name(out.name + ".zip")
     partial = target.with_name(target.name + ".part")
+    files = sorted(tree_files(out))
     with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for path in sorted(out.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts:
-                stored = path.suffix.lower() in make_patch.STORED   # already compressed: mp3, png, fonts
-                archive.write(path, (Path(out.name) / path.relative_to(out)).as_posix(),
-                              compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+        for path in files:
+            stored = path.suffix.lower() in make_patch.STORED   # already compressed: mp3, png, fonts
+            archive.write(path, (Path(out.name) / path.relative_to(out)).as_posix(),
+                          compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
     partial.replace(target)
     return target
 
@@ -413,8 +461,14 @@ def main() -> int:
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    out = args.out.resolve()
-    if out.exists() and any(out.iterdir()):
+    try:
+        out = args.out.resolve()
+        for name in ROOT_FOLDERS:
+            validate_tree_target(ROOT / name, out)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f'공유본을 만들 수 없습니다: {error}')
+        return 1
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
         print(f"이미 내용이 있는 폴더입니다: {out}\n비어 있는 폴더를 지정하거나 그 폴더를 직접 지운 뒤 다시 실행하세요.")
         return 1
     if not (ROOT / "build" / "index.html").is_file():
@@ -423,7 +477,16 @@ def main() -> int:
     try:
         validate_share_inputs()
         bundled_bridge_files(ROOT)
-    except (RuntimeError, ValueError) as error:
+        for name in ROOT_FILES:
+            if (ROOT / name).exists() or (ROOT / name).is_symlink():
+                validate_source_file(ROOT / name, ROOT)
+        for name in ROOT_FOLDERS:
+            tree_files(ROOT / name, skip=lambda path: is_race_audio(path.relative_to(ROOT).as_posix()))
+        backend_files(ROOT)
+        for name in SCRIPTS:
+            validate_source_file(ROOT / 'scripts' / name, ROOT)
+        validate_source_file(ROOT / 'scripts/assets/podium-trophies.png', ROOT)
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"공유본을 만들 수 없습니다: {error}")
         return 1
     out.mkdir(parents=True, exist_ok=True)

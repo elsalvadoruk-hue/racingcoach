@@ -95,3 +95,45 @@ test('PTT reserves before hardware latency and binds its capture after the eight
     expect.objectContaining({capture_id:'slow-hardware'}),
   ]);
 });
+
+test('release while reserve is pending explicitly cancels its prompt and ignores the late claim',async()=>{
+ let resolveReserve,reserving;
+ const original=global.fetch.getMockImplementation();
+ global.fetch.mockImplementation((url,options)=>{
+  const body=JSON.parse(options.body);
+  if(body.action==='begin')return new Promise(resolve=>{resolveReserve=resolve;});
+  return original(url,options);
+ });
+ const {result}=renderHook(()=>useSpeechDialogue('http://test','owner','run-one',true));
+ await act(async()=>result.current.ready(prompt));
+ await act(async()=>{reserving=result.current.reserve();});
+ await act(async()=>result.current.cancel('recording_failed'));
+ expect(requests().at(-1)).toMatchObject({action:'cancel',reason:'recording_failed',dialogue_id:prompt.id});
+ let claimed;
+ await act(async()=>{resolveReserve({ok:true,json:async()=>({accepted:true})});claimed=await reserving;});
+ expect(claimed).toBeNull();
+ await act(async()=>result.current.begin('late-position'));
+ expect(requests().filter(row=>row.action==='begin')).toHaveLength(1);
+});
+
+test('late cancelled reserve cannot replace a newly ready question or bind its old capture',async()=>{
+ let resolveReserve,reserving;
+ const original=global.fetch.getMockImplementation();
+ const next={...prompt,id:'dialogue-two',capture_id:'capture-two'};
+ global.fetch.mockImplementation((url,options)=>{
+  const body=JSON.parse(options.body);
+  if(body.action==='begin' && body.dialogue_id===prompt.id)return new Promise(resolve=>{resolveReserve=resolve;});
+  if(body.action==='ready' && body.dialogue_id===next.id)return Promise.resolve({ok:true,json:async()=>({dialogue:next})});
+  return original(url,options);
+ });
+ const {result}=renderHook(()=>useSpeechDialogue('http://test','owner','run-one',true));
+ await act(async()=>result.current.ready(prompt));
+ await act(async()=>{reserving=result.current.reserve();});
+ await act(async()=>result.current.cancel('recording_failed'));
+ await act(async()=>result.current.ready(next));
+ await act(async()=>{resolveReserve({ok:true,json:async()=>({accepted:true})});await reserving;});
+ expect(result.current.pending.id).toBe(next.id);
+ await act(async()=>result.current.reserve());
+ await act(async()=>result.current.begin('new-recording'));
+ expect(requests().at(-1)).toMatchObject({action:'begin',dialogue_id:next.id,capture_id:'new-recording'});
+});

@@ -752,6 +752,57 @@ test('four-role arbitration waits for routine speech, preempts it for warning an
   expect(result.current.audioBusy()).toBe(true);
 });
 
+test.each([['overlap', 3], ['red', 2], ['caution', 2], ['hazard', 2]])(
+  'explicit fresh %s warning interrupts a user answer despite its ordinary priority', async (safety, priority) => {
+    const { result, unmount } = renderHook(useAudioOutput);
+    const answer = jest.fn();
+    await act(async () => result.current.play('answer', 'audio/mpeg', { priority: 4, onStatus: answer }));
+    let started;
+    await act(async () => { started = await result.current.play('safety', 'audio/mpeg', { priority, interrupt: true, safety }); });
+    expect(started).toBe(true);
+    expect(players).toHaveLength(2);
+    expect(players[0].pause).toHaveBeenCalled();
+    expect(answer).toHaveBeenCalledWith('interrupted', 'preempted');
+    unmount();
+  });
+
+test('red supersedes a hazard but normal speech cannot interrupt an active safety warning', async () => {
+  const { result, unmount } = renderHook(useAudioOutput);
+  await act(async () => result.current.play('hazard', 'audio/mpeg', { priority: 2, safety: 'hazard' }));
+  await act(async () => result.current.play('red', 'audio/mpeg', { priority: 2, safety: 'red' }));
+  expect(players).toHaveLength(2);
+  expect(players[0].pause).toHaveBeenCalled();
+  let answer;
+  await act(async () => { answer = await result.current.play('answer', 'audio/mpeg', { priority: 4 }); });
+  expect(answer).toBe(false);
+  expect(players).toHaveLength(2);
+  unmount();
+});
+
+test('safety preemption still rejects stale conditions and preserves an existing overlap owner', async () => {
+  const { result, unmount } = renderHook(useAudioOutput);
+  await act(async () => result.current.play('answer', 'audio/mpeg', { priority: 4 }));
+  await act(async () => result.current.play('stale-side', 'audio/mpeg', { priority: 3, safety: 'overlap', valid: () => false }));
+  expect(players).toHaveLength(1);
+  await act(async () => result.current.play('side', 'audio/mpeg', { priority: 3, safety: 'overlap' }));
+  expect(players).toHaveLength(2);
+  await act(async () => result.current.play('red', 'audio/mpeg', { priority: 2, safety: 'red' }));
+  expect(players).toHaveLength(2);
+  unmount();
+});
+
+test('safety ownership remains attached to later multipart clips', async () => {
+  const { result, unmount } = renderHook(useAudioOutput);
+  await act(async () => result.current.play(['first', 'second'], 'audio/mpeg', { priority: 2, safety: 'caution' }));
+  await act(async () => players[0].onended());
+  expect(players).toHaveLength(2);
+  let answer;
+  await act(async () => { answer = await result.current.play('answer', 'audio/mpeg', { priority: 4 }); });
+  expect(answer).toBe(false);
+  expect(players).toHaveLength(2);
+  unmount();
+});
+
 test('the answer to the driver is interrupted by nothing but the driver himself', async () => {
   const { result } = renderHook(useAudioOutput);
   const delivery = jest.fn();

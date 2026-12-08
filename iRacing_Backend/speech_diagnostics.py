@@ -4,6 +4,7 @@ import json
 import zipfile
 
 import session_log
+from speech_capture_diagnostics import safe_fields, trace_id
 
 
 def batch(store, consent, previous, now, version):
@@ -22,17 +23,22 @@ def batch(store, consent, previous, now, version):
         detail = context.get('local_question') or {}
         # Only logs collected under this exact consent are eligible, including tests.
         if detail.get('log_consent_at') != consent['given_at']: continue
-        rows.append({'at':note['created_at'], 'text':note['text'][:500], 'reply':(note['reply'] or '')[:2000],
-                     'game':context.get('game'), 'recognition': {key:detail.get(key) for key in (
+        diagnostics = safe_fields(detail)
+        recognition = {key:detail.get(key) for key in (
                          'model','engine','topic','topic_name','result','test','normalized_text','corrections',
                          'correction_status','personal_mapping','builtin_mapping','personal_mapping_note','classifier_version','command_parser_version','asr_ms','cpu_ms','total_ms','sent','noise_retry',
                          'readback_text','readback_result','readback_audio_missing','race_focus',
                          'classify_ms','missing_data','missing_audio','semantic','dialogue','dialogue_outcome',
                          'answer_detail','answer_facts','answer_explanation','spoken_text','delivery',
-                         'language','data_notes','additional_topics','additional_evidence','missing_reasons','input_guidance')},
+                         'language','data_notes','additional_topics','additional_evidence','missing_reasons','input_guidance')}
+        recognition.update(diagnostics)
+        rows.append({'at':note['created_at'], 'capture_id':trace_id(note['id']),
+                     'text':note['text'][:500], 'reply':(note['reply'] or '')[:2000],
+                     'game':context.get('game'), 'recognition': recognition,
                      'command':{key:(detail.get('command') or {}).get(key) for key in ('id','name','calls')},
-                     'snapshot':{key:(context.get('snapshot') or {}).get(key) for key in (
-                         'lap_number','speed_mps','on_track','is_replay')},
+                     'snapshot':{'run_id':trace_id((context.get('snapshot') or {}).get('run_id')),
+                                 **{key:(context.get('snapshot') or {}).get(key) for key in (
+                                     'lap_number','speed_mps','on_track','is_replay')}},
                      'audio_saved':False})
     through = notes[-1]['created_at']
     through_id = notes[-1]['id']

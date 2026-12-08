@@ -20,6 +20,27 @@ class ShortcutTests(unittest.TestCase):
         self.buttons=SimpleNamespace(path=Path(self.temp.name)/'radio-buttons.json',rows=[],clients={},task=None)
         self.service=SpeechShortcuts(self.buttons)
 
+    def test_listener_sends_bounded_queue_timing_without_native_binding_identity(self):
+        from fastapi import WebSocketDisconnect
+        sent=[]
+        service=self.service
+        self.buttons.task=SimpleNamespace(done=lambda:False)
+        class Socket:
+            async def accept(self):pass
+            async def receive(self):await asyncio.Event().wait()
+            async def send_json(self,event):
+                sent.append(dict(event))
+                if event.get('type')=='ready':service.emit('local',True)
+                else:raise WebSocketDisconnect()
+        asyncio.run(service.listen(Socket(),'local'))
+        event=sent[-1]
+        self.assertTrue(event['down'])
+        self.assertGreaterEqual(event['queue_ms'],0)
+        self.assertLessEqual(event['queue_ms'],120000)
+        self.assertIsInstance(event['sent_at'],float)
+        self.assertNotIn('_queued_mono',event)
+        self.assertNotIn('hid:',json.dumps(event))
+
     def test_no_fixed_f8_and_settings_persist(self):
         self.assertEqual(self.service.settings()['bindings'],{'local':None,'cloud':None})
         self.service.save({'revision':0,'bindings':{'local':KEY,'cloud':HID}})

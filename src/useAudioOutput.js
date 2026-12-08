@@ -7,6 +7,7 @@ import * as radioEffect from './radioEffect';
 import { DEFAULT_RATE, MULTIPART_DEFAULT_RATE, RATE_MIN, RATE_MAX } from './voiceAudio';
 import { radioDiagnostic } from './lib/radioDiagnostics';
 import { probeAudioDecode } from './audioDecodeProbe';
+import { safetyAudioRank } from './lib/safetyAudio';
 
 const STORAGE_KEY = 'iracing.voice.outputDevice';
 // Chrome on Windows also lists "communications", the output Windows keeps for calls. Playing there counts as a
@@ -52,8 +53,8 @@ const savedPlayback = game => {
 const storePlayback = (game, value) => writeGameItem(PLAYBACK_KEY, game, JSON.stringify(value));
 const storeEffect = (game, value) => radioEffect.storeSettings(value, game);
 
-// The answer to a question the driver asked over the radio is what he most wants to hear:
-// nothing interrupts it, not even a side-by-side call, which is said after it if still true.
+// Driver answers outrank ordinary reports. Fresh safety calls use a separate
+// rank below and may interrupt an answer, including side-by-side warnings.
 export const ANSWER_PRIORITY = 4;
 // Seconds of a sentence's silent tail to skip before the next sentence of the same call starts.
 // Chosen by ear on artifacts/voice-pilot/joined.html (scripts/voice_pilot_joined.py).
@@ -320,7 +321,7 @@ export default function useAudioOutput() {
     saveOutput(id); setMessage(''); lastOutputTest.current = null; setTestMessage('');
     if (selectedGame === activeGame) { stop('output_changed'); radioEffect.warm(effectSettings.current, id); }
   }, [stop, saveOutput, selectedGame, activeGame]);
-  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, outputTest = false, confirmAudible = false } = {}) => {
+  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, safety, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, outputTest = false, confirmAudible = false } = {}) => {
     // Multipart calls use their own absolute rate, never a multiplier of the role's rate.
     // Capture it once so every sentence keeps the same speed until this call ends.
     const multipart = Array.isArray(encoded) && encoded.length > 1;
@@ -329,8 +330,13 @@ export default function useAudioOutput() {
     if (!hostRef.current) return false;   // another tab is the one that speaks
     const nearerPitBox = priority === 2 && player.current?._priority === 2 && Number.isFinite(pitBoxDistance)
       && pitBoxDistance > 0 && pitBoxDistance < player.current._pitBoxDistance;
+    const safetyRank = safetyAudioRank(safety), currentSafety = player.current?._safetyRank || 0;
+    const ownerBlocks = player.current && (!interrupt || (safetyRank > 0
+      ? currentSafety >= safetyRank
+      : currentSafety > 0 || (priority > 0 && priority <= player.current._priority && !nearerPitBox)
+        || (priority === 0 && player.current._priority > 0)));
     if (signal?.aborted || !valid() || (priority < 3 && priorityGate.current)
-      || (player.current && ((!interrupt) || (priority > 0 && priority <= player.current._priority && !nearerPitBox) || (priority === 0 && player.current._priority > 0)))) {
+      || ownerBlocks) {
       if (outputTest) setTestMessage('무전이 끝나면 테스트 소리를 다시 눌러주세요.');
       return false;
     }
@@ -360,6 +366,7 @@ export default function useAudioOutput() {
     }
     current._silenced = playbackSettings.current.muted || playbackSettings.current.volume === 0;
     current._priority = priority;
+    current._safetyRank = safetyRank;
     current._pitBoxDistance = pitBoxDistance;
     current._routineReport = priority === 0 && routineReport;
     let terminal = false, monitor, metadataReady, deadlineTimer, settle;
@@ -569,7 +576,7 @@ export default function useAudioOutput() {
         if (whilePlaying && !whilePlaying()) { stop('condition_changed'); return; }
         part.pause(); disposePlayer(part);
         const next = clipPlayer(rest.shift(), mime, useBlob);
-        next._priority = priority; next._finish = finish; next._stop = current._stop;
+        next._priority = priority; next._safetyRank = safetyRank; next._finish = finish; next._stop = current._stop;
         next._pitBoxDistance = pitBoxDistance; next._routineReport = current._routineReport;
         partIndex += 1; partStarted = false; lastProgress = Date.now(); lastPosition = 0;
         next.playbackRate = speed; next.preservesPitch = true;

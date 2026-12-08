@@ -67,6 +67,8 @@ class WheelspinTests(unittest.TestCase):
                 clips[part]=bytes([index+1])*200
                 path.write_bytes(clips[part])
             event=self.drive()
+            self.assertEqual(self.live.samples[-1]['lap_number'],3)
+            self.assertEqual(self.live.samples[-1]['speech_learned_laps'],2)
             self.assertEqual(event['text'],'9번 코너. '+trial(3))
             self.assertEqual(event['alert_categories'],['pitwall.tc'])
             self.assertEqual(event['group'],'control_advice')
@@ -85,16 +87,43 @@ class WheelspinTests(unittest.TestCase):
             self.assertFalse(self.live.wheelspin.sent_laps)
 
     def test_same_tire_stable_numeric_proof_and_independent_bias(self):
+        observations = {}
         def change(s,n,i):
             if n==1 and i<55:s['tire_compound']=1
             s['brake_bias']=50.+n*.25
+            # The change callback precedes ingest. Inspect the preceding real
+            # public-sampler result at each boundary, without seeding history.
+            if (n,i) in ((1,56),(3,1),(4,0)):
+                previous = self.live.samples[-1]
+                observations[(n,i)] = dict(
+                    clean=self.live.speech_windows.clean,
+                    learned=previous['speech_learned_laps'],
+                    window=previous['workload_in_s'],
+                    offered=bool(self.live.wheelspin.offers),
+                    passes=[row['key'][1] for row in self.live.wheelspin.passes['C1']],
+                    queued=any(e['key']==KEY for e in self.live.radio.pending))
         event=self.drive(change)
+        # Tire 1 -> 0 at lap 1 / 9.17% invalidates that speech-learning lap.
+        # The three corner passes remain sound direct wheel observations, but
+        # their offer must wait until laps 2+3 establish a speaking window.
+        self.assertFalse(observations[(1,56)]['clean'])
+        self.assertEqual(observations[(3,1)]['learned'],1)
+        self.assertIsNone(observations[(3,1)]['window'])
+        self.assertFalse(observations[(3,1)]['queued'])
+        self.assertEqual(observations[(4,0)]['passes'],[1,2,3])
+        self.assertTrue(observations[(4,0)]['offered'])
+        self.assertEqual(observations[(4,0)]['learned'],1)
+        self.assertIsNone(observations[(4,0)]['window'])
+        self.assertFalse(observations[(4,0)]['queued'])
+        latest = self.live.samples[-1]
+        self.assertEqual((latest['lap_number'],latest['speech_learned_laps']),(4,2))
+        self.assertTrue(self.live.wheelspin._window(latest,self.t,self.live.radio,event['text']))
         self.assertEqual(event['text'],'9번 코너. '+SYMPTOM)
         self.live.radio_delivery(event['id'],'started')
         self.live.radio_delivery(event['id'],'completed')
         counts = self.live.radio.control_trials.counts['tc']
         self.assertEqual([counts[k] for k in ('evidence','candidate','map_unobserved','queued_symptom')], [1,1,1,1])
-        self.assertEqual(list(self.live.wheelspin.sent_laps),[3])
+        self.assertEqual(list(self.live.wheelspin.sent_laps),[4])
         self.assertIn('C1',self.live.wheelspin.reported)
 
     def test_measured_separation_supports_observation_but_call_waits_for_solo(self):

@@ -4,6 +4,7 @@ import useLocalSpeech,{localSpeechRequest} from './useLocalSpeech';
 import useSpeechShortcut from './useSpeechShortcut';
 import useSpeechDialogue from './useSpeechDialogue';
 import {VoiceRecorder} from './voiceAudio';
+import {captureDiagnostics} from './lib/speechCaptureDiagnostics';
 
 export default function useLocalRadio({apiBase,game,standby,inputDevice,status,cloudBusy,onResult,stopAudio,onReady}) {
   const [error,setError]=useState(''),[phase,setPhase]=useState('idle'),[testResult,setTestResult]=useState(null);
@@ -23,6 +24,7 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
   const dialogue=useSpeechDialogue(apiBase,engine.owner,
     `${game}:${inputDevice}:${status?.connected===true}:${status?.snapshot?.run_id || ''}`,engine.active && !standby);
   const current=useRef({}),capture=useRef(null),epoch=useRef(0),timer=useRef(),mounted=useRef(true),waiting=useRef(false),state=useRef('idle');
+  const preparedRecorder=useRef(null),inputLease=useRef(null);
   const testing=useRef(false);
   current.current={engine,status,cloudBusy,onResult,stopAudio,onReady,speak,inputDevice,echoCancellation,pitCommands,dialogue};
   const setPitCommands=value=>{
@@ -37,16 +39,23 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
     try{localStorage.setItem('iracing.local-speech.echo-cancellation.v1',String(enabled));}catch{/* Optional browser preference. */}
   };
   const change=value=>{state.current=value;if(mounted.current)setPhase(value);};
-  const closeCapture=()=>{clearTimeout(timer.current);capture.current?.readyCue?.pause();capture.current?.recorder.close();capture.current=null;};
+  const recorderForTurn=()=>preparedRecorder.current||(preparedRecorder.current=new VoiceRecorder());
+  const releaseTurn=useCallback(turn=>{
+    if(inputLease.current!==turn)return;
+    inputLease.current=null;
+    if(turn.recorder.releaseInput)turn.recorder.releaseInput();else turn.recorder.close();
+  },[]);
+  const closeCapture=useCallback(()=>{clearTimeout(timer.current);capture.current?.readyCue?.pause();if(capture.current)releaseTurn(capture.current);capture.current=null;},[releaseTurn]);
+  const closeRecorder=useCallback(()=>{preparedRecorder.current?.close();preparedRecorder.current=null;inputLease.current=null;},[]);
   const stop=useCallback(()=>{
     current.current.dialogue.cancel('state_changed');
-    epoch.current++;closeCapture();change('idle');current.current.stopAudio?.('local_microphone_off');
+    epoch.current++;closeCapture();closeRecorder();change('idle');current.current.stopAudio?.('local_microphone_off');
     if(mounted.current){setInputProcessing(null);setCommandResult(null);}
     return current.current.engine.stop();
-  },[]);
-  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;epoch.current += 1;closeCapture();};},[]);
+  },[closeCapture,closeRecorder]);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;epoch.current += 1;closeCapture();closeRecorder();};},[closeCapture,closeRecorder]);
   useEffect(()=>{stop();},[game,inputDevice,standby,stop]);
-  useEffect(()=>{if(!engine.active && state.current!=='arming'){epoch.current++;closeCapture();change('idle');}},[engine.active]);
+  useEffect(()=>{if(!engine.active && state.current!=='arming'){epoch.current++;closeCapture();closeRecorder();change('idle');}},[engine.active,closeCapture,closeRecorder]);
   const prepare=async()=>{
     if(engine.active){await stop();return;}
     if(state.current!=='idle')return;
@@ -59,12 +68,15 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
       const mic=await navigator.mediaDevices.getUserMedia({audio:inputDevice && inputDevice!=='default'?{deviceId:{exact:inputDevice}}:true});
       mic.getTracks().forEach(track=>track.stop());
       if(ticket!==epoch.current)return;
+      // Prepare only the suspended processing graph. No microphone stream is
+      // retained in standby, and every actual press still opens its own input.
+      recorderForTurn().prepare?.().catch(()=>{});
       await engine.activate();
       if(ticket!==epoch.current || !mounted.current)return;
       return true;
     }catch(e){
       if(ticket!==epoch.current || !mounted.current)return;
-      setError(e.message);await engine.stop();return false;
+      closeRecorder();setError(e.message);await engine.stop();return false;
     }
     finally{if(ticket===epoch.current)change('idle');}
   };
@@ -84,22 +96,45 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
   };
   useEffect(()=>{if(logsRequired && logAuto.state?.enabled){setLogsRequired(false);prepareRef.current();}},[logsRequired,logAuto.state?.enabled]);
   useEffect(()=>{if(logAuto.state && !logAuto.state.enabled && (engine.active || state.current==='arming'))stop();},[logAuto.state,engine.active,stop]);
-  const finish=async()=>{
+  const finishAudio=turn=>{
+    if(!turn.audio){
+      turn.stopRequestedAt ??= performance.now();
+      turn.audio=Promise.resolve(turn.recorder.finish({tailMs:180,maxSeconds:10})).then(audio=>{
+        turn.captureEnd=performance.now();return audio;
+      }).finally(()=>releaseTurn(turn));
+      // Position metadata can arrive after the recorder rejects. The owner
+      // awaits this same promise before sending, without an unhandled error.
+      turn.audio.catch(()=>{});
+    }
+    return turn.audio;
+  };
+  const finish=async(reason='manual')=>{
+    if(capture.current){
+      capture.current.stopRequestedAt ??= performance.now();
+      if(reason==='shortcut_release')capture.current.releasedAt ??= capture.current.stopRequestedAt;
+    }
     capture.current?.readyCue?.pause();
     if(capture.current)capture.current.readyCue=null;
-    if(state.current==='starting'){waiting.current=true;return;}
+    if(state.current==='starting'){
+      waiting.current=true;
+      if(capture.current?.inputReady)finishAudio(capture.current);
+      else {
+        epoch.current++;closeCapture();current.current.dialogue.cancel('recording_failed');
+        testing.current=false;change('idle');
+      }
+      return;
+    }
     if(state.current!=='recording')return;
     const ticket=epoch.current, turn=capture.current;
     clearTimeout(timer.current);change('sending');
     try{
-      const audio=await turn.recorder.finish({tailMs:180,maxSeconds:10});turn.recorder.close();
-      const captureEnd=performance.now();
+      const audio=await finishAudio(turn),captureEnd=turn.captureEnd;
       if(!mounted.current || ticket!==epoch.current)return;
       capture.current=null;
-      const body={owner:engine.owner,model:engine.model,audio_base64:audio};
+      const body={owner:engine.owner,model:engine.model,audio_base64:audio,delivery:captureDiagnostics(turn)};
       const result=await localSpeechRequest(apiBase,turn.test?'/test':'/utterances',
         turn.test?{...body,game}:{...body,capture_id:turn.id,speak:current.current.speak,allow_pit_commands:game==='iracing'&&current.current.pitCommands,
-          ...(turn.dialogueId?{dialogue_id:turn.dialogueId}:{}),delivery:{capture_ms:Math.max(0,Math.round(captureEnd-turn.startedAt))}});
+          ...(turn.dialogueId?{dialogue_id:turn.dialogueId}:{})});
       const responseAt=performance.now();
       if(!mounted.current || ticket!==epoch.current)return;
       if(!turn.test)current.current.dialogue.consume(turn.id);
@@ -115,16 +150,18 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
       if(!turn.test)setCommandResult(result.command_result||null);
       setError(result.warning || '');
     }catch(e){if(ticket===epoch.current && mounted.current){if(turn.dialogueId)current.current.dialogue.cancel('recording_failed');setError(e.message);}}
-    finally{turn.recorder.close();if(ticket===epoch.current){testing.current=false;change('idle');}}
+    finally{releaseTurn(turn);if(ticket===epoch.current){testing.current=false;change('idle');}}
   };
   const latestFinish=useRef(finish);latestFinish.current=finish;
-  const start=async(test=false)=>{
+  const start=async(test=false,shortcut=null)=>{
     if(!engine.active || state.current!=='idle')return;
     if(!logAuto.state?.enabled){setLogsRequired(true);await stop();return;}
     if(current.current.cloudBusy){setError('Google 질문이 끝난 뒤 사용하세요.');return;}
     const ticket=++epoch.current;
     waiting.current=false;change('starting');setError('');current.current.stopAudio?.('local_question');
-    const recorder=new VoiceRecorder();const turn={recorder,test};capture.current=turn;testing.current=test;
+    const recorder=recorderForTurn();const turn={recorder,test,pressedAt:performance.now(),
+      source:shortcut?.source,shortcut};capture.current=turn;testing.current=test;
+    inputLease.current=turn;
     timer.current=setTimeout(()=>{
       if(state.current==='starting') {
         epoch.current += 1;closeCapture();current.current.dialogue.cancel('recording_failed');change('idle');
@@ -132,31 +169,41 @@ export default function useLocalRadio({apiBase,game,standby,inputDevice,status,c
       } else latestFinish.current();
     },9500);
     try{
-      if(test)await current.current.dialogue.cancel('state_changed');
-      else turn.dialogueId=await current.current.dialogue.reserve();
-      if(ticket!==epoch.current){recorder.close();return;}
+      // Reserve the server dialogue in parallel. Its response must never be
+      // a prerequisite for the first captured input or the readiness cue.
+      const reservation=test?current.current.dialogue.cancel('state_changed'):current.current.dialogue.reserve();
+      const reserved=Promise.resolve(reservation);
+      reserved.catch(()=>{});
+      turn.openStartedAt=performance.now();
       const input=await recorder.open(inputDevice,current.current.echoCancellation?'standard':'echo_off');
-      if(ticket!==epoch.current){recorder.close();return;}
+      turn.openedAt=performance.now();turn.processing=input?.processing;
+      if(ticket!==epoch.current){releaseTurn(turn);return;}
       setInputProcessing(input?.processing||null);
       // PTT already reserved the dialogue; capture sound while attaching the
       // position snapshot so a slow metadata request cannot discard speech.
-      await recorder.start();turn.startedAt=performance.now();
-      if(ticket!==epoch.current){recorder.close();return;}
+      await recorder.start();turn.startedAt=performance.now();turn.inputReady=true;
+      turn.inputState=recorder.inputState?.();
+      if(ticket!==epoch.current){releaseTurn(turn);return;}
       if(!waiting.current)turn.readyCue=current.current.onReady?.(()=>ticket===epoch.current && capture.current===turn
         && current.current.engine.active && !waiting.current && ['starting','recording'].includes(state.current));
+      turn.readyCue?.addEventListener?.('playing',()=>{turn.cuePlayingAt ??= performance.now();},{once:true});
+      turn.dialogueId=await reserved;
+      if(ticket!==epoch.current){releaseTurn(turn);return;}
       if(!test){
         const response=await fetch(apiBase+'/api/live-coach/captures',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
         const value=await response.json();if(!response.ok)throw Error(value.detail);
         turn.id=value.capture_id;
-        if(ticket!==epoch.current){recorder.close();return;}
+        if(ticket!==epoch.current){releaseTurn(turn);return;}
         turn.dialogueId=await current.current.dialogue.begin(turn.id);
       }
-      if(ticket!==epoch.current){recorder.close();return;}
+      turn.contextReadyAt=performance.now();
+      if(ticket!==epoch.current){releaseTurn(turn);return;}
       change('recording');
       if(waiting.current)await latestFinish.current();
-    }catch(e){recorder.close();if(ticket===epoch.current){if(turn.dialogueId)current.current.dialogue.cancel('recording_failed');setError(e.message);change('idle');}}
+    }catch(e){releaseTurn(turn);if(ticket===epoch.current){clearTimeout(timer.current);capture.current=null;testing.current=false;current.current.dialogue.cancel('recording_failed');setError(e.message);change('idle');}}
   };
-  const shortcut=useSpeechShortcut(apiBase,'local',engine.active && !standby,()=>start(false),()=>finish(),setError);
+  const shortcut=useSpeechShortcut(apiBase,'local',engine.active && !standby,event=>start(false,event),
+    event=>finish(event?.release===true?'shortcut_release':'shortcut_cancel'),setError);
   return {logAuto,logsRequired,dismissLogsRequired:()=>setLogsRequired(false),engine,enabled:engine.active,phase,busy:phase!=='idle',testing:testing.current,error,testResult,speak,setSpeak,prepare,stop,
     settingsOpen,setSettingsOpen,headerBusy,toggleFromHeader,
     dialogue:dialogue.pending,dialogueNotice:dialogue.notice,cancelDialogue:()=>dialogue.cancel('cancelled'),
