@@ -27,14 +27,14 @@ class LmuParserCacheTests(unittest.TestCase):
         error={'status':'ERROR','error':'GPS Time is not continuous'}
         original={'status':'READY','valid_laps':3}
         with index._connect() as db:
-            for sig,payload in ((duck,error),(ibt,original)):
-                db.execute('INSERT INTO files VALUES (?,?,?,?,?)',(*sig,5,json.dumps(payload)))
+            for sig,version,payload in ((duck,5,error),(ibt,index.VERSION,original)):
+                db.execute('INSERT INTO files VALUES (?,?,?,?,?)',(*sig,version,json.dumps(payload)))
         self.assertIsNone(index.get(duck))
         self.assertEqual(index.get(ibt),original)
         index.put(duck,original)
         self.assertEqual(FileMetadataIndex(index.path).get(duck),original)
         with closing(sqlite3.connect(index.path)) as db:
-            self.assertEqual(db.execute('SELECT version FROM files WHERE path=?',(ibt[0],)).fetchone()[0],5)
+            self.assertEqual(db.execute('SELECT version FROM files WHERE path=?',(ibt[0],)).fetchone()[0],index.VERSION)
 
     def reference_case(self, read_error=False):
         current=self.root/'current.duckdb'

@@ -63,7 +63,7 @@ REQUIRED_FIELDS = {
     'VehicleScoringInfoV01': {
         'signed': ('mID mTotalLaps mSector mFinishStatus mNumPitstops mNumPenalties mControl '
                    'mLapsBehindNext mLapsBehindLeader'),
-        'unsigned': 'mPlace mPitState mFlag mCountLapFlag',
+        'unsigned': 'mPlace mPitState mFlag mCountLapFlag mIndividualPhase',
         'float': ('mLapDist mPathLateral mTrackEdge mBestLapTime mLastLapTime mTimeBehindNext '
                   'mTimeBehindLeader mLapStartET mPitLapDist'),
         'bool': 'mIsPlayer mInPits mUnderYellow mInGarageStall',

@@ -21,6 +21,14 @@ BUILD_DIR = Path(__file__).resolve().parents[1] / "logs" / "lmu-native"
 BUNDLED_DIR = Path(__file__).with_name("lmu_bridges")
 HEADERS = ("SharedMemoryInterface.hpp", "InternalsPlugin.hpp", "PluginObjects.hpp")
 BRIDGE_SOURCE = Path(__file__).with_name("lmu_native_bridge.cpp")
+# Preserve the exact released pair for its reviewed SDK when no current-source
+# artifact exists. It must never substitute for a different SDK identity.
+_RETAINED_BUNDLES = {
+    'bridge-eefedd7699bbaec172143d20': (
+        'e8769bedabbcafe1666c47d71352a8e6391d443e0160eb9b55bbd4ba974a0b3b',
+        '750ab8aec671a2b4da0418dc44161cefb273f413d5c41bf1e14dc420c9162893',
+        '72e9565a50bc5ae1dba13827c3f37b6d900e97acc6d7649cbffdc79ed95838c2'),
+}
 
 
 class LmuLiveUnavailable(RuntimeError):
@@ -103,6 +111,30 @@ def bridge_source_bytes():
     return BRIDGE_SOURCE.read_bytes().replace(b'\r\n', b'\n')
 
 
+def _retained_bundle_matches(artifact, manifest, dll_hash):
+    expected = _RETAINED_BUNDLES.get(artifact.name)
+    return (expected is not None and
+            expected == (manifest.get('header_fingerprint'), manifest.get('source_sha256'), dll_hash) and
+            manifest.get('dll_sha256') == dll_hash and manifest.get('bridge_version') == 1 and
+            manifest.get('runtime') == 'STATIC_MSVC')
+
+
+def _retained_bundle(sdk_dir):
+    fingerprint = header_fingerprint(sdk_dir)
+    for name, reviewed in _RETAINED_BUNDLES.items():
+        if reviewed[0] != fingerprint:
+            continue
+        artifact = BUNDLED_DIR / name
+        try:
+            manifest = json.loads((artifact / 'manifest.json').read_text(encoding='utf-8'))
+            dll_hash = hashlib.sha256((artifact / 'lmu_native_bridge.dll').read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            continue
+        if isinstance(manifest, dict) and _retained_bundle_matches(artifact, manifest, dll_hash):
+            return artifact
+    return None
+
+
 def validate_bundled_bridges(folder=None):
     """Check redistributable artifacts without loading native code or reading game data."""
     folder = Path(folder) if folder is not None else BUNDLED_DIR
@@ -116,11 +148,12 @@ def validate_bundled_bridges(folder=None):
             dll = (artifact / 'lmu_native_bridge.dll').read_bytes()
             fingerprint = manifest['header_fingerprint']
             identity = hashlib.sha256(bridge_source_bytes() + fingerprint.encode('ascii')).hexdigest()[:24]
+            current = (artifact.name == 'bridge-' + identity and manifest.get('source_sha256') == source_hash)
+            retained = _retained_bundle_matches(artifact, manifest, hashlib.sha256(dll).hexdigest())
             pe = struct.unpack_from('<I', dll, 0x3c)[0]
             valid = (isinstance(fingerprint, str) and len(fingerprint) == 64 and
                      all(c in '0123456789abcdef' for c in fingerprint) and
-                     artifact.name == 'bridge-' + identity and manifest.get('bridge_version') == 1 and
-                     manifest.get('source_sha256') == source_hash and
+                     (current or retained) and manifest.get("bridge_version") == 1 and
                      manifest.get('dll_sha256') == hashlib.sha256(dll).hexdigest() and
                      manifest.get('runtime') == 'STATIC_MSVC' and
                      dll[:2] == b'MZ' and dll[pe:pe + 4] == b'PE\0\0' and
@@ -138,6 +171,12 @@ def build_native_bridge(sdk_dir=None, build_dir=None):
     _platform_check()
     source = SharedMemorySource(sdk_dir=sdk_dir, build_dir=build_dir)
     sdk_dir, build_dir = source.sdk_dir, source.build_dir
+    # An explicit compiler request builds current source; runtime rollback is
+    # not permission to silently export the old reader as a new artifact.
+    current = build_artifact_dir(sdk_dir)
+    if source._build_dir_override is None and build_dir.name != current.name:
+        source = SharedMemorySource(sdk_dir=sdk_dir, build_dir=current)
+        build_dir = current
     fingerprint = header_fingerprint(sdk_dir)
     if source._build_dir_override is None and (build_dir / 'manifest.json').is_file():
         # A verified immutable artifact can already be mapped by another app.
@@ -222,7 +261,8 @@ class SharedMemorySource:
             bundled = BUNDLED_DIR / local.name
             self._artifact_dir = (downloaded if (downloaded / 'manifest.json').is_file() else
                                   local if (local / 'manifest.json').is_file() else
-                                  bundled if (bundled / 'manifest.json').is_file() else local)
+                                  bundled if (bundled / 'manifest.json').is_file() else
+                                  _retained_bundle(self.sdk_dir) or local)
         return self._artifact_dir
 
     def configuration(self):
@@ -239,8 +279,11 @@ class SharedMemorySource:
             raise _unavailable("NATIVE_NOT_BUILT") from exc
         if not isinstance(manifest, dict):
             raise _unavailable("ABI_MISMATCH")
+        current_source = manifest.get('source_sha256') == hashlib.sha256(bridge_source_bytes()).hexdigest()
+        retained = (self._build_dir_override is None and self.build_dir.parent == BUNDLED_DIR and
+                    _retained_bundle_matches(self.build_dir, manifest, dll_hash))
         if (manifest.get("header_fingerprint") != fingerprint or
-            manifest.get("source_sha256") != hashlib.sha256(bridge_source_bytes()).hexdigest() or
+            not (current_source or retained) or
             manifest.get("dll_sha256") != dll_hash):
             raise _unavailable("ABI_MISMATCH")
         if self._dll is None:

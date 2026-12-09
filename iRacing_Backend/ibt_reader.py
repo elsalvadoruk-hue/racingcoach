@@ -35,6 +35,20 @@ _BARE_QUESTION_MARK_VALUE = re.compile(
 )
 
 
+def decode_iracing_session_bytes(raw: bytes) -> str:
+    """Read 2027 S1 UTF-8 and legacy Windows-1252 session YAML.
+
+    Strip only terminal padding. Strict decoding avoids corrupting non-ASCII
+    driver names; the legacy fallback matches pyirsdk's undefined-byte repair.
+    Variable headers and telemetry sample bytes use their existing formats.
+    """
+    raw = raw.rstrip(b'\x00')
+    try:
+        return raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return raw.translate(bytes.maketrans(b'\x81\x8d\x8f\x90\x9d', b'     ')).decode('cp1252')
+
+
 def sanitize_iracing_session_yaml(text: str) -> tuple[str, int]:
     """Quote leading ``?`` placeholder scalar values emitted by iRacing.
 
@@ -104,7 +118,7 @@ class IBTReader:
 
             handle.seek(session_offset)
             session_bytes = handle.read(session_len)
-            session_text = session_bytes.decode("latin-1", errors="replace")
+            session_text = decode_iracing_session_bytes(session_bytes)
             parse_text, repaired_scalar_count = sanitize_iracing_session_yaml(session_text)
             try:
                 session_info = yaml.load(parse_text, Loader=_YAML_LOADER) or {}

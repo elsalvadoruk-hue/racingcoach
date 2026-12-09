@@ -24,11 +24,11 @@
 
 화면과 자세한 사용법은 **[사용 매뉴얼](https://elsalvadoruk-hue.github.io/racingcoach/)**에서 확인하세요. 버전별 변경 내용은 **[Releases](https://github.com/elsalvadoruk-hue/racingcoach/releases)**와 **[패치노트](<패치 노트.txt>)**에 모았습니다.
 
-**2.7.2 업데이트(2026-12-08):** 음성 인식 키를 누른 뒤 마이크 시작 앞에서 기다리던 대화 예약을 분리하고, 녹음 처리기를 반복 입력에 재사용합니다. 짧은 휠 입력·준비 중 해제·늦은 응답 보호, 포메이션 후속 안내, 안전 무전 우선권과 기록 조회도 보완했습니다. 새 음성은 없습니다. 기존 사용자는 설정 → 업데이트에서 받은 뒤 재시작해 적용하세요. 실제 장치 반응과 경기 수신 연속성은 계속 확인하며 [적용 범위와 검수 한계](manual/radio-timing-recovery.md)를 함께 남깁니다.
+**2.7.3 업데이트(2026-12-09):** iRacing 2027 시즌 1의 UTF-8 주행 파일·확장 차량 배열·날씨 표시와 LMU 1.5의 클래스별 출발 호환성을 보완했습니다. 검증된 이전 LMU 연결 파일도 유지합니다. 기존 기록·설정·음원·인식 모델은 보존하며 새 음성은 없습니다. 기존 사용자는 설정 → 업데이트에서 받은 뒤 재시작해 적용하세요. 최초 수신 지연 원인과 실제 긴 경기의 연속성은 계속 추적합니다.
 
 ## 설치와 첫 실행
 
-**[처음 설치용 ZIP 바로 받기 (2.7.2)](https://github.com/elsalvadoruk-hue/racingcoach/releases/download/v2.7.2/racingcoach-setup-2.7.2.zip)**
+**[처음 설치용 ZIP 바로 받기 (2.7.3)](https://github.com/elsalvadoruk-hue/racingcoach/releases/download/v2.7.3/racingcoach-setup-2.7.3.zip)**
 
 1. 처음 설치용 ZIP을 받아 **새 폴더에 압축을 모두 풉니다.**
 2. **설치.bat → 실행.bat** 순서로 실행합니다. 최초 패키지 설치에는 인터넷이 필요합니다.

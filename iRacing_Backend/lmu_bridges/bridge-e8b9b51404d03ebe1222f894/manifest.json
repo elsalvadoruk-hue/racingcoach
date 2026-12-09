@@ -1,0 +1,7 @@
+{
+  "bridge_version": 1,
+  "header_fingerprint": "3ebcde098c35f8a691d5a8b4205e3fb731a01560cad1a0151c18cbff704ab008",
+  "source_sha256": "34540f87dbc4b2d4a5ea6119401b6bda3792720e0c7e2ff0a4febf6dbe74a225",
+  "dll_sha256": "33b14a2068f9af02b3a0de4b6d2620e953b342072e2c0673832a661d28d68319",
+  "runtime": "STATIC_MSVC"
+}

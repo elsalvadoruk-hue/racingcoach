@@ -381,6 +381,7 @@ std::string snapshot(Source* s, bool tu, bool su) {
     NUM("vehicle_count",aligned,si.mNumVehicles);
     NUM("control_code",v,static_cast<int>(v->mControl));
     NUM("primary_flag",v,static_cast<unsigned>(v->mFlag));
+    NUM("individual_phase",v,static_cast<unsigned>(v->mIndividualPhase));
     NUM("yellow_flag_state",aligned,static_cast<int>(si.mYellowFlagState));
     // mFlag only reports green/blue. Local yellows are the independent SDK
     // sector array; keep its source order instead of inventing a track mapping.

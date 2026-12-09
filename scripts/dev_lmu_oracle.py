@@ -27,6 +27,7 @@ from lmu_shared_memory import LmuLiveUnavailable, resolve_sdk_dir
 from test_lmu_python_reader import FrameBuilder, base_frame
 
 BRIDGE=ROOT/'iRacing_Backend/lmu_native_bridge.cpp'
+RELEASED_BRIDGE_REF = 'v2.7.2:iRacing_Backend/lmu_native_bridge.cpp'
 SEEDS=tuple(2026102200+i for i in range(20))
 ADAPTER_COMPARISON = {
     'relative_tolerance': 1e-12, 'absolute_tolerance': 0,
@@ -62,7 +63,12 @@ def difference(a,b,path=(),*,adapter=False):
 
 def python_result(processor,raw):
     try:
-        return {'snapshot':processor.process_frame(raw)}
+        snapshot = processor.process_frame(raw)
+        # Historical parity covers the released schema. The added player
+        # phase is verified separately against synthetic installed-SDK bytes
+        # and the current native bridge, rather than inferred by this oracle.
+        snapshot.pop('individual_phase', None)
+        return {'snapshot': snapshot}
     except LmuLiveUnavailable as exc:
         return {'error':exc.code}
     except (UnicodeError,ValueError):
@@ -107,13 +113,14 @@ class AdapterParity:
         return mismatch
 
 
+def released_bridge_source():
+    # Pin the independent reference to the release, even while a candidate
+    # bridge is being edited or after main advances to another release.
+    return subprocess.check_output(['git', 'show', RELEASED_BRIDGE_REF], cwd=ROOT).replace(b'\r\n', b'\n')
+
+
 def bridge_include():
-    # The branch must still use exactly the released main bridge as its oracle.
-    main_source=subprocess.check_output(['git','show','main:iRacing_Backend/lmu_native_bridge.cpp'],cwd=ROOT)
-    current=BRIDGE.read_bytes()
-    if main_source.replace(b'\r\n',b'\n')!=current.replace(b'\r\n',b'\n'):
-        raise RuntimeError('working oracle differs from main')
-    return '#define LMU_HEADER_FINGERPRINT "offline-oracle"\n#include "'+BRIDGE.as_posix()+'"\n'
+    return '#define LMU_HEADER_FINGERPRINT "offline-oracle"\n' + released_bridge_source().decode('utf-8') + '\n'
 
 
 def fixture_code():
@@ -385,7 +392,8 @@ def main():
                           'adapter_difference_count':result['capture']['adapter_difference_count'],'report':str(path)}))
         return 0 if result['passed'] else 1
     result={'fixture':run_fixture(sdk,adapters=args.adapter),'header_fingerprint':layout.fingerprint,
-            'oracle_sha256':hashlib.sha256(BRIDGE.read_bytes().replace(b'\r\n',b'\n')).hexdigest()}
+            'oracle_ref': RELEASED_BRIDGE_REF,
+            'oracle_sha256':hashlib.sha256(released_bridge_source()).hexdigest()}
     if not result['fixture']['differences']:
         with tempfile.TemporaryDirectory(prefix='lmu-oracle-') as temp:
             exe=build_stream_oracle(temp,sdk)

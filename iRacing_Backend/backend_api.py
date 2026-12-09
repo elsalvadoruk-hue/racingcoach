@@ -123,6 +123,7 @@ from ibt_reader import (
     IBT_FILE_WAIT_MESSAGE,
     TelemetryFileBusy,
     _BARE_QUESTION_MARK_VALUE,
+    decode_iracing_session_bytes,
     sanitize_iracing_session_yaml,
     IBTReader,
 )
@@ -303,7 +304,7 @@ try:
     MEMORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 except OSError as exc:
     logger.warning("Could not create the data folder: %s", exc)
-APP_VERSION = "2.7.2"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
+APP_VERSION = "2.7.3"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
 
 
 def _configured_external_reference_dir() -> Path:
@@ -1162,7 +1163,7 @@ def quick_file_visibility(path: Path, *, cache: bool = True) -> dict[str, Any]:
             if dimensions[0] <= 0 or dimensions[2] <= 0 or length <= 0 or length > 8 * 1024 * 1024 or offset < 0 or offset + length > reader.file_size:
                 raise IBTFormatError("IBT session header contains invalid dimensions")
             handle.seek(offset)
-            session_text = handle.read(length).decode("latin-1", errors="replace")
+            session_text = decode_iracing_session_bytes(handle.read(length))
         safe_text, _ = sanitize_iracing_session_yaml(session_text)
         try:
             session_info = yaml.load(safe_text, Loader=_YAML_LOADER) or {}

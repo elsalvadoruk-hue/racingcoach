@@ -11,7 +11,7 @@ import numpy as np
 class FileMetadataIndex:
     """Signature-keyed metadata, separate from personal learning records."""
 
-    VERSION = 5  # 5: iRacing laps are invalid on incidents, not on brief off-track samples (2026-10-21).
+    VERSION = 6  # Recheck iRacing metadata decoded before the 2027 S1 UTF-8 change.
     LMU_VERSION = 6  # Native GPS validation now preserves only the verified continuous prefix.
 
     def __init__(self, path):

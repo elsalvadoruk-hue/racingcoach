@@ -110,6 +110,18 @@ def parse_panel(words):
     spacing = statistics.median(b['cx'] - a['cx'] for a, b in zip(row, row[1:]))
     centers = [t['cx'] + (spacing * .15 if any(s['t'].lower() in ('am', 'pm') for s in tokens) else 0) for t in row]
     below = [t for t in tokens if t['cy'] > row[0]['cy'] + row[0]['h'] * .6 and t not in row]
+    # 2027 S1 adds current track conditions. They cannot substitute for a
+    # missing forecast, even when their temperatures fall under its columns.
+    # Group words across the line so split OCR labels ("Track", "Temp") work.
+    current_y = []
+    for anchor in below:
+        line = sorted((t for t in below if abs(t['cy'] - anchor['cy']) < .6 * max(t['h'], anchor['h'])),
+                      key=lambda t: t['x'])
+        label = re.sub(r'[^a-z]', '', ''.join(t['t'].lower() for t in line))
+        if any(key in label for key in ('tracktemp', 'trackrubber', 'trackwetness', 'currentconditions')):
+            current_y.append(min(t['y'] for t in line))
+    if current_y:
+        below = [t for t in below if t['cy'] < min(current_y)]
     columns, used = [], list(row)
     for index, center in enumerate(centers):
         mine = _reading_order([t for t in below if abs(t['cx'] - center) < spacing * .55

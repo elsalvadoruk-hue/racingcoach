@@ -35,7 +35,7 @@ SCORING_KEYS = (
     'scoring_et', 'scoring_lap_start_et', 'total_laps', 'last_lap_time', 'best_lap_time',
     'outstanding_penalties', 'lap_distance_m', 'track_length_m', 'session_type_code', 'session_phase',
     'session_remaining_s', 'session_end_et', 'session_max_laps', 'overall_position', 'class_position',
-    'class_vehicle_count', 'vehicle_count', 'control_code', 'primary_flag', 'yellow_flag_state',
+    'class_vehicle_count', 'vehicle_count', 'control_code', 'primary_flag', 'individual_phase', 'yellow_flag_state',
     'sector_flags', 'sector', 'pit_state', 'finish_status', 'under_yellow', 'in_garage_stall',
     'rain_ratio', 'track_wetness_ratio', 'ambient_temp_c', 'track_temp_c', 'count_lap_flag', 'in_pits',
     'scoring_cars', 'start_light', 'start_red_lights', 'class_id', 'pit_box_lap_distance_m')              # cars further away cannot overlap; their staleness is irrelevant
@@ -46,6 +46,21 @@ def session_type(code):
         if isinstance(code, int) and low <= code <= high:
             return name
     return None
+
+
+def player_session_phase(snapshot):
+    """A global green cannot end the player's explicit race formation.
+
+    LMU 1.5 starts classes separately. Only the documented formation/countdown
+    values override global green. Special individual values 9..11 do not share
+    the global phase meaning; keep them as diagnostics without guessing.
+    Global caution, red, finish and pause remain authoritative.
+    """
+    phase = snapshot.get('session_phase')
+    individual = snapshot.get('individual_phase')
+    if phase == 5 and session_type(snapshot.get('session_type_code')) == 'Race' and individual in (3, 4):
+        return individual
+    return phase
 
 
 def slug(text):
@@ -377,7 +392,7 @@ class LmuIrsdk:
         return self.sessions[key]
 
     def _flags(self, s):
-        phase, flags = s.get('session_phase'), 0
+        phase, flags = player_session_phase(s), 0
         if phase == 5 and s.get('primary_flag') == 0:
             flags |= 0x4
         if s.get('primary_flag') == 6:
@@ -404,7 +419,7 @@ class LmuIrsdk:
         return flags
 
     def _state(self, s):
-        phase = s.get('session_phase')
+        phase = player_session_phase(s)
         if phase == 8:
             self.state = 5 if s.get('finish_status') == 0 else 6
         elif phase in PHASE_STATE:

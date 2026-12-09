@@ -67,7 +67,7 @@ def read_pacing(sdk, names, player_idx):
     for target, source in (('player_pace_line', 'CarIdxPaceLine'), ('player_pace_row', 'CarIdxPaceRow'),
                            ('player_pace_flags', 'CarIdxPaceFlags')):
         value = None
-        if type(player_idx) is int and 0 <= player_idx < 64 and source in names:
+        if type(player_idx) is int and player_idx >= 0 and source in names:
             values = sdk[source]
             if isinstance(values, (list, tuple)) and player_idx < len(values):
                 value = integer(values[player_idx])

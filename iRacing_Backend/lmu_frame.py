@@ -159,6 +159,7 @@ def normalise(raw):
         ('session_type_code', 0, 13), ('session_phase', 0, 9), ('session_max_laps', 1, 2147483646),
         ('overall_position', 1, 255), ('class_position', 1, 104), ('class_vehicle_count', 1, 104),
         ('vehicle_count', 0, 104), ('control_code', -1, 3), ('primary_flag', 0, 6),
+        ('individual_phase', 0, 11),
         ('yellow_flag_state', -1, 7), ('pit_state', 0, 4), ('finish_status', 0, 3),
         ('outstanding_penalties', 0, 32767),
     ):

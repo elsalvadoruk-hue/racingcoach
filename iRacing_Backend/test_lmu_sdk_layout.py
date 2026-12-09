@@ -142,12 +142,17 @@ struct Root { Part p[CAP]; };
         result = layout.load_layout(folder)
         # These historical ABI numbers apply only to the reviewed SDK version;
         # a later supported SDK is allowed to change data structure layout.
-        if result.fingerprint=='e8769bedabbcafe1666c47d71352a8e6391d443e0160eb9b55bbd4ba974a0b3b':
+        if result.fingerprint in {
+            'e8769bedabbcafe1666c47d71352a8e6391d443e0160eb9b55bbd4ba974a0b3b',
+            '3ebcde098c35f8a691d5a8b4205e3fb731a01560cad1a0151c18cbff704ab008',
+        }:
             self.assertEqual(result.root.size, 324824)
             self.assertEqual(result.types['TelemInfoV01'].size, 1888)
             self.assertEqual(result.find('data.telemetry').offset, 128464)
             self.assertEqual(result.types['TelemInfoV01'].find('mLapInvalidated').offset, 745)
             self.assertEqual(result.types['VehicleScoringInfoV01'].find('mCountLapFlag').offset, 506)
+            field = result.types['VehicleScoringInfoV01'].find('mIndividualPhase')
+            self.assertEqual((field.offset, field.size, field.kind), (459, 1, 'integer'))
         self.assertIs(result, layout.load_layout(folder))
         # Check every required field's kind, including scalar signedness.
         types = dict(result.types)

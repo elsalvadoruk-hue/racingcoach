@@ -417,6 +417,7 @@ class FrameProcessor:
         out['vehicle_count']=_number(si.mNumVehicles) if aligned else None
         out['control_code']=_number(v.mControl) if v else None
         out['primary_flag']=_number(v.mFlag) if v else None
+        out['individual_phase']=_number(v.mIndividualPhase) if v else None
         out['yellow_flag_state']=_number(si.mYellowFlagState) if aligned else None
         out['sector']=_number(v.mSector) if v  and  v.mSector>=0  and  v.mSector<=2 else None
         out['pit_state']=_number(v.mPitState) if v else None

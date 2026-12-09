@@ -23,12 +23,13 @@ HEADER_SIZE = 112
 MAX_SESSION_BYTES = 4 * 1024 * 1024
 SCAN_LIMIT = 1000
 RESCAN_S = 30 * 60
+CACHE_VERSION = 2  # Recheck headers rejected by the pre-2027 S1 session decoder.
 
 
 def read_ibt_setup(path):
     """(car_path, {wheel: cold kPa}) from an .ibt file's session information, or None."""
     import yaml
-    from ibt_reader import _YAML_LOADER, sanitize_iracing_session_yaml
+    from ibt_reader import _YAML_LOADER, decode_iracing_session_bytes, sanitize_iracing_session_yaml
     from setup_capabilities import session_setup_values
     with open(path, 'rb') as handle:
         header = handle.read(HEADER_SIZE)
@@ -38,7 +39,7 @@ def read_ibt_setup(path):
         if not 0 < session_len <= MAX_SESSION_BYTES or session_offset <= 0:
             return None
         handle.seek(session_offset)
-        text = handle.read(session_len).decode('latin-1', errors='replace')
+        text = decode_iracing_session_bytes(handle.read(session_len))
     info = yaml.load(sanitize_iracing_session_yaml(text)[0], Loader=_YAML_LOADER) or {}
     drivers = info.get('DriverInfo') or {}
     driver = next((d for d in drivers.get('Drivers') or [] if d.get('CarIdx') == drivers.get('DriverCarIdx')), {})
@@ -113,7 +114,7 @@ class PressureFloors:
         if self.files is None:
             try:
                 data = json.loads(self.cache_path.read_text(encoding='utf-8'))
-                self.files = data.get('files', {}) if data.get('version') == 1 else {}
+                self.files = data.get('files', {}) if data.get('version') == CACHE_VERSION else {}
             except (OSError, ValueError, AttributeError):
                 self.files = {}
 
@@ -151,7 +152,7 @@ class PressureFloors:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.cache_path.with_suffix('.tmp')
             try:
-                temporary.write_text(json.dumps({'version': 1, 'files': found}), encoding='utf-8')
+                temporary.write_text(json.dumps({'version': CACHE_VERSION, 'files': found}), encoding='utf-8')
                 os.replace(temporary, self.cache_path)
             except OSError:
                 pass
