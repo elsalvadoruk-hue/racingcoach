@@ -9,6 +9,7 @@ import math
 import re
 
 import radio_phrases
+from race_engineer import rival_gap_current, rival_closing
 
 
 def number(value):
@@ -24,7 +25,7 @@ def gap_sentences(view, sides):
     for side in sides:
         car = view.get(side)
         gap = number(car.get('gap_estimate_s')) if car else None
-        if gap is None or car.get('on_pit_road'):
+        if gap is None or not rival_gap_current(car) or car.get('on_pit_road') is not False:
             continue
         if .1 <= gap < 9.95:
             found.append(sentence(f'brief_gap_{side}', gap=gap))
@@ -37,12 +38,12 @@ def catch_sentences(view):
     """How the gap to the car ahead is moving and what closing it would take."""
     car = view.get('ahead')
     gap = number(car.get('gap_estimate_s')) if car else None
-    if gap is None or gap > 180 or car.get('on_pit_road'):
+    if gap is None or gap > 180 or not rival_gap_current(car) or car.get('on_pit_road') is not False:
         return []
     found = gap_sentences(view, ['ahead'])
     change, line = number(car.get('gap_change_s_per_lap')), number(car.get('gap_at_line_s'))
     remaining = number(view.get('remaining_laps'))
-    if car.get('gap_trend') == 'closing' and change is not None and change < 0 and line is not None:
+    if rival_closing(car) and change is not None and change < 0 and line is not None:
         found.append(sentence('catch_rate', loss=-change))
         if math.ceil(line / -change) <= 30:
             found.append(sentence('catch_in', laps=math.ceil(line / -change)))

@@ -4,6 +4,7 @@ import math
 import re
 from typing import Any, Optional
 import numpy as np
+from setup_units import setup_observation, setup_value, VERSION as SETUP_UNITS_VERSION
 
 
 PERSONALIZATION_SETTING_META: dict[str, dict[str, Any]] = {
@@ -40,21 +41,6 @@ def canonical_setup_changes(full_setup_diff: dict[str, Any]) -> list[dict[str, A
     Kept independent of application startup so schema migration can backfill
     old A/B records without opening other stores.
     """
-    def numeric(value: Any) -> Optional[float]:
-        if value is None or isinstance(value, bool):
-            return None
-        if isinstance(value, (int, float)):
-            number = float(value)
-            return number if math.isfinite(number) else None
-        match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value).replace(",", ""))
-        if not match:
-            return None
-        try:
-            number = float(match.group(0))
-            return number if math.isfinite(number) else None
-        except ValueError:
-            return None
-
     output: list[dict[str, Any]] = []
     for setting, meta in PERSONALIZATION_SETTING_META.items():
         hints = tuple(str(value).casefold() for value in meta.get("hints") or ())
@@ -64,8 +50,8 @@ def canonical_setup_changes(full_setup_diff: dict[str, Any]) -> list[dict[str, A
             key = str(raw_key or "").casefold()
             if not any(hint in key for hint in hints) or not isinstance(change, dict):
                 continue
-            left = numeric(change.get("baseline"))
-            right = numeric(change.get("candidate"))
+            left = setup_value(setting, change.get("baseline"))
+            right = setup_value(setting, change.get("candidate"))
             if left is None or right is None or abs(right - left) <= 1e-9:
                 continue
             matches.append((left, right))
@@ -86,6 +72,9 @@ def canonical_setup_changes(full_setup_diff: dict[str, Any]) -> list[dict[str, A
             "candidate_value": round(candidate_value, 4),
             "delta_value": round(candidate_value - baseline_value, 4),
             "raw_keys": raw_keys,
+            "unit_semantic_version": SETUP_UNITS_VERSION,
+            "unit_observations": [{side: setup_observation(setting, full_setup_diff[key].get(side))
+                                    for side in ('baseline', 'candidate')} for key in raw_keys],
         })
     return output
 
@@ -108,9 +97,19 @@ def setup_learning_eligibility(comparison: dict[str, Any], full_setup_diff: dict
             groups.append(str(change["setting"]))
     groups.extend(key for key in controls if key not in covered)
     unknown = [key for key in controls if key not in covered]
+    unsupported = []
+    for key, change in controls.items():
+        settings = [setting for setting, meta in PERSONALIZATION_SETTING_META.items()
+                    if any(hint in str(key).casefold() for hint in meta['hints'])]
+        if settings and any(setup_value(settings[0], change.get(side)) is None for side in ('baseline', 'candidate')):
+            unsupported.append(key)
     incomplete = [key for key, change in controls.items() if change.get("baseline") is None or change.get("candidate") is None]
     confounded = len(groups) > 1
     reasons = []
+    if unsupported:
+        reasons.append('셋업 단위를 확인할 수 없어 변경 방향과 효과를 학습하지 않습니다.')
+    if unknown:
+        reasons.append('등록된 조절 항목의 측정 가능한 변경을 확인할 수 없습니다.')
     if not groups:
         reasons.append("변경된 셋업 조정 항목을 확인할 수 없습니다.")
     if confounded:
@@ -130,7 +129,26 @@ def setup_learning_eligibility(comparison: dict[str, Any], full_setup_diff: dict
     return {"eligible": not reasons, "reasons": reasons, "confounded": confounded,
             "logical_change_count": len(groups), "control_changes": groups, "unregistered_changes": unknown,
             "incomplete_changes": incomplete,
+            "unsupported_unit_changes": unsupported,
             "policy": "MATCHED_CONDITIONS_OBJECTIVE_EFFECT_SINGLE_CONTROL"}
+
+
+def setup_event_view(event, full_setup_diff, comparison):
+    """Rederive a historical event in memory without updating its saved evidence."""
+    result = dict(event)
+    result['stored_unit_evidence'] = {key: event.get(key) for key in
+        ('direction','baseline_value','candidate_value','delta_value','unit')}
+    change = next((item for item in canonical_setup_changes(full_setup_diff)
+                   if item['setting'] == event.get('setting')), None)
+    result['learning_eligible'] = bool(change and setup_learning_eligibility(comparison, full_setup_diff)['eligible'])
+    if change is None:
+        result.update(direction=0, baseline_value=None, candidate_value=None, delta_value=None,
+                      unit_support_status='LEGACY_UNVERIFIED')
+    else:
+        result.update({key: change[key] for key in ('direction','baseline_value','candidate_value','delta_value','unit',
+                                                  'unit_semantic_version','unit_observations')})
+        result['unit_support_status'] = 'AVAILABLE'
+    return result
 
 
 def speed_class_label(value: str) -> str:

@@ -16,6 +16,7 @@ import re
 import statistics
 from pathlib import Path
 import sqlite3
+import math
 
 MIN_COLUMNS = 4
 READ_EVERY_S, SEARCH_EVERY_S = 300, 60
@@ -27,6 +28,13 @@ PERCENT = re.compile(r'(\d{1,3})%')
 SPEED_UNIT = re.compile(r'(km/h|kph|mph)', re.I)
 SPEED_JOINED = re.compile(r'(\d{1,3})(km/h|kph|mph)', re.I)
 OFFSET_WINDOW_S, OFFSET_MIN_ROWS = 90 * 60, 60
+
+
+def forecast_owner(context):
+    """Stable native source owner; time of day is deliberately not a session clock."""
+    import hashlib
+    keys = ('generation', 'track_id', 'track_config', 'session_id', 'subsession_id', 'SessionNum')
+    return hashlib.sha256(json.dumps([context.get(k) for k in keys], separators=(',', ':')).encode()).hexdigest()
 
 
 PLAUSIBLE = {'C': (-30, 60), 'F': (-20, 140)}
@@ -161,6 +169,7 @@ class Forecast:
     """One session's forecast, stitched from repeated reads, with how far it missed."""
     def __init__(self):
         self.identity, self.entries, self.misses, self.read_at = None, {}, [], None
+        self.source_time = None
 
     def update(self, identity, columns, time_of_day_s, air_now):
         if identity != self.identity:
@@ -195,7 +204,8 @@ class Forecast:
 
     def view(self):
         return {'entries': [{k: v for k, v in e.items() if k != 'checked'} for _, e in sorted(self.entries.items())],
-                'read_at_s': self.read_at, 'misses_c': list(self.misses)}
+                'read_at_s': self.read_at, 'misses_c': list(self.misses), 'owner': self.identity,
+                'source_time': self.source_time}
 
     @classmethod
     def from_view(cls, view):
@@ -250,6 +260,20 @@ class WeatherPanelReader:
         self.ocr, self.clock = ocr, clock
         self.box, self.next_at = None, 0.
         self.forecast = Forecast()
+        self.owner = None
+        self.source_time = None
+
+    def sync_owner(self, identity, source_time=None, *, require_clock=False):
+        valid_clock = type(source_time) in (int, float) and math.isfinite(source_time)
+        if (identity != self.owner or require_clock and not valid_clock
+                or valid_clock and self.source_time is not None and source_time < self.source_time):
+            self.forecast = Forecast()
+            self.forecast.identity = identity
+            self.box, self.next_at = None, 0.
+        self.owner = identity
+        self.source_time = source_time if valid_clock else None
+        self.forecast.source_time = self.source_time
+        return self.forecast
 
     def due(self):
         return self.clock() >= self.next_at
@@ -266,6 +290,7 @@ class WeatherPanelReader:
                 for t, x, y, w, h in asyncio.run(self.ocr.words(gray))]
 
     def maybe_read(self, image, identity, time_of_day_s, air_now, search_every_s=SEARCH_EVERY_S):
+        self.sync_owner(identity, self.source_time)
         import cv2
         now = self.clock()
         self.forecast.observe(time_of_day_s, air_now)

@@ -23,6 +23,7 @@ class VehicleDashLocator(BmwDashLocator):
         self.anchor=relative(self.spec['anchor'])
         self.temperature_anchor=relative(self.spec['temperature_anchor']) if self.spec.get('temperature_anchor') else None
         self.page_anchor=relative(self.spec['page_anchor']) if self.spec.get('page_anchor') else None
+        self.page_glyphs=[relative(box) for box in self.spec.get('page_glyphs',())]
         self.previous_bounds=None
 
     def _validate(self,image,H):
@@ -45,6 +46,9 @@ class VehicleDashLocator(BmwDashLocator):
         # Mercedes pages share gear/ABS headings and dashboard geometry.
         # Prove the tire page independently before using any numeric regions.
         if self.page_anchor and not match(self.page_anchor,.70)[0]:return None,'pressure_page_unverified'
+        # A broad token score can hide one missing/different page character.
+        # Verify every distinguishing glyph on the new dashboard separately.
+        if any(not match(box,.70)[0] for box in self.page_glyphs):return None,'pressure_page_unverified'
         def project(source):
             boxes={};quads={}
             for wheel,box in source.items():

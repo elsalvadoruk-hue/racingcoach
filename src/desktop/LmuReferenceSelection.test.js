@@ -150,7 +150,12 @@ test('applies another file reference with its own lap options and precise compar
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
   await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
   expect(callBody('comparison')).toMatchObject({ filename: A, reference_filename: B, target_lap: 2, reference_lap: 7, external_reference_files: [], reference_mode: 'LOCAL' });
-  expect(onApply.mock.calls[0]).toEqual([expect.objectContaining({ filename: A, reference_filename: B, reference_file_name: 'reference.duckdb', reference_laps: referenceLaps }), '2', '7', [], comparison]);
+  expect(onApply.mock.calls[0]).toEqual([expect.objectContaining({ filename: A, reference_filename: B, reference_file_name: 'reference.duckdb', reference_laps: referenceLaps }), '2', '7', [], comparison,
+    expect.objectContaining({ controller: expect.any(AbortController), current: expect.any(Function) })]);
+  const operation = onApply.mock.calls[0][5];
+  expect(operation.controller.signal).toBeInstanceOf(AbortSignal);
+  expect(operation.controller.signal.aborted).toBe(false);
+  expect(operation.current()).toBe(true);
   expect(requestJson.mock.calls.every(([path]) => path.startsWith('/api/lmu/'))).toBe(true);
 });
 

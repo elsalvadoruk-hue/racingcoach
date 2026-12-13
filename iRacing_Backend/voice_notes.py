@@ -261,6 +261,73 @@ class VoiceNoteStore:
         self.revision += 1
         return self.get(note_id)
 
+    def deliver_auto_report(self, expected, attempt, event_id, current):
+        """Guarded AUTO_REPORT-only persistence; caller holds no live/store lock.
+
+        BEGIN IMMEDIATE may block. Compare the exact issued public note after
+        that wait, check its original owner, then write just delivery metadata.
+        Commit/connection-close are blocking too: the caller MUST revalidate
+        after this method returns and compensate with rollback_auto_report if
+        that final fence fails. The attempt marker makes compensation owned.
+        This is not the delivery linearization point (the caller's fence is).
+        """
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT {self.COLUMNS},recent_json FROM voice_notes WHERE id=?', (expected['id'],)).fetchone()
+            if row is None or row['source'] != 'AUTO_REPORT':
+                return None
+            note = self.decode(row)
+            if public_note(note) != expected or note['context'].get('report_delivery') != 'PREPARED' or not current():
+                return None
+            context = json.loads(row['context_json'])
+            updated = time.time()
+            context.update(report_delivery='DELIVERED', _report_ack={'attempt':attempt, 'event_id':event_id, 'updated_at':updated})
+            raw = json.dumps(context, ensure_ascii=False, allow_nan=False)
+            changed = db.execute('UPDATE voice_notes SET context_json=?,updated_at=? '
+                'WHERE id=? AND source=? AND context_json=? AND updated_at=?',
+                (raw, updated, expected['id'], 'AUTO_REPORT', row['context_json'], row['updated_at'])).rowcount
+            if changed != 1:
+                return None
+            result = {**note, 'updated_at':updated, 'context':{**context, 'recent':note['context'].get('recent', [])}}
+        self.revision += 1
+        return result
+
+    def rollback_auto_report(self, expected, attempt):
+        """Revert only this failed attempt's delivery fields, never a newer owner.
+
+        Under the SQLite write transaction, merge the latest context. Preserve
+        all text/reply/recent and unrelated context edits. A replaced marker or
+        delivery value belongs to another writer and is left byte-for-byte.
+        If nothing else changed, restore the exact original context/timestamp;
+        otherwise keep the newer edit timestamp and remove only owned fields.
+        """
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT {self.COLUMNS},recent_json FROM voice_notes WHERE id=?', (expected['id'],)).fetchone()
+            if row is None or row['source'] != 'AUTO_REPORT':
+                return False
+            context = json.loads(row['context_json'])
+            owner = context.get('_report_ack')
+            if not isinstance(owner, dict) or owner.get('attempt') != attempt or context.get('report_delivery') != 'DELIVERED':
+                return False
+            if '_report_ack' in expected['context']:
+                context['_report_ack'] = expected['context']['_report_ack']
+            else:
+                context.pop('_report_ack', None)
+            context['report_delivery'] = expected['context']['report_delivery']
+            note = self.decode(row)
+            comparison = public_note({**note, 'updated_at':expected['updated_at'],
+                'context':{**context, 'recent':note['context'].get('recent', [])}})
+            unchanged = comparison == expected and row['updated_at'] == owner.get('updated_at')
+            updated = expected['updated_at'] if unchanged else row['updated_at']
+            changed = db.execute('UPDATE voice_notes SET context_json=?,updated_at=? '
+                'WHERE id=? AND source=? AND context_json=? AND updated_at=?',
+                (json.dumps(context, ensure_ascii=False, allow_nan=False), updated, expected['id'],
+                 'AUTO_REPORT', row['context_json'], row['updated_at'])).rowcount
+        if changed:
+            self.revision += 1
+        return changed == 1
+
     def link(self, note_id, filename, file_key, method, lap_number, distance_pct):
         with self.connect() as db:
             db.execute('INSERT OR REPLACE INTO voice_note_links VALUES (?,?,?,?,?,?)',

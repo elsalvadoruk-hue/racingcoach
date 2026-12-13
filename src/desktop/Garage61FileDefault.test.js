@@ -40,9 +40,11 @@ afterEach(() => selectGame('iracing'));
 const ready = () => waitFor(() => expect(screen.getByRole('button', { name: '선택한 랩 비교하기' })).toBeEnabled());
 async function picker({ external = ['A.csv'], game = 'iracing', trial, snapshot = {}, referenceLap = '2' } = {}) {
   selectGame(game); activateSession(currentSessionResult({ ...session('A.ibt'), provider: game, ...snapshot }));
-  render(<SourcePicker target="2" reference={referenceLap} external={external} onApply={jest.fn()}
+  const onApply = jest.fn();
+  render(<SourcePicker target="2" reference={referenceLap} external={external} onApply={onApply}
     analysisWorkspace={{ game, activeTrial: trial }} />);
   await ready();
+  return onApply;
 }
 async function changeFile(file, game = 'iracing') {
   fireEvent.change(screen.getByLabelText(`주행 파일 · ${game === 'lmu' ? 'LMU DuckDB' : 'IBT'}`), { target: { value: file } });
@@ -59,7 +61,9 @@ test('changing the primary preserves support and sends the pinned lap first', as
   fireEvent.change(list);
   expect(screen.getByLabelText('Garage61 대표 기준')).toHaveValue('A2.csv');
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
-  await waitFor(() => expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({ external_reference_files: ['A2.csv', 'A.csv', 'A3.csv'] })));
+  await waitFor(() => expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({ external_reference_files: ['A2.csv', 'A.csv', 'A3.csv'], reference_selection: 'AUTO', reference_lap: null, reference_sample_range: null }), expect.any(AbortSignal)));
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[2].aborted).toBe(false);
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[1]).not.toHaveProperty('reference_filename');
 });
 
 test('a missing primary falls back to personal instead of promoting supporting laps', async () => {
@@ -70,14 +74,20 @@ test('a missing primary falls back to personal instead of promoting supporting l
 });
 
 test('a missing primary restores an automatic personal lap even after a previous manual selection', async () => {
-  await picker({ external: ['missing.csv'], snapshot: { reference_selection: 'MANUAL', defaultReference: null }, referenceLap: '' });
+  const onApply = await picker({ external: ['missing.csv'], snapshot: { reference_selection: 'MANUAL', defaultReference: null }, referenceLap: '' });
   expect(screen.getByLabelText('기준 종류')).toHaveValue('LOCAL');
   expect(screen.getByLabelText('기준 선택 방식')).toHaveValue('AUTO');
   expect(screen.getByLabelText('비교 기준')).toHaveValue('2');
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
   await waitFor(() => expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({
-    reference_selection: 'AUTO', reference_lap: 2, external_reference_files: [],
-  })));
+    reference_selection: 'AUTO', reference_lap: null, reference_sample_range: null, external_reference_files: [],
+  }), expect.any(AbortSignal)));
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[2].aborted).toBe(false);
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[1]).not.toHaveProperty('reference_filename');
+  await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
+  expect(onApply.mock.calls[0][0]).toMatchObject({ reference_filename: 'A.ibt', resolvedSelection: { referenceFilename: 'A.ibt', referenceLap: 2 } });
+  expect(onApply.mock.calls[0][0].resolvedSelection.referenceLap).toBe(2);
+  expect(onApply.mock.calls[0][2]).toBe('2');
 });
 
 test('switching files selects compatible server recommendations and applying uses them', async () => {
@@ -88,7 +98,10 @@ test('switching files selects compatible server recommendations and applying use
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
   await waitFor(() => expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({
     filename: 'B.ibt', reference_mode: 'SINGLE', external_reference_files: ['B2.csv'],
-  })));
+    reference_selection: 'AUTO', reference_lap: null, reference_sample_range: null,
+  }), expect.any(AbortSignal)));
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[2].aborted).toBe(false);
+  expect(labRequest.mock.calls.find(([route]) => route === 'comparison')[1]).not.toHaveProperty('reference_filename');
   await changeFile('A.ibt');
   expect(screen.getByLabelText('기준 종류')).toHaveValue('GARAGE61');
   expect(selected()).toEqual(['A.csv']);

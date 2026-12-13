@@ -106,8 +106,8 @@ class WebExportLayoutTests(unittest.TestCase):
     def check(self, ref_track, ref_config, track, config):
         from reference_conditions import external_reference_compatibility
         return external_reference_compatibility(
-            {'car_name': 'McLaren 720S GT3 EVO', 'track_name': ref_track, 'track_config': ref_config},
-            {'car_name': 'McLaren 720S GT3 EVO', 'track_name': track, 'track_config': config})['compatible']
+            {'game': 'iracing', 'car_name': 'McLaren 720S GT3 EVO', 'track_name': ref_track, 'track_config': ref_config},
+            {'game': 'iracing', 'car_name': 'McLaren 720S GT3 EVO', 'track_name': track, 'track_config': config})['compatible']
 
     def test_layout_named_in_the_track_name_matches(self):
         self.assertTrue(self.check('Sebring International Raceway', '', 'Sebring International Raceway', 'International'))

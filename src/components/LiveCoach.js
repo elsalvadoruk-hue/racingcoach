@@ -29,6 +29,7 @@ import { EFFECT_LEVELS, POP_MODES } from '../radioEffect';
 import {playMicrophoneReady} from '../microphoneCue';
 import PitWall, { ENGINEERS, PIT_WALL_KEY, readPitPreferences } from './PitWall';
 import { voiceEventAllowed } from '../lib/voiceAlerts';
+import { voiceSelections } from '../lib/voiceLibrary';
 import useSpotter from '../useSpotter';
 import useTireVoice from '../useTireVoice';
 import SpotterPanel from './SpotterPanel';
@@ -95,26 +96,26 @@ export function CornerCoach({ coach, connected, controls }) {
   const lapValue = !lap ? '비교 대기' : Number.isFinite(lap.compared) && lap.compared >= 0
     ? `${lap.lap}랩 · ${lap.compared}개 구간 비교` : `${lap.lap}랩 · 비교 범위 미확인`;
   return <Card asChild><section aria-label="실시간 코너 비교" className="coach-panel">
-    <LiveHeader title="실시간 코너 비교" icon={Route} description="각 구간을 이번 실행에서 깨끗하게 통과한 내 최고 기록과 비교합니다. AI를 사용하지 않습니다." />
+    <LiveHeader title="실시간 코너 비교" icon={Route} description="각 구간을 이번 실행에서 조건이 맞는 내 통과 기록과 비교합니다. AI를 사용하지 않습니다." />
     <CardContent className="p-0">
       {!connected ? <p className="text-sm text-muted-foreground">차량 연결 대기</p>
         : !coach?.available ? <p className="text-sm text-muted-foreground">{coach?.reason || '구간 정의를 확인하고 있습니다.'}</p>
         : <>
           <div className="grid gap-3 sm:grid-cols-3">
-            <LiveMetric label="비교 기준이 있는 구간" value={`${coach.reference_corners} / ${coach.corner_count}`} note="깨끗한 통과가 한 번 있어야 비교합니다." />
+            <LiveMetric label="비교 기준이 있는 구간" value={`${coach.reference_corners} / ${coach.corner_count}`} note="비교 가능한 조건의 통과 기록이 있어야 합니다." />
             <LiveMetric label="최근 비교 랩" value={lapValue} note={lapComparisonNote(lap)} />
             <LiveMetric label="방금 지난 구간" value={lastMetric.value} note={lastMetric.note} />
           </div>
           {!!lap?.losses?.length && <ul className="mt-4 flex flex-col gap-2 text-sm text-foreground">{lap.losses.map((corner) => <li key={corner.id} className="rounded-lg border border-border p-3">{cornerLine(corner)}</li>)}</ul>}
           {lap?.best_gain && <p className="mt-3 text-sm text-success">가장 줄인 구간: {cornerLine(lap.best_gain)}</p>}
           {coach.focus && <p role="status" className="mt-3 rounded-lg border border-primary/30 bg-primary/10 p-3 text-sm text-primary">다음 통과 전 안내 예정: {coach.focus.text}</p>}
-          <p className="mt-3 text-xs leading-relaxed text-muted-foreground">구간 번호는 코너 비교 화면의 자동 구간 번호입니다. 음성은 스포터와 “일반 보고 포함”이 켜져 있을 때, 최근 3랩의 반복 손실을 우선해 문제 구간 하나를 자동으로 골라 제동 전에 알립니다. 반복 비교가 부족하면 직전 랩 손실을 사용합니다. 연료 등 조건 차이까지 분리한 원인 판정은 아닙니다. “방금 랩 어때?”, “이전 코너 뭐 잘못했어?”로 물어볼 수도 있습니다.</p>
+          <p className="mt-3 text-xs leading-relaxed text-muted-foreground">구간 번호는 코너 비교 화면의 자동 구간 번호입니다. 같은 실행·레이아웃·타이어 스틴트·노면에서 연료·온도·진입 속도가 비교 가능한 통과를 사용합니다. 뒤차만 확인된 통과는 비교에만 사용하며 설정 학습에는 사용하지 않습니다. 최근 3랩의 반복 손실을 우선해 시간 차이를 안내하지만, 타이어 마모가 같거나 특정 조작이 원인이라는 판정은 아닙니다. “방금 랩 어때?”, “이전 코너 뭐 잘못했어?”로 물어볼 수도 있습니다.</p>
         </>}
       {connected && <div className="mt-5 border-t border-border pt-4">
         <h3 className="text-sm font-semibold text-foreground">ABS · TC · 브레이크 바이어스</h3>
-        {controls?.ready ? <ul className="mt-2 flex flex-col gap-2 text-sm text-foreground">{controls.advice.map((item) => <li key={item.control} className={`rounded-lg border p-3 ${item.call ? 'border-warning/40 bg-warning/10' : 'border-border'}`}><span className="font-semibold">{CONTROL_LABELS[item.control]}</span> · {item.text}</li>)}{!controls.advice.length && <li className="text-muted-foreground">이 차량에서 설정 값을 읽지 못했습니다.</li>}</ul>
-          : <p className="mt-2 text-sm text-muted-foreground">같은 설정으로 옆 차량 없이 깨끗한 랩 3개를 달리면 추천합니다. 설정을 바꾸면 다시 세 랩을 봅니다.</p>}
-        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">제동·가속 중 조향을 반대로 준 횟수와 ABS 개입 시간으로 판단한 시험 방향입니다. 효과를 보장하지 않으며 한 번에 한 가지만 바꾸세요. “TC 어떻게 해?”처럼 물어볼 수도 있습니다.</p>
+        {controls?.ready ? <ul className="mt-2 flex flex-col gap-2 text-sm text-foreground">{controls.advice.map((item) => <li key={item.control} className={`rounded-lg border p-3 ${item.call ? 'border-warning/40 bg-warning/10' : 'border-border'}`}><span className="font-semibold">{CONTROL_LABELS[item.control]}</span> · {item.text}</li>)}{!controls.advice.length && <li className="text-muted-foreground">현재 표시할 설정 관측이 없습니다. 항목별 관측 조건을 더 확인합니다.</li>}</ul>
+          : <p className="mt-2 text-sm text-muted-foreground">같은 설정과 확인된 조건에서 적격 제동·가속 통과를 모읍니다. 한 통과의 여러 흔들림은 근거 한 번으로 세며, 오염되거나 뒤늦게 무효가 된 구간은 제외합니다.</p>}
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">통과별 반대 조향 신호와 ABS 관측 시간입니다. 설정 변경 효과를 뜻하지 않으며, 조건에 맞는 근거와 준비 음원이 없으면 음성 안내를 보류합니다. “TC 어떻게 해?”처럼 물어볼 수도 있습니다.</p>
       </div>}
     </CardContent></section></Card>;
 }
@@ -151,10 +152,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   const localRadioRef = useRef(localRadio); localRadioRef.current = localRadio;
   const standbyRef = useRef(false); standbyRef.current = Boolean(audioOutput.standby);
   const recordDelivery = useRadioDiagnostics(apiBase);
-  useButtonRadio(apiBase, Boolean(status?.radio_buttons_enabled), audioOutput, status, localRadio.busy ? 'recording' : phase, setError, recordDelivery);
   const [classApproaches] = useState(createClassApproaches);
-  useTireVoice(apiBase, activeGame, audioOutput, { busy: phase !== 'idle' || localRadio.busy, recordDelivery,
-    postPit: appliedWall.alerts?.race_tire_push !== false });
   const deliveryEvent = useCallback((note, spokenText) => ({ event_id: String(note.id), run_id: note.context?.snapshot?.run_id || '',
     backend_version: note.context?.backend_version || null,
     key: note.context?.report_key || 'answer', engineer: note.context?.engineer || 'coach', text: spokenText || note.reply || '',
@@ -182,10 +180,33 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     isPlaying,spotterPreparing:spotter.preparing});
   const turn = useRef(null), stopRequested = useRef(false), timeout = useRef(null);
   const mounted = useRef(true), options = useRef({ mode, speak }), saved = useRef(onSaved);
+  const answerTurn = useRef(0), answerTimers = useRef(new Set()), answerContext = useRef(null);
+  const invalidateAnswer = useCallback(() => {
+    answerTurn.current += 1;
+    for (const timer of answerTimers.current) clearInterval(timer);
+    answerTimers.current.clear();
+  }, []);
   options.current = { mode, speak }; saved.current = onSaved;
   const reportEpoch = useRef(0), wallOptions = useRef(null), playing = useRef(false), reportPoll = useRef(null);
   wallOptions.current = { ...appliedWall, level: wallEnabled ? appliedWall.level : 'off', speak: speak && !appliedAudio.muted && appliedAudio.volume > 0, basic_spotter: spotter.enabled };
   playing.current = isPlaying;
+  const voicePreviewEpoch = useRef(0);
+  const voicePending = spotter.preparing || spotter.settingsBusy || spotter.library?.operation?.state === 'RUNNING';
+  const voiceSelectionReady = spotter.voiceSelectionReady === true;
+  const voiceConfirmationGeneration = spotter.selectionSync?.generation;
+  const previewReady = useRef(false); previewReady.current = voiceSelectionReady && !voicePending;
+  // cleanVoiceSettings may allocate on every render; only effective voice values
+  // and real application/preparation transitions invalidate an in-flight preview.
+  const { spotter: spotterPack, coach: coachPack, race: racePack, strategy: strategyPack } = voiceSelections(spotter.settings);
+  const spotterVoice = spotter.settings.voice;
+  useButtonRadio(apiBase, Boolean(status?.radio_buttons_enabled), audioOutput, status, localRadio.busy ? 'recording' : phase, setError, recordDelivery, {
+    game: activeGame, selectionReady: voiceSelectionReady && !voicePending,
+    selectionGeneration: voiceConfirmationGeneration,
+    selectionIdentity: JSON.stringify([spotterVoice, spotterPack, coachPack, racePack, strategyPack]),
+  });
+  useEffect(() => {
+    voicePreviewEpoch.current += 1;
+  }, [selectedGame, activeGame, spotterVoice, spotterPack, coachPack, racePack, strategyPack, voicePending, voiceSelectionReady, voiceConfirmationGeneration]);
   const lastActiveGame = useRef(activeGame);
   useEffect(() => {
     if (lastActiveGame.current === activeGame) return;
@@ -199,6 +220,38 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   driving.current = spotter.enabled && spotter.view?.radio?.connected ? spotter.view.radio : status?.snapshot;
   const drivingConnected = useRef(true);
   drivingConnected.current = !!(spotter.enabled && spotter.view?.radio?.connected) || status?.connected !== false;
+  // Render-owned identities cannot be renewed by a later matching selection
+  // after an observed game/run/host or voice-selection ABA transition.
+  const reportContext = useRef(null), reportSelection = useRef(null);
+  const reportRun = driving.current?.run_id;
+  const reportConnected = !!(spotter.enabled && spotter.view?.radio?.connected) || status?.connected === true;
+  const reportContextKey = JSON.stringify([apiBase, activeGame, reportRun, reportConnected, audioOutput.standby]);
+  if (reportContext.current?.key !== reportContextKey) reportContext.current = { key: reportContextKey,
+    game: activeGame, run: reportRun, connected: reportConnected, host: !audioOutput.standby,
+    ready: ['iracing', 'lmu'].includes(activeGame) && reportConnected
+      && typeof reportRun === 'string' && reportRun.length > 0 && !audioOutput.standby };
+  const reportVoiceSettings = spotter.activeVoiceSettings;
+  const reportVoiceReady = spotter.activeVoiceSelectionReady === true;
+  const reportVoice = reportVoiceSettings?.voice;
+  const { spotter: reportSpotterPack, coach: reportCoachPack, race: reportRacePack, strategy: reportStrategyPack } = voiceSelections(reportVoiceSettings ?? {});
+  const reportSelectionKey = JSON.stringify([reportContextKey, reportVoiceReady, voicePending,
+    voiceConfirmationGeneration, reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack, wallOptions.current.speak]);
+  if (reportSelection.current?.key !== reportSelectionKey) reportSelection.current = { key: reportSelectionKey,
+    identity: JSON.stringify([activeGame, reportRun, reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack]),
+    ready: reportVoiceReady && !voicePending && Number.isFinite(voiceConfirmationGeneration)
+      && typeof reportVoice === 'string' && reportVoice.length > 0 };
+  const answerContextKey = JSON.stringify([activeGame, driving.current?.run_id ?? null,
+    localRadio.engine?.owner ?? null, appliedInput, !!audioOutput.standby]);
+  if (answerContext.current?.key !== answerContextKey) {
+    invalidateAnswer();
+    answerContext.current = { key: answerContextKey, game: activeGame, run: driving.current?.run_id };
+  }
+  const localCapturing = useRef(false);
+  if (localRadio.busy && !localCapturing.current) invalidateAnswer();
+  localCapturing.current = Boolean(localRadio.busy);
+  useTireVoice(apiBase, activeGame, audioOutput, { busy: phase !== 'idle' || localRadio.busy, recordDelivery,
+    postPit: appliedWall.alerts?.race_tire_push !== false, runId: driving.current?.run_id,
+    selectionIdentity: JSON.stringify([spotterVoice, spotterPack, coachPack, racePack, strategyPack, voiceConfirmationGeneration]) });
   const slipPlaybackState = useRef(null);
   slipPlaybackState.current = { connected: status?.connected === true, snapshot: status?.snapshot,
     scope: status?.slip_question_scope, packet: status?.slip_question, radio: spotter.enabled ? spotter.view?.radio : null };
@@ -284,22 +337,32 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   };
   // Same value as ANSWER_PRIORITY in useAudioOutput (kept here because tests replace that module).
   const ANSWER = 4;
-  const answerTurn = useRef(0);
-  const speakAnswer = useCallback((audio, note, attempt = 0) => {
+  const speakAnswer = useCallback((audio, note) => {
+    invalidateAnswer();
     const ticket = ++answerTurn.current;
-    return play(audio, 'audio/mpeg', { priority: ANSWER, diagnostics: createRadioAttempt(activeGame, ticket),
+    const context = answerContext.current, run = note.context?.snapshot?.run_id;
+    const valid = () => mounted.current && ticket === answerTurn.current && answerContext.current === context
+      && !standbyRef.current && (!run || !context.run || context.run === run);
+    let resumes = 0, resumeUntil = null, pending = false;
+    const startAnswer = () => play(audio, 'audio/mpeg', { priority: ANSWER, valid,
+      diagnostics: createRadioAttempt(context.game, ticket),
       channel: note.context?.engineer === 'spotter' ? 'spotter' : 'pitwall', onStatus: (status, reason, playback) => {
       recordDelivery({ ...deliveryEvent(note), ...(playback ? { playback } : {}) }, status, reason);
       // A side-by-side call cut the answer off: say it again from the start once the radio is free.
-      if (status !== 'interrupted' || !['preempted', 'nearby_car'].includes(reason) || attempt >= MAX_RESUMES) return;
-      const since = Date.now();
+      if (status !== 'interrupted' || !['preempted', 'nearby_car'].includes(reason) || resumes >= MAX_RESUMES || pending || !valid()) return;
+      resumeUntil ??= Date.now() + 20000; pending = true;
+      const clear = () => { clearInterval(timer); answerTimers.current.delete(timer); pending = false; };
       const timer = setInterval(() => {
-        if (!mounted.current || ticket !== answerTurn.current || state.current.phase !== 'idle' || Date.now() - since > 20000) { clearInterval(timer); return; }
+        if (!valid() || state.current.phase !== 'idle' || Date.now() >= resumeUntil) { clear(); return; }
         if (blocked.current?.() || busyAudio.current?.()) return;
-        clearInterval(timer); speakAnswer(audio, note, attempt + 1);
+        clear(); resumes += 1;
+        // A resume is a fresh start; the validity closure also crosses output awaits.
+        startAnswer();
       }, 300);
+      answerTimers.current.add(timer);
     } });
-  }, [play, recordDelivery, deliveryEvent, activeGame]);
+    return startAnswer();
+  }, [play, recordDelivery, deliveryEvent, invalidateAnswer]);
   const submit = useCallback(async (body, isCurrent = () => true) => {
     changePhase('sending');
     try {
@@ -351,6 +414,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   }, [submit,captureCloudAudio]);
   const start = useCallback(async (serial) => {
     if (!state.current.armed || state.current.phase !== 'idle' || localRadioRef.current.busy) return;
+    invalidateAnswer();
     reportEpoch.current += 1;
     textCapture.current=null;
     stopSpeaking(); setError(''); stopRequested.current = false; changePhase('starting');
@@ -384,7 +448,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     } catch (failure) {
       if (current()) { clearTimeout(timeout.current);cloudReadyCue.current?.pause();cloudReadyCue.current=null;cloudCapture.current=null;microphone.cancelCapture();setError(errorMessage(failure));changePhase('idle'); }
     }
-  }, [request, finish, stopSpeaking, microphoneReady]);
+  }, [request, finish, stopSpeaking, microphoneReady, invalidateAnswer]);
   const startRef = useRef(start), finishRef = useRef(finish);
   startRef.current = start; finishRef.current = finish;
   const cloudShortcut = useSpeechShortcut(apiBase, 'cloud', armed && !audioOutput.standby,
@@ -393,8 +457,8 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   useEffect(() => {
     mounted.current = true;
     const currentState = state.current;
-    return () => { mounted.current = false; microphoneEpoch.current += 1; currentState.armed = false; clearTimeout(timeout.current);cloudReadyCue.current?.pause(); recorder.current?.close(); stopSpeaking(); };
-  }, [stopSpeaking]);
+    return () => { mounted.current = false; invalidateAnswer(); microphoneEpoch.current += 1; currentState.armed = false; clearTimeout(timeout.current);cloudReadyCue.current?.pause(); recorder.current?.close(); stopSpeaking(); };
+  }, [stopSpeaking, invalidateAnswer]);
   useEffect(() => { if (visible || armed) refreshOutputs(); }, [visible, armed, refreshOutputs]);
   useEffect(() => {
     if (!monitor && !visible && !armed && !wallEnabled && !spotter.enabled) return undefined;
@@ -413,30 +477,53 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   }, [monitor, visible, armed, wallEnabled, spotter.enabled, request, refreshNotes, setLiveGame]);
   useEffect(() => {
     if (!visible && !wallEnabled) return undefined;
-    let stopped = false, running = false, lastPoll = 0;
+    let stopped = false, running = false, lastPoll = 0, lastContext, lastSelection;
     const poll = async () => {
-      if (running || Date.now() - lastPoll < 1800 || state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
+      const changedOwner = lastContext !== reportContext.current || lastSelection !== reportSelection.current;
+      if (running || (!changedOwner && Date.now() - lastPoll < 1800) || state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
       if (standbyRef.current) return;   // the speaking tab takes the reports
       running = true;
       lastPoll = Date.now();
       const epoch = reportEpoch.current;
+      const context = reportContext.current, selection = reportSelection.current;
+      lastContext = context; lastSelection = selection;
+      const issuedOptions = { ...wallOptions.current };
+      let audible = issuedOptions.speak;
+      const sameOperation = () => !stopped && mounted.current && epoch === reportEpoch.current && context === reportContext.current;
+      const owns = (audio = audible) => sameOperation() && context.ready
+        && (!audio || (selection === reportSelection.current && selection.ready));
       try {
         const recovered = recoveryGeneration.current?.() || 0;
-        const deferred = [...reportFailures.current.values()].filter(item => Date.now() < item.next
-          || (item.count >= 3 && (item.count >= 4 || recovered <= item.recovery)));
-        const response = await request('/reports', { ...wallOptions.current,
+        const deferred = [...reportFailures.current.values()].filter(item => issuedOptions.speak && item.owner === selection.identity
+          && (Date.now() < item.next || (item.count >= 3 && (item.count >= 4 || recovered <= item.recovery))));
+        const response = await request('/reports', { ...issuedOptions,
           deferred_report_ids: deferred.map(item => String(item.id)) });
-        if (stopped || !mounted.current || epoch !== reportEpoch.current) return;
-        setWallView(response.pit_wall);
-        if (!response.report || state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
+        if (!sameOperation()) return;
+        if (!response.report) {
+          if (context.connected && context.host && ['iracing', 'lmu'].includes(context.game)) setWallView(response.pit_wall);
+          return;
+        }
         const { note, warning } = response.report;
-        const attemptKey = `${activeGame}:${note.context?.snapshot?.run_id || ''}:${note.id}`;
+        const noteId = note.id;
+        const audio = response.report.audio_parts?.length > 1 ? response.report.audio_parts : response.report.audio_base64;
+        audible = Boolean(audio && issuedOptions.speak);
+        const playingAudio = audible;
+        const event = deliveryEvent(note, playingAudio ? response.report.spoken_text : undefined);
+        const call = `${note.context?.report_key}:${response.report.spoken_text || note.reply}`;
+        const reportRun = note.context?.snapshot?.run_id;
+        const reportCurrent = () => owns() && reportRun === context.run;
+        if (!reportCurrent()) return;
+        setWallView(response.pit_wall);
+        if (state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
+        const attemptKey = `${context.game}:${reportRun}:${noteId}`;
         const previousFailure = reportFailures.current.get(attemptKey);
-        if (previousFailure && (Date.now() < previousFailure.next
+        if (playingAudio && previousFailure?.owner === selection.identity && (Date.now() < previousFailure.next
           || (previousFailure.count >= 3 && (previousFailure.count >= 4 || recovered <= previousFailure.recovery)))) return;
         const failedAttempt = () => {
-          const count = Math.min(4, (reportFailures.current.get(attemptKey)?.count || 0) + 1);
-          reportFailures.current.set(attemptKey, { id: note.id, count,
+          if (!reportCurrent()) return;
+          const previous = reportFailures.current.get(attemptKey);
+          const count = Math.min(4, (previous?.owner === selection.identity ? previous.count : 0) + 1);
+          reportFailures.current.set(attemptKey, { id: noteId, count, owner: selection.identity,
             recovery: recoveryGeneration.current?.() || 0, next: Date.now() + Math.min(30000, 5000 * 2 ** (count - 1)) });
           if (count >= 3) setError('자동 보고 음성 재생이 반복 실패해 이 보고서의 자동 재시도를 멈췄습니다. 내용은 대화 기록에서 확인하고 “테스트 소리”로 출력을 확인하세요.');
           if (reportFailures.current.size > 32) reportFailures.current.delete(reportFailures.current.keys().next().value);
@@ -444,23 +531,15 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         const reportAllowed = () => voiceEventAllowed({ key: note.context?.report_key || '',
           alert_categories: response.report.alert_categories }, {}, wallOptions.current.alerts);
         if (!reportAllowed()) return;
-        const audio = response.report.audio_parts?.length > 1 ? response.report.audio_parts : response.report.audio_base64;
         setNotes((current) => [note, ...current.filter((n) => n.id !== note.id)].slice(0, 200));
         if (warning) setError(warning);
         saved.current?.(note);
         const mime = response.report.audio_mime || 'audio/mpeg';
-        const reportRun = note.context?.snapshot?.run_id;
         const notice = response.report.class_notice;
-        const playingAudio = Boolean(audio && wallOptions.current.speak);
         if (playingAudio) {
           if (classApproaches.heard(reportRun, notice)) return;
           lastMime.current = mime; lastChannel.current = 'pitwall'; setLastAudio(audio);
           const urgent = response.report.priority >= 3;
-          const reportCurrent = () => {
-            if (!drivingConnected.current) return false;
-            const runId = driving.current?.run_id, reportRunId = note.context?.snapshot?.run_id;
-            return !runId || !reportRunId || runId === reportRunId;
-          };
           const workloadValid = () => {
             if (!reportCurrent()) return false;
             const current = driving.current;
@@ -475,15 +554,16 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
           let finish, terminal;
           const finished = new Promise((resolve) => { finish = resolve; });
           const started = await play(audio, mime, {
-            diagnostics: createRadioAttempt(activeGame, epoch),
+            diagnostics: createRadioAttempt(context.game, epoch),
             confirmAudible: Boolean(notice),
             priority: urgent ? 3 : 0, routineReport: !urgent,
-            valid: () => !stopped && mounted.current && epoch === reportEpoch.current && reportAllowed()
+            valid: () => reportCurrent() && reportAllowed()
               && !classApproaches.heard(reportRun, notice) && (urgent ? reportCurrent() : workloadValid()),
+            whilePlaying: () => reportCurrent() && reportAllowed(),
             workloadValid: urgent ? undefined : workloadValid,
             onStatus: (status, reason, playback) => {
-              if (status === 'completed') classApproaches.remember(reportRun, notice);
-              recordDelivery({ ...deliveryEvent(note, response.report.spoken_text), ...(playback ? { playback } : {}) }, status, reason);
+              if (status === 'completed' && reportCurrent()) classApproaches.remember(reportRun, notice);
+              recordDelivery({ ...event, ...(playback ? { playback } : {}) }, status, reason);
               if (status !== 'started') { terminal = { status, reason }; finish(terminal); }
             },
           });
@@ -495,13 +575,13 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
             timeout = setTimeout(() => resolve({ status: 'failed', reason: 'completion_timeout' }), 30000);
           })]);
           clearTimeout(timeout);
-          if (stopped || !mounted.current || epoch !== reportEpoch.current || !reportCurrent()) return;
+          if (!reportCurrent()) return;
           if (outcome.status === 'failed') { failedAttempt(); return; }
-          const call = `${note.context?.report_key}:${response.report.spoken_text || note.reply}`;
-          const resumes = reportResumes.current.get(call) || 0;
+          const previousResume = reportResumes.current.get(call);
+          const resumes = previousResume?.owner === selection.identity ? previousResume.count : 0;
           if (outcome.status === 'interrupted' && RESUMABLE.includes(outcome.reason)) {
             if (resumes < MAX_RESUMES) {
-              reportResumes.current.set(call, resumes + 1);
+              reportResumes.current.set(call, { owner: selection.identity, count: resumes + 1 });
               if (reportResumes.current.size > 32) reportResumes.current.delete(reportResumes.current.keys().next().value);
             } else failedAttempt();
             return;
@@ -509,16 +589,27 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
           if (outcome.status !== 'completed') return;
           reportResumes.current.delete(call);
           reportFailures.current.delete(attemptKey);
-        } else recordDelivery(deliveryEvent(note), 'muted', 'text_only');
-        const delivered = await request(`/reports/${note.id}/ack`, { audio_completed: playingAudio });
-        if (!stopped && mounted.current && delivered.note) setNotes((current) => current.map((n) => n.id === note.id ? delivered.note : n));
-      } catch (failure) { if (!stopped && wallOptions.current.level !== 'off') setError(errorMessage(failure)); }
-      finally { running = false; }
+        } else recordDelivery(event, 'muted', 'text_only');
+        if (!reportCurrent()) return;
+        const delivered = await request(`/reports/${noteId}/ack`, { audio_completed: playingAudio });
+        if (reportCurrent() && delivered.note && String(delivered.note.id) === String(noteId)
+          && (!delivered.note.context?.snapshot?.run_id || delivered.note.context.snapshot.run_id === reportRun))
+          setNotes((current) => current.map((n) => n.id === noteId ? delivered.note : n));
+      } catch (failure) { if (owns() && wallOptions.current.level !== 'off') setError(errorMessage(failure)); }
+      finally {
+        running = false;
+        // A confirmed new owner gets a fresh request, never the old response.
+        // Keep the current-owner polling/backoff rules for steady retries.
+        if (!stopped && mounted.current && epoch === reportEpoch.current && issuedOptions.speak && wallOptions.current.speak
+          && reportContext.current.ready && reportSelection.current.ready
+          && (context !== reportContext.current || selection !== reportSelection.current)) poll();
+      }
     };
     reportPoll.current = poll;
     poll(); const timer = setInterval(poll, 2000);
     return () => { stopped = true; reportPoll.current = null; clearInterval(timer); };
   }, [visible, wallEnabled, activeGame, request, play, isPriorityBlocked, recordDelivery, deliveryEvent, classApproaches, setNotes]);
+  useEffect(() => { reportPoll.current?.(); }, [reportContextKey, reportSelectionKey]);
   useEffect(() => {
     if (!armed && !wallEnabled) return undefined;
     let socket, retry, stopped = false;
@@ -558,6 +649,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   };
   const submitText = async () => {
     if (!text.trim() || state.current.phase !== 'idle') return;
+    invalidateAnswer();
     reportEpoch.current += 1; stopSpeaking();
     setError('');
     const value = text;
@@ -587,12 +679,14 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     setInputDevice(value === 'default' ? '' : value);
   };
   const testVoice = async (role) => {
-    if (state.current.phase !== 'idle') return;
+    if (state.current.phase !== 'idle' || selectedGame !== activeGame || !previewReady.current) return;
+    const epoch = voicePreviewEpoch.current;
+    const current = () => mounted.current && previewReady.current && epoch === voicePreviewEpoch.current;
     reportEpoch.current += 1; stopSpeaking(); setError(''); changePhase('sending');
     try {
       const response = await request(`/voices/${role}/test`, {});
-      if (mounted.current) { lastMime.current = 'audio/mpeg'; lastChannel.current = 'pitwall'; setLastAudio(response.audio_base64); await play(response.audio_base64); }
-    } catch (failure) { if (mounted.current) setError(errorMessage(failure)); }
+      if (current()) { lastMime.current = 'audio/mpeg'; lastChannel.current = 'pitwall'; setLastAudio(response.audio_base64); await play(response.audio_base64, 'audio/mpeg', { valid: current }); }
+    } catch (failure) { if (current()) setError(errorMessage(failure)); }
     finally { changePhase('idle'); }
   };
   const snapshot = status?.snapshot || {}, speech = status?.speech || {};

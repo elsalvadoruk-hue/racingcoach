@@ -186,6 +186,44 @@ class WorkspaceRouteTests(BackToBackLaps, unittest.TestCase):
         self.assertEqual(result['analysisResult']['comparison']['reference_lap'], 3)
         self.assertEqual(result['practiceSummary']['options'], [])
         self.assertEqual(result['analysisResult']['comparison']['total_delta_s'], 0)
+        selection = result['analysisResult']['lap_selection']
+        self.assertEqual(result['reference_filename'], 'baseline.ibt')
+        self.assertTrue(result['personalReference']['same_lap'])
+        self.assertEqual(result['target_sample_range'], [6000, 11399])
+        self.assertEqual(result['reference_sample_range'], result['target_sample_range'])
+        self.assertEqual(selection['reference_time_s'], 90)
+        self.assertEqual(selection['reference_mode'], 'MANUAL')
+        mismatch = self.post('comparison', {'filename': 'baseline.ibt', 'target_lap': 3, 'reference_lap': 3,
+                                            'reference_sample_range': [11400, 16739], 'preview': True})
+        self.assertEqual(mismatch.status_code, 422, mismatch.text)
+        self.assertEqual(mismatch.json()['detail'], '선택한 랩 번호와 표본 구간이 일치하지 않습니다.')
+
+        with self.subTest(reference_lap=4, target='omitted'):
+            current = self.state['analysis_result']
+            with patch.object(self.store, 'record', wraps=self.store.record) as record:
+                preview = self.post('comparison', {'filename': 'baseline.ibt', 'reference_lap': 4, 'preview': True})
+            self.assertEqual(preview.status_code, 200, preview.text)
+            self.assertIs(self.state['analysis_result'], current)
+            self.assertEqual(current['lap_selection']['target_lap'], 3)
+            record.assert_not_called()
+            data = preview.json()
+            selected = data['analysisResult']['lap_selection']
+            self.assertEqual((selected['target_lap'], selected['target_mode'], selected['target_time_s']),
+                             (4, 'AUTO', 89))
+            self.assertEqual((selected['reference_lap'], selected['reference_mode'], selected['reference_time_s']),
+                             (4, 'MANUAL', 89))
+            self.assertEqual(data['analysisResult']['file']['name'], 'baseline.ibt')
+            self.assertEqual(data['reference_filename'], 'baseline.ibt')
+            self.assertTrue(data['personalReference']['same_lap'])
+            self.assertEqual(data['range_end'], 'INCLUSIVE')
+            self.assertEqual(data['target_sample_range'], [11400, 16739])
+            self.assertEqual(data['reference_sample_range'], [11400, 16739])
+            self.assertEqual((data['targetTime'], data['referenceTime']), (89, 89))
+            self.assertEqual(data['delta'], 0)
+            self.assertEqual(data['analysisResult']['comparison']['total_delta_s'], 0)
+            measured = [row['delta_s'] for row in data['trace'] if row['delta_s'] is not None]
+            self.assertTrue(measured)
+            self.assertTrue(all(type(value) in (int, float) and np.isfinite(value) and value == 0 for value in measured))
 
     def test_previewing_another_file_keeps_current_analysis_and_practice_untouched(self):
         self.assertEqual(self.post('session').status_code, 200)

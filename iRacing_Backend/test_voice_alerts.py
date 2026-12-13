@@ -88,7 +88,11 @@ class VoiceAlertTests(unittest.TestCase):
         live.controls.laps = []
         live._control_lap = None
         live._control_checked_at = 0
-        live.control_recommendations.choose.return_value = None
+        # A bound empty ledger has no automatically truthy MagicMock active card.
+        from control_recommendations import ControlRecommendations
+        from unittest.mock import Mock
+        live.control_recommendations = ControlRecommendations(live.radio)
+        live.control_recommendations.choose = Mock(return_value=None)
         LiveCoaching._coach_corners(live, {}, {}, 100)
         choices = live.control_recommendations.choose.call_args.args[0]
         self.assertEqual(['control_tc_more'], [a['call'] for a in choices])

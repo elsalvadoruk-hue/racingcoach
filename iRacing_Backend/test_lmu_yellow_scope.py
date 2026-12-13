@@ -17,7 +17,7 @@ def metadata(game=None, at=0., others=()):
     own = dict(idx=0, class_id=1, lap_completed=3,
                distance_pct=.2 + at * .01, last_lap_s=100.,
                track_surface=3, on_pit_road=False)
-    result = dict(session_type='Race', player_idx=0, cars=[own, *others])
+    result = dict(session_type='Race', sample_time=at, player_idx=0, cars=[own, *others])
     if game is not None:
         result['game'] = game
     return result

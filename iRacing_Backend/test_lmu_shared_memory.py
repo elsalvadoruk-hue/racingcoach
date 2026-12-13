@@ -86,7 +86,9 @@ class SharedMemoryBoundaryTests(unittest.TestCase):
                 self.assertEqual(sm.SharedMemorySource().sdk_dir, explicit_folder.resolve())
                 self.assertEqual(source.sdk_dir, env_folder.resolve())
                 self.assertEqual(source.configuration()["source"], "ENVIRONMENT")
-            with patch.dict(os.environ, {"LMU_SDK_DIR": "  "}):
+            with (patch.dict(os.environ, {"LMU_SDK_DIR": "  "}),
+                  patch("lmu_install.steam_libraries", return_value=[]),
+                  patch("lmu_install.registry_game_folder", return_value=None)):
                 self.assertEqual(sm.resolve_sdk_dir(), sm.SDK_DIR.resolve())
                 self.assertEqual(sm.sdk_configuration()["source"], "DEFAULT")
 

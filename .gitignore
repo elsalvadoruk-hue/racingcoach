@@ -74,6 +74,9 @@
 !/iRacing_Backend/tire_reader/samples/gt3_dash/mercedes_amg_2020_p8.png
 !/iRacing_Backend/tire_reader/samples/gt3_dash/porsche_9922_cup_p7.jpg
 /scripts/*
+!/scripts/drive_audit/
+/scripts/drive_audit/*
+!/scripts/drive_audit/*.py
 !/scripts/launch_app.py
 !/scripts/install_ui.py
 !/scripts/test_install_ui.py
@@ -191,3 +194,9 @@
 !/scripts/test_patch_version_validation.py
 !/scripts/test_share_destination.py
 !/scripts/test_share_overlap.py
+
+!/scripts/diagnose_signals_offline.py
+!/scripts/enrich_ibt_offline.py
+!/scripts/test_verify_tc_exit.py
+!/scripts/verify_tc_exit.py
+!/iRacing_Backend/tire_reader/samples/gt3_dash/lamborghini_temerario_gt3_race1.png

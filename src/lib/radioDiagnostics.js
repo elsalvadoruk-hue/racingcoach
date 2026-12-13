@@ -17,10 +17,10 @@ const WAIT_REASONS = new Set(['radio_disconnected', 'overlap', 'stale_frame', 'p
   'playback_pending', 'preparing_audio', 'retry_backoff', 'alerts_disabled', 'close_battle',
   'level_filtered', 'specialists_disabled', 'coach_busy', 'audio_busy', 'workload', 'short_window',
   'call_spacing', 'render_busy', 'queue_priority', 'eligible', 'render_deferred',
-  'audio_unavailable', 'playback_declined']);
+  'audio_unavailable', 'playback_declined', 'lap_traffic_unknown', 'lap_safety_hold']);
 
 export function createRadioWait(key, now, speechRequired, dynamic = false) {
-  return dynamic || ['lap_time', 'personal_best'].includes(key) || Number.isFinite(speechRequired)
+  return dynamic || ['lap_time', 'personal_best', 'hazard_off_ahead', 'hazard_slow_ahead', 'formation_brief'].includes(key) || Number.isFinite(speechRequired)
     ? { first: now, observations: 0, elapsed_ms: 0, reasons: {}, last_reason: null } : undefined;
 }
 
@@ -34,6 +34,7 @@ export function observeRadioWait(wait, reason, now = Date.now()) {
 
 export function snapshotRadioWait(wait) {
   return wait?.observations ? { scope: 'QUEUE_OBSERVATIONS', observations: wait.observations,
+    first_seen_at: wait.first / 1000, clock: 'browser_wall_s',
     elapsed_ms: wait.elapsed_ms, reasons: { ...wait.reasons }, last_reason: wait.last_reason,
     ...(wait.window ? { window: { ...wait.window } } : {}),
     ...(wait.preparation ? { preparation: { ...wait.preparation } } : {}) } : undefined;
@@ -53,7 +54,40 @@ export function observeRadioWindow(wait, gate, required, available, learnedLaps)
 export function observeRadioPreparation(wait, status, now = Date.now(), details = {}) {
   if (!wait) return;
   const elapsed = Math.min(120000, Math.max(0, now - wait.first));
+  const previous = wait.preparation || { requests: 0, responses: 0, media_attempts: 0 };
+  if (status === 'requested') {
+    delete previous.response_ms;
+    delete previous.http_status;
+    delete previous.ended_ms;
+  }
   wait.preparation = status === 'requested'
-    ? { requests: Math.min(255, (wait.preparation?.requests || 0) + 1), requested_ms: elapsed, status, ...details }
-    : { requests: 0, ...wait.preparation, response_ms: elapsed, status, ...details };
+    ? { ...previous, requests: Math.min(255, previous.requests + 1), requested_ms: elapsed, elapsed_clock: 'wall_ms', status, ...details }
+    : { ...previous, ...(status === 'requested_response' ? { responses: Math.min(255, (previous.responses || 0) + 1) } : {}),
+      ...(status === 'requested_response' ? { response_ms: elapsed } : {}),
+      ...(['request_timeout', 'deadline_expired', 'cancelled', 'network_error'].includes(status) ? { ended_ms: elapsed } : {}), status, ...details };
+}
+
+// This counts play() invocations, including declined starts; queue snapshots
+// and native media 'playing' callbacks are deliberately separate denominators.
+export function observeRadioMedia(wait, attempt, generation = 0) {
+  if (!wait) return;
+  wait.preparation = { requests: 0, status: 'ready', ...wait.preparation,
+    media_attempts: Math.min(255, (wait.preparation?.media_attempts || 0) + 1), media_attempt_id: attempt.attempt_id,
+    selection_generation: generation };
+}
+
+// State transitions and 5-second deltas only, not a log row per frame. This
+// path receives WebSocket frames; it does not pretend to count HTTP voice polls.
+export function observeRadioPath(state, reason, now = Date.now()) {
+  if (!['disabled', 'standby_skip', 'no_candidate', 'candidate', 'disconnected', 'stale_frame', 'safety_hold'].includes(reason)) return null;
+  state.first ??= now;
+  state.counts ??= {};
+  state.counts[reason] = Math.min(65535, (state.counts[reason] || 0) + 1);
+  if (reason !== 'disabled' && state.last !== undefined && now - state.last < 1000) return null;
+  if (state.reason === reason && now - state.last < 5000) return null;
+  const snapshot = { scope: 'SPOTTER_QUEUE', transport: 'websocket_push', elapsed_clock: 'wall_ms',
+    elapsed_ms: Math.min(120000, Math.max(0, now - state.first)), counts: { ...state.counts }, reason,
+    counter_limit: 65535, feedback_capacity: 512 };
+  state.reason = reason; state.last = now; state.first = now; state.counts = {};
+  return snapshot;
 }

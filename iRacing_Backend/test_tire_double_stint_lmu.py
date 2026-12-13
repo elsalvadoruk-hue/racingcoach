@@ -101,9 +101,12 @@ class DoubleStintTests(unittest.TestCase):
 
 class LmuAdviceSettingTests(unittest.TestCase):
     def test_lmu_advice_needs_the_open_setup_confirmation(self):
+        from contextlib import closing
+        from test_tire_overlay_control import Child
         from tire_overlay_control import TireOverlayController
-        with tempfile.TemporaryDirectory() as temp:
-            lmu = TireOverlayController(Path(temp) / 'overlay/lmu/tires.json', game='lmu')
+        with tempfile.TemporaryDirectory() as temp, closing(
+                TireOverlayController(Path(temp) / 'overlay/lmu/tires.json', game='lmu',
+                                      popen=lambda *_, **__: Child())) as lmu:
             garage = replace(snapshot(0.), game='lmu', active=False, in_garage=True)
             self.assertIsNone(lmu._advice_kind(garage))
             self.assertIsNone(lmu._fixed_setup(garage))

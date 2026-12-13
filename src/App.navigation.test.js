@@ -24,6 +24,7 @@ beforeEach(() => {
     if (url.includes('/api/garage61/collector')) return response({ health: { enabled: false }, job: null });
     if (url.endsWith('/api/experiments/compare')) return response({ comparison: { verdict: 'INCONCLUSIVE', reason: '테스트 표본 부족', performance_axes: {} } });
     if (url.endsWith('/api/analyze')) return response(analysisFor(JSON.parse(options.body).filename));
+    if (url.endsWith('/api/workspace/comparison')) { const body = JSON.parse(options.body); return response({ analysisResult: analysisFor(body.filename), target_lap: body.target_lap ?? 1, reference_lap: body.reference_lap ?? 2, reference_filename: body.reference_filename || body.filename }); }
     return response({ enabled: true, counts: { sessions: 0 } });
   });
   Element.prototype.scrollIntoView = jest.fn();
@@ -40,7 +41,7 @@ const ready = async () => {
   await waitFor(() => expect(view.result.current.analysis).toBeTruthy());
   return view;
 };
-const requests = () => global.fetch.mock.calls.filter(([url]) => url.endsWith('/api/analyze')).map(([, options]) => JSON.parse(options.body));
+const requests = () => global.fetch.mock.calls.filter(([url]) => url.endsWith('/api/analyze') || url.endsWith('/api/workspace/comparison')).map(([, options]) => JSON.parse(options.body));
 
 test('startup restores Monza once and ignores the existing Hockenheim announcement on subscription or reconnect', async () => {
   const monza = { ...files[1], name: 'monza.ibt', track_name: 'Monza' };

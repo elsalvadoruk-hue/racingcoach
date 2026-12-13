@@ -2,8 +2,9 @@
 from __future__ import annotations
 import logging
 import statistics
+from control_support import supported
+from temerario_controls import CAR as TEMERARIO, PRACTICE_SESSIONS
 from live_corners import CALL_EARLY_S, call_seconds
-from live_controls import LAPS_NEEDED
 from live_pit import COLD_TYRE_S
 from live_drill import VOICE_KINDS as DRILL_VOICE
 from radio_audio import CALLS as FIXED_CALLS
@@ -35,11 +36,14 @@ class LiveCoaching:
     def _coach_corners(self, identity, sample, now):
         # Coaching is optional; a fault here must never reset the spotter.
         try:
-            from spotter_context import traffic_context
+            from spotter_context import traffic_context, comparison_traffic_context
             context = traffic_context(self.radio.metadata, sample.get('session_time'))
-            self.corners.ingest({**sample, 'traffic_context': context}, identity, now, self.radio.metadata.get('track_length_m'))
+            comparison_context=comparison_traffic_context(self.radio.metadata,sample.get('session_time'),sample.get('car_left_right'))
+            self.corners.ingest({**sample, 'traffic_context': context, 'comparison_traffic_context':comparison_context,
+                                 'run_id':self.run_id, 'tire_set_id':self.tyres.fitted_lap},
+                                identity, now, self.radio.metadata.get('track_length_m'))
             superseded = self._coach_driving(identity,sample,context,now)
-            self.radio.corner_revision = self.corners.revision
+            self.radio.corner_revision = self.corners.speech_revision
             pending = self.corners.focus
             if pending and (superseded is True or self.driving_learning.corner_conflicts(pending.get('id'),pending.get('cause'),now)):
                 pending['announced'] = True
@@ -56,46 +60,94 @@ class LiveCoaching:
                                               [call_seconds(text) for text in texts])
                 if focus:
                     self.radio.emit('corner_focus', now, focus['text'], role='coach', ttl=CALL_EARLY_S, cooldown=20, group='corner_focus',
-                                    condition=('corner_ahead', (focus['until_pct'], focus['margin_pct'], self.corners.revision,
+                                    condition=('corner_ahead', (focus['until_pct'], focus['margin_pct'], self.corners.speech_revision,
                                                                pending.get('id'),pending.get('cause'))), speech_text=texts[focus['fits']])
-            self.controls.ingest(sample)
+            segment = next((d for d in self.corners.definitions
+                            if d['entry_pct'] <= (sample.get('distance_pct') or -1) < d['exit_pct']), None)
+            control_sample = dict(sample, traffic_context=context, run_id=self.run_id,
+                                  tire_set_id=self.tyres.fitted_lap,
+                                  control_geometry=self.corners.revision, control_segment=segment)
+            self.controls.ingest(control_sample, identity=identity,
+                                 track_length_m=self.radio.metadata.get('track_length_m'))
             corner_controls = self.corner_controls
             car = identity.get('car_path') if identity.get('game')=='iracing' else None
-            racing = str(self.radio.metadata.get('session_type') or '').lower()=='race'
+            model = car == TEMERARIO
+            if model and not supported(identity):
+                car = None
+                for control in ('tc', 'abs', 'brake_bias'):
+                    self.radio.control_trials.withhold(control, 'vehicle', 'vehicle_mismatch')
+            session = str(self.radio.metadata.get('session_type') or '').strip().lower()
+            racing = session == 'race'
+            practice = (car is not None and session in PRACTICE_SESSIONS
+                        and self.radio.metadata.get('car_rule_set_known') is True)
+            if model:
+                corner_controls.bind_authority(identity, self.radio.metadata, sample, self.tyres.fitted_lap)
             corner_controls.ingest(self.corners, sample, context, getattr(self.controls, 'countersteer', None),
                                    car if racing else None,self.radio.metadata.get('track_length_m'),self.radio.control_trials)
             self.setup_advisor.ingest(identity,sample)
             self.radio.setup_advice_allowed=len(self.setup_advisor.laps)>=3 and sample.get('setup_fixed') is False
-            named_corners = any(d.get('call') for d in self.corners.definitions)
-            self.radio.control_advice_allowed=not named_corners and len(self.controls.laps)>=LAPS_NEEDED
+            controls_view=self.controls.view()
+            self.radio.control_advice_allowed=controls_view['ready']
             dispatch = self.control_recommendations
             if dispatch.active and not self.radio.control_available(dispatch.active.get('control')):
                 dispatch.active = None
-            capabilities = dispatch.capabilities(sample)
+            capabilities = {} if model else dispatch.capabilities(sample)
             dispatch.observe(sample, now, {e['id'] for e in self.radio.pending
                                           if e['expires_at'] > now and e['run_id'] == self.run_id})
+            dispatch.reconcile(self.radio,now)
+            # Retraction applies to a displayed observation as well as queued audio.
+            if dispatch.active and dispatch.active.get('screen_only'):
+                old=dispatch.active
+                alert={'tc':'control_tc_more','abs':'control_abs_more','brake_bias':'control_bias_forward'}[old['control']]
+                if (context!='SOLO' or not self.radio.allows(alert) or not self.radio.control_window(sample,'',now)
+                    or not any(a.get('control')==old['control'] and a.get('evidence_ids')==old.get('evidence_ids')
+                               and a.get('abs_efficiency')==old.get('abs_efficiency')
+                               for a in controls_view['advice'])):
+                    dispatch.active=None
             corner_controls.update_card(self.corners, sample, now, self.radio.metadata.get('track_length_m'),
                                         self.radio.metadata.get('session_type'), context, self.radio,
-                                        bool(dispatch.active or dispatch.pending))
-            occupied = bool(dispatch.active or dispatch.pending)
-            self.wet_abs.ingest(car,sample,context,self.radio,now,self.driving_audio_ready,occupied)
-            corner_controls.speak_bias(sample,self.radio,now,self.driving_audio_ready,occupied)
-            self.wheelspin.ingest(identity, self.corners, sample, context, self.radio, now, self.driving_audio_ready,
-                                  occupied=bool(dispatch.active or dispatch.pending or corner_controls.card))
+                                        dispatch.occupied(owner=(corner_controls.card or {}).get('id')), ledger=dispatch,
+                                        vehicle=identity)
+            self.wet_abs.ingest(car,sample,context,self.radio,now,self.driving_audio_ready,
+                               dispatch.occupied() or bool(corner_controls.card) or not dispatch.available('abs',now),
+                               practice=practice)
+            dispatch.reconcile(self.radio,now)
+            corner_controls.speak_bias(sample,self.radio,now,self.driving_audio_ready,
+                                       dispatch.occupied(owner=(corner_controls.card or {}).get('id')))
+            dispatch.reconcile(self.radio,now)
+            self.wheelspin.ingest(identity if car else {}, self.corners, sample, context, self.radio, now, self.driving_audio_ready,
+                                  occupied=dispatch.occupied() or bool(corner_controls.card) or not dispatch.available('tc',now),
+                                  practice=practice)
+            dispatch.reconcile(self.radio,now)
+            if model and practice:
+                try:
+                    opposite, same = self.controls.agree
+                    control_sample['tc_steer_calibrated'] = same+opposite > 20 and same > 4*opposite
+                    self.tc_exit.ingest(identity, control_sample, self.radio.metadata, now)
+                    if (not dispatch.occupied() and not corner_controls.card and dispatch.available('tc', now)
+                            and not superseded and not pending):
+                        self.tc_exit.speak(sample, self.radio, now, self.driving_audio_ready)
+                        dispatch.reconcile(self.radio, now)
+                except Exception:
+                    self.tc_exit.reset()
+                    if not self._corner_failure:
+                        self._corner_failure = True
+                        logger.exception('TC exit observation unavailable')
+            elif self.tc_exit.scope is not None:
+                self.tc_exit.reset()
             # Reconsider deferred candidates; enqueue only one and charge its cooldown
             # when the browser confirms that playback really began.
             completed_lap = self.controls.laps[-1]['lap'] if self.controls.laps else None
             if completed_lap != self._control_lap or now-getattr(self, '_control_checked_at', -1e9)>=1:
                 self._control_lap = completed_lap
                 self._control_checked_at=now
-                controls_view=self.controls.view()
-                self.radio.control_advice_allowed=not named_corners and controls_view['ready']
                 setup_view=self.setup_advisor.view(sample)
-                # Mapped tracks use the screen-only, phase-specific cockpit advice.
-                # A queued general audio call must also be withdrawn if a map arrives.
-                general = [] if named_corners else controls_view['advice']
+                general = controls_view['advice']
                 choices = [a for a in general + setup_view['advice']
                            if (not a.get('call') or self.radio.allows(a['call']))
+                           and (not a.get('screen_only') or self.radio.control_available(a['control']))
+                           and (not a.get('screen_only') or self.radio.allows(
+                               {'tc':'control_tc_more','abs':'control_abs_more','brake_bias':'control_bias_forward'}[a['control']]))
                            and (a.get('timing') != 'pit' or self._pit_trial_due(sample))]
                 # A new clean lap may disprove an old direction without changing
                 # the current setting. Withdraw that exact event before selection.
@@ -103,7 +155,8 @@ class LiveCoaching:
                     if event['group'] != 'control_advice' or 'control_recommendation' not in event:
                         continue
                     old = event['control_recommendation']
-                    if not any(a.get('call') == old['call'] and
+                    if not any(a.get('call') == old['call'] and a.get('control')==old.get('control') and
+                               a.get('evidence_ids')==old.get('evidence_ids') and
                                (not old.get('setup') or a.get('target') == old.get('target'))
                                for a in choices):
                         self.radio.pending.remove(event)
@@ -112,6 +165,10 @@ class LiveCoaching:
                                      and self.radio.valid(e,now) for e in self.radio.pending)
                 item=dispatch.choose(choices,sample,capabilities,now) if not corner_controls.card and not special_queued else None
                 if item:
+                    if item.get('screen_only'):
+                        if context=='SOLO' and self.radio.control_window(sample,'',now):
+                            dispatch.present(item,now)
+                        return
                     if item.get('setup') and not self.setup_audio_ready(item['text']):
                         if self.radio.control_window(sample, item['text'], now):
                             dispatch.present(item,now)

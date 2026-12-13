@@ -116,9 +116,17 @@ class TimingLog:
                 header['session_utc_offset'] = round(wall_time - session_time, 3)
             self._run = _Run(self._new_file(race), header)
         cars = [[_value(key, car.get(key)) for key in FIELDS] for car in (race.get('cars') or [])[:128]]
-        self.rows.append(json.dumps({'t': round(session_time, 3), 'state': race.get('state'), 'flags': race.get('flags'),
-                                     'own': race.get('player_idx'), 'remain_s': _value('time_remaining_s', race.get('time_remaining_s')),
-                                     'c': cars}, separators=(',', ':')))
+        row = {'t': round(session_time, 3), 'state': race.get('state'), 'flags': race.get('flags'),
+               'own': race.get('player_idx'), 'remain_s': _value('time_remaining_s', race.get('time_remaining_s')),
+               'c': cars}
+        if race.get('game') == 'lmu':
+            # A projected or held position needs its own clock, even when telemetry advances.
+            source = race.get('position_source')
+            row['position_source'] = source if source in ('OBSERVED', 'EXTRAPOLATED', 'HELD') else None
+            for key, digits in (('scoring_sample_time', 3), ('position_age_s', 9)):
+                value = race.get(key)
+                row[key] = round(value, digits) if type(value) in (int, float) and math.isfinite(value) else None
+        self.rows.append(json.dumps(row, separators=(',', ':')))
         state = race.get('state')
         marker = None
         if state in (5, 6):

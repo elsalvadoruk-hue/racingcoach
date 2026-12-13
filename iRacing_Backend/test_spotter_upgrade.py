@@ -24,7 +24,7 @@ def traffic_race(t, side='behind', different=True, lap_offset=0, closing=True):
         return {'idx': idx, 'name': f'driver {idx}', 'class_id': class_id, 'class_name': str(class_id),
                 'lap_completed': math.floor(value), 'distance_pct': value % 1,
                 'last_lap_s': pace, 'track_surface': 3, 'on_pit_road': False}
-    return {'session_type': 'Race', 'state': 4, 'player_idx': 0,
+    return {'session_type': 'Race', 'state': 4, 'player_idx': 0, 'sample_time': t,
             'cars': [car(0, own_progress, 100, 1),
                      car(1, other_progress, 70 if side == 'behind' else 130, 2 if different else 1)]}
 
@@ -104,7 +104,7 @@ class TrafficTests(unittest.TestCase):
                     return {'idx': idx, 'name': str(idx), 'class_id': class_id, 'lap_completed': math.floor(value), 'distance_pct': value % 1,
                             'last_lap_s': 80., 'class_est_lap_s': estimate, 'track_surface': 3, 'on_pit_road': False}
                 behind = position(t - lead_s + catching_s_per_s * (t - 20))
-                tracker.ingest({'session_type': 'Race', 'player_idx': 0,
+                tracker.ingest({'session_type': 'Race', 'player_idx': 0, 'sample_time': t,
                                 'cars': [car(0, position(t), 1, 80.), car(1, behind, 2, 70.)]}, float(t))
                 view = tracker.view(float(t))['behind']
                 if view and view['call_key']:

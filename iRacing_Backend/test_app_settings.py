@@ -11,18 +11,20 @@ from unittest.mock import patch
 _runtime = tempfile.TemporaryDirectory(prefix="iracing-settings-", ignore_cleanup_errors=True)
 atexit.register(_runtime.cleanup)
 _root = Path(_runtime.name)
-os.environ.update({
+_import_environment = {
+    "IRACING_DATA_DIR": str(_root),
     "IRACING_TUNER_DB_PATH": str(_root / "memory.sqlite3"),
     "IRACING_FILE_INDEX_PATH": str(_root / "index.sqlite3"),
     "IRACING_EXTERNAL_REFERENCE_DIR": str(_root / "references"),
     "GARAGE61_API_TOKEN_FILE": str(_root / "garage61_api_token.txt"),
-    "GARAGE61_AUTO_COLLECT": "0", "IRACING_AI_ENABLED": "0", "IRACING_IMPORT_LEGACY": "0",
-})
+    "GARAGE61_AUTO_COLLECT": "0", "IRACING_AI_ENABLED": "0", "IRACING_IMPORT_LEGACY": "0", "IRACING_SLIP_SHADOW": "0",
+}
 
 from fastapi.testclient import TestClient
 
-import app_settings
-import backend_api as api
+with patch.dict(os.environ, _import_environment):
+    import app_settings
+    import backend_api as api
 
 # Another test module may have imported the app first, with its own temporary folder: use the one in force.
 _root = api.MEMORY_DB_PATH.parent
@@ -57,9 +59,9 @@ class Garage61ConnectionMessageTests(unittest.TestCase):
 
 class DataFolderTests(unittest.TestCase):
     def test_the_folder_follows_the_database_then_the_location_file_then_the_project(self):
-        with patch.dict(os.environ, {"IRACING_TUNER_DB_PATH": str(_root / "memory.sqlite3")}):
+        with patch.dict(os.environ, {"IRACING_DATA_DIR": "", "IRACING_TUNER_DB_PATH": str(_root / "memory.sqlite3")}):
             self.assertEqual(app_settings.data_dir(), _root)
-        with patch.dict(os.environ, {"IRACING_TUNER_DB_PATH": "", "IRACING_MEMORY_DB_PATH": ""}):
+        with patch.dict(os.environ, {"IRACING_DATA_DIR": "", "IRACING_TUNER_DB_PATH": "", "IRACING_MEMORY_DB_PATH": ""}):
             with tempfile.TemporaryDirectory() as folder:
                 pointer = Path(folder) / "data-location.txt"
                 with patch.object(app_settings, "LOCATION_FILE", pointer):
@@ -79,8 +81,13 @@ class DataFolderTests(unittest.TestCase):
 
 class SettingsRouteTests(unittest.TestCase):
     def setUp(self):
+        for module, name in ((app_settings, "BACKEND"), (api, "APP_DIR")):
+            legacy = patch.object(module, name, _root / "none")
+            legacy.start()
+            self.addCleanup(legacy.stop)
         self.client = TestClient(api.app)
-        environment = patch.dict(os.environ, {"IRACING_TUNER_DB_PATH": str(api.MEMORY_DB_PATH)})
+        environment = patch.dict(os.environ, {"IRACING_DATA_DIR": str(_root),
+            "IRACING_TUNER_DB_PATH": str(api.MEMORY_DB_PATH), "IRACING_SLIP_SHADOW": "0"})
         environment.start()
         self.addCleanup(environment.stop)
         self.addCleanup(self.reset)

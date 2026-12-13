@@ -163,11 +163,12 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(before['performance']['corners'][0]['label'], '자동 구간 1')
             self.assertFalse(before['performance']['corner_names_confirmed'])
             from fastapi.testclient import TestClient
-            with TestClient(api.app) as client:
-                listed = client.get('/api/corner-names', params={'filename': 'x.ibt'}).json()
-                self.assertEqual((listed['status'], listed['confirmed'], len(listed['corners'])), ('NO_GPS', False, 1))
-                saved = client.put('/api/corner-names', json={'filename': 'x.ibt', 'corners': [
-                    {'id': 'C1', 'number': ' 14 ', 'name': 'Last', 'spoken': ''}, {'id': 'C9', 'number': '2'}]}).json()
+            client = TestClient(api.app)
+            self.addCleanup(client.close)
+            listed = client.get('/api/corner-names', params={'filename': 'x.ibt'}).json()
+            self.assertEqual((listed['status'], listed['confirmed'], len(listed['corners'])), ('NO_GPS', False, 1))
+            saved = client.put('/api/corner-names', json={'filename': 'x.ibt', 'corners': [
+                {'id': 'C1', 'number': ' 14 ', 'name': 'Last', 'spoken': ''}, {'id': 'C9', 'number': '2'}]}).json()
             self.assertEqual((saved['status'], saved['confirmed']), ('CONFIRMED', True))
             self.assertEqual((saved['corners'][0]['number'], saved['corners'][0]['call']), ('14', '14번 코너'))
             after = api.TelemetryAnalyzer(data).analyze(api.AnalyzeRequest(include_ai=False))
@@ -187,10 +188,12 @@ def drive(sink, laps):
         pct = 0.
         while pct < 1:
             inside = CORNER['entry_pct'] <= pct <= CORNER['exit_pct']
-            sink({'distance_pct': pct, 'session_time': clock, 'lap_number': lap, 'speed_mps': (27. if extra else 30.) if inside else 60.,
+            sink({'distance_pct': pct, 'session_time': clock, 'lap_number': lap, 'speed_mps': (27. if extra else 30.) if inside and pct>.305 else 60.,
                   'brake': .8 if .31 <= pct < .34 else 0., 'throttle': 1. if pct < .31 or pct >= .36 else 0., 'traffic_context': 'SOLO', 'on_track': True, 'is_replay': False,
                   'on_pit_road': False, 'incidents': 0, 'session_flags': 0, 'car_left_right': 1, 'lap_last_s': 80., 'session_num': 0,
-                  'session_state': 4, 'steering_rad': 0.})
+                  'session_state': 4, 'steering_rad': 0.,'run_id':'corner-name-fixture','tire_set_id':0,
+                  'track_surface':3,'fuel_l':30.,'track_temp_c':24.,'tire_compound':0,'track_wetness':1,
+                  'comparison_traffic_context':'CLEAR'})
             clock, pct = clock + 1 / 30, pct + (1 / 80.) * (8. / (8. + extra) if inside else 1.) / 30
 
 
@@ -207,7 +210,7 @@ class RadioCallTests(unittest.TestCase):
             live.ingest({'car_id': '1', 'track_id': '9', 'track_config': ''}, sample, solo_race(sample))
             spoken.extend(e['speech_text'] for e in live.radio.view(now[0])['events'] if e['key'] == 'corner_focus' and e['speech_text'] not in spoken)
         drive(feed, [0., 0., .4, 0.])
-        self.assertEqual(spoken, ['다음 5번 코너. 지난 랩에 0.4초 잃었습니다. 최저속도가 낮았습니다.'])
+        self.assertEqual(spoken, ['다음 5번 코너. 지난 랩에 0.4초 잃었습니다.'])
         answer = lap_answer(live.corners.view())
         self.assertIn('5번 코너에서 구간 최고보다 0.40초 느렸습니다', answer)
         self.assertNotIn('번 구간', answer)
@@ -217,7 +220,7 @@ class RadioCallTests(unittest.TestCase):
         calls = []
 
         def feed(sample):
-            coach.ingest(sample, {'car_id': '1', 'track_id': '9'}, sample['session_time'], 4000.)
+            coach.ingest(sample, {'car_id': '1', 'track_id': '9','track_config':''}, sample['session_time'], 4000.)
         drive(feed, [0., 0., .4, 0.])
         self.assertIsNone(coach.focus['call'])
         self.assertIn('1번 구간에서', describe(coach.review['losses'][0]))

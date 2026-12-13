@@ -1,7 +1,7 @@
 """Ordinary slip cue integration with isolated, approved prepared audio.
 
 Rows/safety/clock are explicit synthetic source fixtures; clips are read-only
-copies of prior approved takes. No SDK, ASR, synthesis or physical playback.
+copies of released 2.7.0 takes. No SDK, ASR, synthesis or physical playback.
 """
 import base64
 from contextlib import contextmanager
@@ -83,12 +83,30 @@ class PracticalCoachingIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = Path(__file__).resolve().parents[1]
-        manifest = cls.root/'logs/slip-speech-ready-20261205/speech/audio-candidate-inventory.json'
+        manifest = cls.root/'releases/voice-2.7.0.json'
         if not manifest.is_file():
             raise unittest.SkipTest('Local approved recording inventory is unavailable.')
-        cls.recordings = {row['id']: row for row in
-            json.loads(manifest.read_text(encoding='utf8'))['entries']
-            if row['role'] == 'coach'}
+        released = json.loads(manifest.read_text(encoding='utf8'))['files']
+        # Keep the approved wording independent of the live catalog and cache code.
+        wordings = {
+            'coach_improved': '구간 시간 단축. 탈출 속도 유지됨.',
+            'coach_unclear': '아직 뚜렷한 개선은 확인되지 않았습니다.',
+            'coach_conditions': '주행 조건이 달라 개선 여부는 보류합니다.',
+            'slip_recent_observation': '방금 코너. 관측값 화면 표시.',
+            'slip_recent_above': '방금 코너. 뒤 슬립 기준보다 높음.',
+            'slip_recent_within': '방금 코너. 뒤 슬립 기준 범위 내.',
+            'slip_recent_below': '방금 코너. 뒤 슬립 기준보다 낮음.',
+            'slip_reference_review': '방금 코너. 슬립 기준 재검토 중.',
+            'slip_recent_unavailable': '방금 코너. 아직 비교 불가.',
+            'slip_turnin_brake_lower': '다음 코너. 턴인 제동량 조금 줄여요.',
+            'slip_entry_speed_lower': '다음 코너. 진입 속도 조금 낮춰요.',
+            'data_unavailable': '아직 데이터가 부족함.',
+        }
+        cls.recordings = {}
+        for key, text in wordings.items():
+            binding = json.dumps(['ko-KR-Chirp3-HD-Algenib', text], ensure_ascii=False)
+            path = 'data/radio_audio/' + hashlib.sha256(binding.encode()).hexdigest() + '.mp3'
+            cls.recordings[key] = dict(role='coach', text=text, path=path, sha256=released[path])
         cls.actions = ('slip_turnin_brake_lower', 'slip_entry_speed_lower')
         if any(key not in cls.recordings or not (cls.root/cls.recordings[key]['path']).is_file()
                for key in cls.actions):

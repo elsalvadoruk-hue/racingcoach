@@ -6,7 +6,7 @@ import numpy as np
 from coaching_evidence import compatible_pedal_metrics
 from analysis_models import AnalyzeRequest, PitRule, SessionMode
 from analysis_numeric import parse_number, pct_distance, round_or_none
-from setup_evidence import PERSONALIZATION_SETTING_META, setup_learning_eligibility
+from setup_evidence import PERSONALIZATION_SETTING_META, setup_learning_eligibility, canonical_setup_changes
 from practice_metrics import success_criteria
 
 
@@ -106,25 +106,10 @@ def _candidate_direction_sign(candidate: dict[str, Any]) -> int:
 
 
 def _outcome_direction_for_setting(outcome: dict[str, Any], setting: str) -> int:
-    hints = _SETUP_MEMORY_KEY_HINTS.get(setting, ())
-    if not hints:
-        return 0
-    signs: list[int] = []
-    for raw_key, change in (outcome.get("setup_diff") or {}).items():
-        key = str(raw_key or "").casefold()
-        if not any(hint in key for hint in hints):
-            continue
-        if not isinstance(change, dict):
-            continue
-        left = parse_number(change.get("baseline"))
-        right = parse_number(change.get("candidate"))
-        if left is None or right is None or abs(right - left) <= 1e-9:
-            continue
-        signs.append(1 if right > left else -1)
-    if not signs:
-        return 0
-    total = sum(signs)
-    return 1 if total > 0 else -1 if total < 0 else signs[0]
+    # Historical directions are rederived from preserved raw values, never old scalars.
+    change = next((item for item in canonical_setup_changes(outcome.get('setup_diff') or {})
+                   if item['setting'] == setting), None)
+    return change['direction'] if change else 0
 
 
 def reinforce_setup_recommendation_with_memory(
@@ -264,6 +249,8 @@ EVENT_LABELS = {'brake_start': '제동 시작', 'brake_release': '브레이크 �
 
 
 def first_deviation(corner, track_length_m):
+    if corner.get('measurement_usable') is False or corner.get('issue_type') == 'DATA_GAP':
+        return None
     target, reference = corner.get('target') or {}, corner.get('reference') or {}
     target,reference=compatible_pedal_metrics(target,reference)
     differences = []
@@ -289,6 +276,8 @@ def first_deviation(corner, track_length_m):
         if abs(item['delta_m']) + 1e-9 < item['threshold_m']:
             continue
         phase = item['phase']
+        if phases and phases.get(phase) is None:
+            continue
         ordered = ('approach', 'braking', 'rotation', 'drive')
         return {**item, 'phase_delta_s': (phases.get(phase) or {}).get('delta_s'),
                 'phase_deltas_s': {key: (phases.get(key) or {}).get('delta_s')

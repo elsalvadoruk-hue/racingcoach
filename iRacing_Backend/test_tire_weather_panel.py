@@ -137,9 +137,10 @@ class ReaderWiringTests(unittest.TestCase):
         from tire_overlay_control import TireOverlayController
         from test_tire_advisor import snapshot
         forecast = Forecast(); forecast.update('s', parse_panel(panel_words())['columns'], 902 * 60, 19.)
+        forecast.source_time = 0.
         with tempfile.TemporaryDirectory() as temp:
             controller = TireOverlayController(Path(temp) / 'overlay/iracing/tires.json')
-            s = replace(snapshot(0.), weather_forecast=forecast.view(), session_time_of_day_s=902 * 60.,
+            s = replace(snapshot(0.), weather_forecast=forecast.view(), weather_owner='s', session_time_of_day_s=902 * 60.,
                         air_temp_c=19., track_temp_c=30.)
             value, info = controller._expected_track(s, 'garage', None)
             # 15:02 + 30 min = 15:32: forecast air 20 °C + current track-air gap 11 °C.

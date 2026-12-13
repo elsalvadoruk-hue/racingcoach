@@ -4,14 +4,24 @@ from live_controls import ControlAdvisor
 from control_recommendations import ControlRecommendations
 
 
+class EligibleFeed:
+    """Explicit known source conditions for this synthetic ControlAdvisor fixture."""
+    def __init__(self,advisor):self.advisor=advisor
+    def ingest(self,s):
+        self.advisor.ingest({**s,'run_id':'control-fixture','traffic_context':'SOLO',
+                            'track_surface':3,'session_state':4,'tire_compound':0,
+                            'track_wetness':1,'tire_set_id':0})
+
+
 class MissingAngleTests(unittest.TestCase):
     def test_abs_evidence_does_not_require_a_steering_angle(self):
         a = ControlAdvisor()
         for i in range(901):
             a.ingest(dict(session_time=i*.1, distance_pct=(i%200)/200, lap_number=i//200,
-                speed_mps=40., brake=.5, throttle=0., abs_active=True, steering_rad=None,
+                speed_mps=40., brake=.5 if i%200<100 else 0., throttle=0., abs_active=True, steering_rad=None,
                 yaw_rate=None, on_track=True, on_pit_road=False, is_replay=False,
-                incidents=None, session_flags=0, car_left_right=1,
+                incidents=0, session_flags=0, car_left_right=1,run_id='run',traffic_context='SOLO',
+                track_surface=3,session_state=4,tire_compound=0,track_wetness=1,tire_set_id=0,
                 abs_setting=4, tc_setting=4, brake_bias=52.))
         self.assertTrue(a.view()['ready'])
         self.assertEqual(a.view()['abs_duty_pct'],100)
@@ -25,11 +35,14 @@ class MissingAngleTests(unittest.TestCase):
         a=ControlAdvisor()
         class NormalizedLMU:
             def ingest(self,s):
-                a.ingest({**s,'steering_rad':None,'steering_lock_ratio':s['steering_rad']/2,
+                EligibleFeed(a).ingest({**s,'steering_rad':None,'steering_lock_ratio':s['steering_rad']/2,
                           'yaw_rate':-s['yaw_rate']})
-        laps(NormalizedLMU(),4,brake_counter=2,power_counter=2)
-        calls={item['call'] for item in a.view()['advice']}
-        self.assertTrue({'control_bias_forward','control_tc_more'}<=calls)
+        # The first power passage includes uncalibrated steering time. Five
+        # laps provide three wholly observed power passages without filling it.
+        laps(NormalizedLMU(),5,brake_counter=2,power_counter=2)
+        advice=a.view()['advice']
+        self.assertTrue({'brake_bias','tc'}<={item['control'] for item in advice})
+        self.assertTrue(all(item['screen_only'] and item['call'] is None for item in advice))
 
 
 class DeliveryTests(unittest.TestCase):
@@ -126,7 +139,7 @@ class PipelineTests(unittest.TestCase):
             live.ingest(identity, {**sample,'session_time':now[0]})
         tick()
         advice = [dict(control='tc',action='more',call='control_tc_more')]
-        live.controls = SimpleNamespace(ingest=lambda s:None,laps=[{'lap':i} for i in (1,2,3)],
+        live.controls = SimpleNamespace(ingest=lambda s, *, identity, track_length_m:None,laps=[{'lap':i} for i in (1,2,3)],
                                         view=lambda:dict(ready=True,advice=advice))
         now[0] += .1
         tick()
@@ -144,6 +157,9 @@ class PipelineTests(unittest.TestCase):
         live.radio.latest = sample
         live.radio.traffic.updated_at = now[0]
         live.radio.traffic.nearby = [dict(side='ahead',close=False,gap_estimate_s=.5)]
+        live.radio.traffic.source_at = live.samples[-1]['session_time']
+        live.radio.traffic.source_age = 0.
+        live.radio.traffic.available = True
         self.assertFalse(live.radio.valid(event,now[0]))
         live.radio.traffic.reset()
         self.assertTrue(live.radio.valid(event,now[0]))
@@ -165,18 +181,22 @@ class PipelineTests(unittest.TestCase):
                         s.update(brake=brake, throttle=throttle)
                     elif .05 < s['distance_pct'] < .15:
                         s.update(brake=.5, throttle=0.)
-                    controls.ingest(s)
+                    EligibleFeed(controls).ingest(s)
                     setup.ingest(IDENTITY,s)
-                self.assertEqual(controls.view()['ready'], expected)
+                # Local invalid pedals no longer erase earlier clean braking passages.
+                self.assertTrue(controls.view()['ready'])
+                self.assertEqual(bool(controls.laps), expected)
                 self.assertEqual(setup.view(s)['ready'], expected)
 
     def test_one_matching_correction_on_each_of_three_consecutive_laps_is_repeatable(self):
         from test_engineer_variation import laps
         advisor = ControlAdvisor()
-        laps(advisor, 4, power_counter=1)
-        self.assertIn('control_tc_more', [a['call'] for a in advisor.view()['advice']])
-        advisor.laps[-1]['power_sites'] = [.1]
-        self.assertNotIn('control_tc_more', [a['call'] for a in advisor.view()['advice']])
+        laps(EligibleFeed(advisor), 4, power_counter=1)
+        rows=[p for p in advisor.view()['passes'] if p['power_events']]
+        self.assertGreaterEqual(len(rows),3)
+        self.assertTrue(all(p['power_events']==1 for p in rows))
+        self.assertEqual(len({p['pass_id'] for p in rows}),len(rows))
+        self.assertTrue(all(a['call'] is None for a in advisor.view()['advice']))
 
     def test_low_overall_abs_duty_is_insufficient_when_abs_already_acts_at_the_corrections(self):
         from test_engineer_variation import laps
@@ -185,11 +205,11 @@ class PipelineTests(unittest.TestCase):
             def ingest(self, sample):
                 if sample['brake'] and sample['steering_rad'] < 0:
                     sample['abs_active'] = (sample['distance_pct'] * 60) % 1 > .28
-                advisor.ingest(sample)
+                EligibleFeed(advisor).ingest(sample)
         laps(Feed(), 4, brake_counter=2, abs_share=0)
         view = advisor.view()
         self.assertLess(view['abs_duty_pct'], 10)
-        self.assertIn('control_bias_forward', [a['call'] for a in view['advice']])
+        self.assertIn('brake_bias', [a['control'] for a in view['advice']])
         self.assertNotIn('control_abs_more', [a['call'] for a in view['advice']])
 
     def test_waiting_call_is_not_replaced_and_current_run_playback_drives_the_footer(self):
@@ -204,7 +224,7 @@ class PipelineTests(unittest.TestCase):
         sample=dict(session_time=1.,session_num=0,session_state=4,on_track=True,is_replay=False,
                     on_pit_road=False,brake_bias=52.,throttle=1.,brake=0.,speed_mps=40.,steering_rad=0.)
         live.ingest({'game':'lmu','car_id':'1','track_id':'1'},sample)
-        live.controls=SimpleNamespace(ingest=lambda s:None,laps=[{'lap':i} for i in (1,2,3)],view=lambda:{'ready':True,'advice':[
+        live.controls=SimpleNamespace(ingest=lambda s, *, identity, track_length_m:None,laps=[{'lap':i} for i in (1,2,3)],view=lambda:{'ready':True,'advice':[
             dict(control='brake_bias',action='forward',call='control_bias_forward')]})
         for index in range(25):
             now[0]+=.1;sample['session_time']+=.1;live.ingest({'game':'lmu','car_id':'1','track_id':'1'},sample)
@@ -229,17 +249,16 @@ class PipelineTests(unittest.TestCase):
 
     def test_scattered_corrections_do_not_become_a_setting_recommendation(self):
         from test_engineer_variation import laps
-        a=ControlAdvisor();laps(a,4,brake_counter=2)
-        self.assertTrue(any(i.get('call') for i in a.view()['advice']))
-        for lap,sites in zip(list(a.laps)[-3:],([.1,.15],[.4,.45],[.7,.75])):
-            lap['brake_sites']=sites
+        a=ControlAdvisor();laps(EligibleFeed(a),4,brake_counter=2)
+        self.assertTrue(any(p['brake_events'] for p in a.view()['passes']))
+        for row,site in zip(list(a.passes)[-3:],(.1,.4,.7)):
+            row['start_pct']=site
         self.assertFalse(any(i.get('call') for i in a.view()['advice']))
 
     def test_one_correction_on_another_lap_cannot_match_two_nearby_events(self):
         from test_engineer_variation import laps
-        a=ControlAdvisor();laps(a,4,brake_counter=2)
-        for lap,sites in zip(list(a.laps)[-3:],([.1,.105],[.103],[.7])):
-            lap['brake_sites']=sites
+        a=ControlAdvisor();laps(EligibleFeed(a),4,brake_counter=2)
+        self.assertTrue(all(row['brake_events']<=1 for row in a.passes))
         self.assertFalse(any(i.get('call') for i in a.view()['advice']))
 
 if __name__=='__main__': unittest.main()

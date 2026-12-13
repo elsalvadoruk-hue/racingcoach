@@ -2,10 +2,13 @@ import { requestJson } from '../analysis/analysisClient';
 import { projectComparisonPaths } from '../lib/trackMapProjection';
 import { lossColour, lossRates, lossScale, rateAt } from '../lib/lossColours';
 import { LAST_SESSION_KEY } from '../analysis/desktopSelection';
+import { canonicalAnalysisIntent, parseLapChoice, segmentProvenance, comparisonSegment, selectionProvenance, requireSelectorBasis } from '../analysis/analysisShared';
+export { lapChoice, parseLapChoice } from '../analysis/analysisShared';
 export { LAST_SESSION_KEY } from '../analysis/desktopSelection';
 
 export let activeGame = 'iracing';
 let generation = 0;
+let sessionIdentity = null;
 const pending = new Set();
 export const LMU_SESSION_KEY = 'lmu.desktop.last-session.v1';
 export const measurableLap = lap => lap.status === 'VALID' || lap.measurement_eligible === true;
@@ -37,6 +40,12 @@ export function currentSessionResult(session, result = {}, external = []) {
   const referenceFallback = Object.prototype.hasOwnProperty.call(result, 'referenceFallback')
     ? result.referenceFallback : session.referenceFallback;
   return { ...session, external: referenceFallback ? [] : external || [], initialComparison: result || {},
+    requestIntent: result.requestIntent || session.requestIntent,
+    resolvedSelection: { ...(session.resolvedSelection || {}), ...(result.resolvedSelection || {}),
+      targetSegment: { ...selectionProvenance(session, 'target'), ...comparisonSegment(result, 'target'), ...segmentProvenance(result.resolvedSelection?.targetSegment) },
+      referenceSegment: { ...selectionProvenance(session, 'reference'), ...comparisonSegment(result, 'reference'), ...segmentProvenance(result.resolvedSelection?.referenceSegment) } },
+    target_segment: { ...selectionProvenance(session, 'target'), ...comparisonSegment(result, 'target') },
+    reference_segment: { ...selectionProvenance(session, 'reference'), ...comparisonSegment(result, 'reference') },
     referenceFallback,
     reference_selection: referenceFallback ? 'AUTO' : result.reference_selection || session.reference_selection,
     reference_filename: result?.reference_filename || session.reference_filename || session.defaultReferenceFile,
@@ -46,16 +55,23 @@ export function currentSessionResult(session, result = {}, external = []) {
     practiceFocuses: result?.practiceFocuses ?? session.practiceFocuses,
     corners: result?.corners || session.corners };
 }
-export function rememberSession(session, target, reference, external) {
+export function rememberSession(session, target, reference, external, owner = null) {
+  if (owner && !owner.current()) return false;
+  const targetChoice = parseLapChoice(target, session.laps), referenceChoice = parseLapChoice(reference, session.reference_laps || session.laps);
+  if (targetChoice.number == null || referenceChoice.ambiguous) return false;
   const key = ['lmu', 'LMU', 'LMU_DUCKDB'].includes(session.provider) ? LMU_SESSION_KEY : LAST_SESSION_KEY;
   try {
     if (!session.filename) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify({ filename: session.filename, target_lap: Number(target), reference_lap: reference ? Number(reference) : null,
+    else localStorage.setItem(key, JSON.stringify({ filename: session.filename, target_lap: targetChoice.number, reference_lap: referenceChoice.number,
+      target_sample_range: targetChoice.range, reference_sample_range: referenceChoice.range,
+      target_segment: { ...selectionProvenance(session, 'target'), ...targetChoice.provenance },
+      reference_segment: { ...selectionProvenance(session, 'reference'), ...referenceChoice.provenance },
       external_reference_files: external, reference_mode: external.length > 1 ? 'AGGREGATE' : external.length ? 'SINGLE' : 'LOCAL',
       ...(session.reference_filename ? { reference_filename: session.reference_filename } : {}),
       ...(session.reference_source === 'LOCAL' ? { reference_source: 'LOCAL' } : {}),
       ...(session.reference_selection ? { reference_selection: session.reference_selection } : {}) }));
   } catch { /* Browsing still works if local storage is unavailable. */ }
+  return true;
 }
 // The earlier LMU route returned measurement-only payloads with their own
 // fields; recordings analysed by the shared analysis say session.game === 'lmu'
@@ -64,11 +80,43 @@ export const legacyLmu = (payload = data) => ['lmu', 'LMU', 'LMU_DUCKDB'].includ
   && payload?.session?.game !== 'lmu';
 export let length = 1;
 export let laps = [];
+export function sessionOwner() {
+  const ticket = generation, game = activeGame, session = data;
+  return { game, session, epoch: ticket, current: () => generation === ticket && activeGame === game };
+}
 export function activateSession(next) {
+  const identity = JSON.stringify([next.provider || activeGame, next.filename, next.file_signature || next.signature,
+    next.defaultTarget, next.target_sample_range, next.defaultReference, next.reference_sample_range,
+    selectionProvenance(next, 'target'), selectionProvenance(next, 'reference'),
+    next.reference_filename, next.reference_selection, next.reference_source, next.external]);
+  if (identity !== sessionIdentity || next.analysisResult !== data.analysisResult || next.initialComparison !== data.initialComparison) {
+    generation += 1; pending.forEach(controller => controller.abort()); pending.clear(); sessionIdentity = identity;
+  }
   data = next; length = Number.isFinite(next.session.track_length_m) && next.session.track_length_m > 0 ? next.session.track_length_m : 1;
   laps = data.laps.filter(lap => measurableLap(lap) || lap.lap_number === data.defaultTarget);
 }
+export function workspaceRequestIntent(session, body, workspace, game = activeGame) {
+  const mode = body.session_mode || session.analysisResult?.session_policy?.session_mode || session.session?.suggested_session_mode || 'BASELINE_3LAP';
+  return canonicalAnalysisIntent({ game, provider: session.provider || game, pipeline: 'workspace/comparison', filename: body.filename,
+    signature: session.file_signature || session.signature || null,
+    targetLap: body.target_lap, targetRange: body.target_sample_range,
+    targetSegment: session.target_segment || selectionProvenance(session, 'target'),
+    referenceLap: body.reference_lap, referenceRange: body.reference_sample_range, referenceFilename: body.reference_filename,
+    referenceSignature: session.reference_signature || null,
+    referenceSegment: session.reference_segment || selectionProvenance(session, 'reference'),
+    referenceSelection: body.reference_selection || 'MANUAL', referenceSource: session.reference_source || null,
+    references: body.external_reference_files || [], referenceMode: body.reference_mode || 'LOCAL', sessionMode: mode,
+    pitRule: mode === 'ENDURANCE' ? body.pit_rule || workspace?.pitRule || 'CONCURRENT' : 'NOT_APPLICABLE',
+    feedbackPhase: body.feedback_phase, feedbackSpeed: body.feedback_speed, feedbackSymptom: body.feedback_symptom,
+    setupMode: body.setup_mode, userFeedback: body.user_feedback, persistMemory: body.persist_memory, replaceMemoryMode: body.replace_existing_mode });
+}
 export async function labRequest(route, body = {}, signal) {
+  const { target_segment: targetSegment, reference_segment: referenceSegment, requestIntent, resolvedSelection, ...wireBody } = body;
+  const sameFile = body.filename === data.filename;
+  if (body.target_sample_range || body.reference_sample_range || ['comparison', 'overlay'].includes(route)) {
+    requireSelectorBasis(activeGame, targetSegment || requestIntent?.targetSegment || resolvedSelection?.targetSegment || (sameFile ? selectionProvenance(data, 'target') : {}),
+      referenceSegment || requestIntent?.referenceSegment || resolvedSelection?.referenceSegment || (sameFile ? selectionProvenance(data, 'reference') : {}));
+  }
   const ticket = generation, controller = new AbortController();
   const cancel = () => controller.abort();
   if (signal?.aborted) cancel();
@@ -76,7 +124,7 @@ export async function labRequest(route, body = {}, signal) {
   pending.add(controller);
   try {
     const result = await requestJson(`${activeGame === 'lmu' ? '/api/lmu/workspace' : '/api/workspace'}/${route}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal });
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(wireBody), signal: controller.signal });
     if (ticket !== generation || controller.signal.aborted) throw new DOMException('Game selection changed', 'AbortError');
     return result;
   } finally {
@@ -142,6 +190,8 @@ export const CHANNELS = [
 
 export function comparisonFor() { return normalizeComparison(data.initialComparison || {}); }
 export function loadOverlay({ laps: chosen, base_key, start_pct = 0, end_pct = 1, ...rest }) {
+  requireSelectorBasis(activeGame, selectionProvenance(data, 'target'), selectionProvenance(data, 'reference'),
+    ...((rest.extra_laps || rest.extras || []).map(segmentProvenance)));
   return labRequest('overlay', { filename: data.filename, laps: chosen, base_key, start_pct, end_pct, ...rest });
 }
 export function readNames() {

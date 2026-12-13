@@ -238,7 +238,7 @@ class ShareManifestTests(unittest.TestCase):
         self.assertIn('iRacing_Backend/tire_reader/coaching.py',files)
         for module in ('glyphs','digit_model','pressure_floor','pressure_jump'):
             self.assertIn(f'iRacing_Backend/tire_reader/{module}.py',files)
-        self.assertEqual(len([name for name in files if name.endswith(('.png','.jpg'))]),12)
+        self.assertEqual(len([name for name in files if name.endswith(('.png','.jpg'))]),13)
         self.assertIn('tire_overlay.py',make_share_copy.SCRIPTS)
         self.assertNotIn('ensure_ocr_language.py',make_share_copy.root_bat_scripts())
         with tempfile.TemporaryDirectory() as directory:
@@ -257,7 +257,7 @@ class ShareManifestTests(unittest.TestCase):
             package.mkdir(parents=True)
             (root/'iRacing_Backend/tire_overlay_control.py').write_text('')
             (package/'sources.json').write_text(json.dumps({'vehicles':[
-                {'reference':'sample.png','image_sha256':'0'*64} for _ in range(12)]}))
+                {'reference':'sample.png','image_sha256':'0'*64} for _ in range(13)]}))
             (package/'sample.png').write_bytes(b'synthetic-damaged')
             with self.assertRaisesRegex(ValueError,'해시'):
                 make_share_copy.tire_reader_files(root)

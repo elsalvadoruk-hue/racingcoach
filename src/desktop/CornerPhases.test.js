@@ -9,9 +9,11 @@ jest.mock('../components/PracticeCoach', () => () => <div />);
 
 const deviation = { event: 'brake_release', delta_m: 9, threshold_m: 3,
   then: [{ event: 'min_speed', delta_m: 1 }, { event: 'throttle_first', delta_m: 7 }] };
+const phaseSupport = { status: 'AVAILABLE', required_channels: ['SessionTime'], source_units: { SessionTime: 's' }, source_stage: 'DISTANCE_GRID_FROM_SOURCE_TIME', sample_count: 10, total_count: 10, coverage: 1, window: { distance_pct: [.1, .2] } };
+const measuredPhase = delta_s => ({ delta_s, support: { target: phaseSupport, reference: phaseSupport } });
 const corner = { id: 'C1', label: '측정 구간', delta_s: .1, target: {}, reference: {}, first_deviation: deviation,
-  phases: { approach: { delta_s: .02 }, braking: { delta_s: .12 }, rotation: { delta_s: -.05 },
-    drive: { delta_s: .03 }, straight_after: { delta_s: .2 } } };
+  phases: { observation_contract_version: 'units-validity-support-segment-v1', approach: measuredPhase(.02), braking: measuredPhase(.12), rotation: measuredPhase(-.05),
+    drive: measuredPhase(.03), straight_after: measuredPhase(.2) } };
 
 test('phase bar distinguishes outside intervals, signs, gain and loss', () => {
   const { container } = render(<CornerPhases corner={corner} />);
@@ -28,7 +30,7 @@ test('phase bar distinguishes outside intervals, signs, gain and loss', () => {
 });
 
 test('missing phases are unknown while a measured zero remains zero', () => {
-  const { container } = render(<CornerPhases corner={{ ...corner, phases: { braking: null, rotation: { delta_s: 0 }, drive: { delta_s: -.02 }, straight_after: null } }} />);
+  const { container } = render(<CornerPhases corner={{ ...corner, phases: { observation_contract_version: 'units-validity-support-segment-v1', braking: null, rotation: measuredPhase(0), drive: measuredPhase(-.02), straight_after: null } }} />);
   expect(screen.getAllByText('—')).toHaveLength(2);
   expect(screen.getByText('+0.00초')).not.toHaveClass('gain', 'loss');
   expect(screen.getByText('−0.02초')).toHaveClass('gain');

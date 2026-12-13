@@ -171,8 +171,9 @@ export default function useAudioOutput() {
     priorityGate.current = blocked;
     if (blocked && (player.current?._priority || 0) < 2) stop('nearby_car');
   }, [stop]);
-  const cancelPriority = useCallback((minimum = 1) => {
+  const cancelPriority = useCallback((minimum = 1, owner) => {
     if (minimum <= 1) priorityGate.current = false;
+    if (owner && player.current?._priority === 0 && player.current._cancelOwner === owner) return stop('spotter_disabled');
     // An answer to the driver's question is not a realtime call and outlives the state it was asked in.
     if (player.current && player.current._priority >= minimum && player.current._priority < ANSWER_PRIORITY) stop('realtime_state_changed');
   }, [stop]);
@@ -321,7 +322,7 @@ export default function useAudioOutput() {
     saveOutput(id); setMessage(''); lastOutputTest.current = null; setTestMessage('');
     if (selectedGame === activeGame) { stop('output_changed'); radioEffect.warm(effectSettings.current, id); }
   }, [stop, saveOutput, selectedGame, activeGame]);
-  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, safety, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, outputTest = false, confirmAudible = false } = {}) => {
+  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, safety, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, cancelOwner, outputTest = false, confirmAudible = false } = {}) => {
     // Multipart calls use their own absolute rate, never a multiplier of the role's rate.
     // Capture it once so every sentence keeps the same speed until this call ends.
     const multipart = Array.isArray(encoded) && encoded.length > 1;
@@ -369,6 +370,7 @@ export default function useAudioOutput() {
     current._safetyRank = safetyRank;
     current._pitBoxDistance = pitBoxDistance;
     current._routineReport = priority === 0 && routineReport;
+    current._cancelOwner = cancelOwner;
     let terminal = false, monitor, metadataReady, deadlineTimer, settle;
     let stage = 'routing', stageAt = Date.now(), began = false, startedLogged = false, partIndex = 0;
     let partStarted = false, lastProgress = Date.now(), lastPosition = 0;
@@ -578,6 +580,7 @@ export default function useAudioOutput() {
         const next = clipPlayer(rest.shift(), mime, useBlob);
         next._priority = priority; next._safetyRank = safetyRank; next._finish = finish; next._stop = current._stop;
         next._pitBoxDistance = pitBoxDistance; next._routineReport = current._routineReport;
+        next._cancelOwner = cancelOwner;
         partIndex += 1; partStarted = false; lastProgress = Date.now(); lastPosition = 0;
         next.playbackRate = speed; next.preservesPitch = true;
         next.volume = Math.min(1, playbackSettings.current.volume); next.muted = playbackSettings.current.muted;
@@ -621,6 +624,9 @@ export default function useAudioOutput() {
       // The silent tail of a clip can be skipped so the sentences sit closer together.
       part.onplaying = () => {
         if (!active(part) || (part === current && !mayStart())) return;
+        // Continuations retain their original situation/owner check after native wait.
+        // First-start freshness and workload limits do not expire a call already begun.
+        if (part !== current && whilePlaying && !whilePlaying()) { stop('condition_changed'); return; }
         part._heard = true;
         if (!part.muted && part.volume > 0) deviceIdentity('', selected.current).then(value => {
           if (mounted.current && value?.speaker) setPlaybackConfirmed(value.speaker);

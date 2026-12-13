@@ -9,7 +9,7 @@ import { VoiceRecorder } from '../voiceAudio';
 jest.mock('../useAudioOutput');
 let output, pendingReport, count, fetched;
 const originalSocket = global.WebSocket, originalFetch = global.fetch;
-const report = { note: { id: 'auto-1', created_at: 1000, text: '자동 보고', source: 'AUTO_REPORT', reply_source: 'MEASURED', reply: '완주 연료가 부족합니다.', feelings: [], context: { engineer: 'strategy' } }, audio_base64: 'auto-audio', warning: '' };
+const report = { note: { id: 'auto-1', created_at: 1000, text: '자동 보고', source: 'AUTO_REPORT', reply_source: 'MEASURED', reply: '완주 연료가 부족합니다.', feelings: [], context: { engineer: 'strategy', snapshot: { run_id: 'pitwall-run' } } }, audio_base64: 'auto-audio', warning: '' };
 beforeEach(() => {
   localStorage.clear(); count = 0; fetched = []; pendingReport = null;
   global.WebSocket = jest.fn(() => ({ close: jest.fn() }));
@@ -18,9 +18,11 @@ beforeEach(() => {
   global.fetch = jest.fn(async (url, options) => {
     const body = options?.body ? JSON.parse(options.body) : null;
     fetched.push({ url, body });
+    if (url.endsWith('/status')) return { ok: true, json: async () => ({ connected: true, snapshot: { run_id: 'pitwall-run', quiet: true } }) };
+    if (url.endsWith('/reports/auto-1/ack')) { count += 1; return { ok: true, json: async () => ({ note: report.note }) }; }
     if (url.endsWith('/reports')) {
       if (pendingReport && body.level !== 'off') return pendingReport;
-      return { ok: true, json: async () => ({ pit_wall: { active: true, class_position: 2, fuel_to_add_l: 4, remaining_laps: 6.5 }, report: body.level !== 'off' && count++ === 0 ? report : null }) };
+      return { ok: true, json: async () => ({ pit_wall: { active: true, class_position: 2, fuel_to_add_l: 4, remaining_laps: 6.5 }, report: body.level !== 'off' && count === 0 ? report : null }) };
     }
     if (url.includes('/voices/')) return { ok: true, json: async () => ({ audio_base64: 'sample-audio' }) };
     return { ok: true, json: async () => ({ notes: [] }) };
@@ -85,6 +87,7 @@ test('three male voices, preferences and automatic reports use the common audio 
 test('voice previews dispatch each engineer voice', async () => {
   render(<LiveCoach apiBase="http://test" visible />);
   for (const [index, role] of ['coach', 'race', 'strategy'].entries()) {
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '목소리 들어보기' })[index]).toBeEnabled());
     fireEvent.click(screen.getAllByRole('button', { name: '목소리 들어보기' })[index]);
     await waitFor(() => expect(fetched.some((r) => r.url.endsWith(`/voices/${role}/test`))).toBe(true));
     await waitFor(() => expect(screen.getAllByRole('button', { name: '목소리 들어보기' })[index]).toBeEnabled());

@@ -62,6 +62,10 @@ class TimedFinishTests(unittest.TestCase):
         # The leader would cross 4 s after the clock: a little faster and he crosses before it, and the race runs a lap longer.
         view, _ = self.view(946., .20, .50)
         self.assertEqual((view['finish_leader_margin_s'], view['finish_may_extend'], view['finish_may_shorten']), (4., True, False))
+        # Even the longer race fits in the 30 L already on board.
+        self.assertEqual(view['fuel_next_stop_longer_l'], 0.)
+        view, _ = self.view(946., .20, .50, fuel=12.)
+        self.assertGreater(view['fuel_to_add_l'], 0.)
         self.assertEqual(view['fuel_next_stop_longer_l'], round(view['fuel_to_add_l'] + USE, 2))
 
     def test_the_player_just_ahead_of_the_leader_at_the_flag_may_save_a_lap(self):

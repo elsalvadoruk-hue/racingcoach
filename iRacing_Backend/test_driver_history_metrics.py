@@ -1,6 +1,8 @@
 """Synthetic report measurements; no personal recording, database or SDK reads."""
 import copy
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,62 @@ from driver_history_summary import build_source_summary, compact_lmu_clock
 
 
 class DriverHistoryMetricsTests(unittest.TestCase):
+    def test_current_v5_validator_retains_ranges_and_observation_support(self):
+        from driver_history import _metrics
+        from analysis_support import OBSERVATION_CONTRACT_VERSION,observation_support
+        result=build_observation_metrics(self.telemetry(),self.observation())
+        result['driving']['support']={'time_s':observation_support(['SessionTime'],10,10,
+            source_units={'SessionTime':'s'},source_stage='SDK_CHANNEL',
+            window={'sample_range':[0,10],'source_time_s':[0.,1.],'time_basis':'NATIVE_SESSION_TIME'})}
+        checked=_metrics(result)
+        self.assertEqual(checked['observation_contract_version'],OBSERVATION_CONTRACT_VERSION)
+        self.assertEqual(checked['driving']['support'],result['driving']['support'])
+        self.assertEqual(checked['laps'][0]['sample_range'],[0,10])
+        self.assertEqual(checked['lap_quality']['completed_laps'][0]['sample_range'],[0,10])
+        self.assertEqual(result['calculation_version'],'observed-metrics-v5')
+
+    def test_v5_and_v4_require_incidents_and_lap_quality_and_legacy_stays_legacy(self):
+        from driver_history import _metrics,DriverHistoryStore
+        from test_driver_history import source
+        result=build_observation_metrics(self.telemetry(),self.observation())
+        for version in ('observed-metrics-v4','observed-metrics-v5'):
+            for absent in ('incidents','lap_quality'):
+                value=copy.deepcopy(result);value['calculation_version']=version
+                if version.endswith('v4'): value.pop('observation_contract_version')
+                value.pop(absent)
+                with self.assertRaises(ValueError): _metrics(value)
+        legacy=copy.deepcopy(result);legacy['calculation_version']='observed-metrics-v4'
+        legacy.pop('observation_contract_version')
+        self.assertNotIn('observation_contract_version',_metrics(legacy))
+        for version in ('observed-metrics-v2','observed-metrics-v3'):
+            older=copy.deepcopy(legacy);older['calculation_version']=version
+            older.pop('lap_quality');older.pop('incidents')
+            self.assertEqual(_metrics(older)['calculation_version'],version)
+        with tempfile.TemporaryDirectory() as folder:
+            store=DriverHistoryStore(Path(folder)/'legacy.sqlite3')
+            summary=source('legacy-v4');summary['observations'][0]['metrics']=legacy
+            store.record_source(summary)
+            before=store.path.read_bytes()
+            saved=store.report_snapshot('iracing')['drives'][0]['observations'][0]
+            self.assertEqual(saved['drive_id'],summary['observations'][0]['drive_id'])
+            self.assertEqual(saved['metrics']['calculation_version'],'observed-metrics-v4')
+            self.assertNotIn('observation_contract_version',saved['metrics'])
+            self.assertEqual(store.path.read_bytes(),before)
+
+    def test_invalid_current_support_and_ranges_refuse_before_storage(self):
+        from driver_history import _metrics
+        from analysis_support import observation_support
+        result=build_observation_metrics(self.telemetry(),self.observation())
+        descriptor=observation_support(['SessionTime'],10,10,source_units={'SessionTime':'s'},
+            source_stage='SDK_CHANNEL',window={'sample_range':[0,10]})
+        for change in ({'sample_count':0},{'coverage':.5},{'total_count':-1},
+                       {'source_stage':[]},{'window':{'source':'C:/private/drive.ibt'}}):
+            invalid=copy.deepcopy(result)
+            invalid['driving']['support']={'time_s':{**descriptor,**change}}
+            with self.assertRaises(ValueError): _metrics(invalid)
+        for span in ([10,0],[False,10],[-1,10],[0,10.5]):
+            invalid=copy.deepcopy(result);invalid['laps'][0]['sample_range']=span
+            with self.assertRaises(ValueError): _metrics(invalid)
     def telemetry(self, *, times=None, game='iracing'):
         times = np.array(times if times is not None else np.arange(11) / 10.)
         count = len(times)
@@ -192,7 +250,7 @@ class DriverHistoryMetricsTests(unittest.TestCase):
                 original = copy.deepcopy(telemetry.channels)
                 result = build_observation_metrics(telemetry, self.observation())
                 driving, lap = result['driving'], result['laps'][0]
-                self.assertEqual(result['calculation_version'], 'observed-metrics-v4')
+                self.assertEqual(result['calculation_version'], 'observed-metrics-v5')
                 self.assertEqual(driving['status'], 'PARTIAL')
                 self.assertEqual(driving['replay_status'], 'UNKNOWN')
                 self.assertIn('REPLAY_STATE_UNAVAILABLE', driving['reason_codes'])
@@ -399,7 +457,7 @@ class DriverHistoryMetricsTests(unittest.TestCase):
         telemetry.channels.pop('IsReplayPlaying')
         after = build_observation_metrics(telemetry, self.observation(), start_idx=6)
         joined = merge_observation_metrics(before, after)
-        self.assertEqual(joined['calculation_version'], 'observed-metrics-v4')
+        self.assertEqual(joined['calculation_version'], 'observed-metrics-v5')
         self.assertEqual(joined['driving']['status'], 'PARTIAL')
         self.assertEqual(joined['driving']['replay_status'], 'UNKNOWN')
         self.assertEqual(joined['driving']['intervals'], [[0., .4], [.6, 1.]])

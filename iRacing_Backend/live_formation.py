@@ -228,10 +228,12 @@ def history_facts(race, analysed, track_temp_c, races=0, known=True):
 
 class FormationBrief:
     ROLLING_MPS = 5.          # slower than this the car is waiting on the grid, not on its formation lap
+    GRID_STOP_MPS, GRID_HOLD_S, GRID_GAP_S = .5, .75, .5
     FIRST_AT, LAST_AT = .02, .78   # of the lap driven: where the first call and the send-off belong
     PAUSE_S = 6.              # at least this much quiet after a call, however the lap is paced
     SENTENCE_S = 3.2          # how long a sentence is taken to last
     LINE_TIME_SHORTAGE = '스타트라인까지 남은 시간이 부족해 남은 안내를 생략했습니다.'
+    POSITION_UNCERTAIN = '위치 점프 또는 연결 공백으로 이번 구간의 안내를 중지했습니다.'
 
     def __init__(self, calls=DEFAULT_CALLS):
         self.calls = calls
@@ -251,6 +253,42 @@ class FormationBrief:
         self.blocked = None
         self.completed = False
         self.planned_calls = self.calls
+        self.corrections = self.crossings = self.queued = 0
+        self.last_speed = self.block_code = self.track_length = None
+        self.interrupted = False
+        self.waiting_for_radio = False
+        self._first_roll = False
+        self._grid_wait = None
+
+    def _grid_rollout(self, at, speed, pct, length):
+        """Keep the jump veto until a stationary grid and a continuous rollout are both observed."""
+        since, anchor, stable, budget, furthest = self._grid_wait
+        self._grid_wait = None
+        dt = at - self.last_at
+        distance = (pct - self.last_pct) * length
+        if not 0 <= dt <= self.GRID_GAP_S:
+            self.block_code = 'source_gap'
+            return False
+        if dt == 0 and (distance or speed != self.last_speed):
+            return False
+        # Spend the position tolerance only once, even at high sample rates.
+        travel = max(speed, self.last_speed) * dt
+        budget += travel
+        if (distance > travel + 2. or (pct - anchor) * length > budget + 2.
+                or pct < furthest - 1. / length):
+            return False
+        if speed <= self.GRID_STOP_MPS:
+            if not anchor - 1. / length <= pct <= anchor + 1. / length:
+                return False
+            stable = at - since >= self.GRID_HOLD_S
+            budget = 0.
+        elif not stable or speed > 2 * self.ROLLING_MPS:
+            return False
+        elif speed >= self.ROLLING_MPS:
+            return pct > anchor
+        self._grid_wait = since, anchor, stable, budget, max(furthest, pct)
+        self.last_at, self.last_pct, self.last_speed = at, pct, speed
+        return False
 
     def planned(self, known, run_id):
         """This lap's calls: the race first, the send-off last, the rest drawn anew for each race."""
@@ -276,46 +314,114 @@ class FormationBrief:
         if run_id != self.run:
             self.reset()
             self.run = run_id
+        if self.completed:
+            return None
         if sample.get('session_state') != 3:
-            if self.active and sample.get('session_state') == 4:
+            if sample.get('session_state') in (4, 5, 6):
                 self.completed = True
             self.active = False
+            self._first_roll = False
+            self._grid_wait = None
             self.last_pct = self.last_at = None
             return None
-        if not self.active:
-            self.reset()
-            self.run, self.active = run_id, True
+        self.active = True
         if self.planned_calls != self.calls:
             self.reset()
             self.run, self.active = run_id, True
         speed, pct = finite(sample.get('speed_mps')), finite(sample.get('distance_pct'))
-        rolling = (sample.get('session_state') == 3 and sample.get('on_pit_road') is False and sample.get('on_track') is True
-                   and sample.get('is_replay') is False and speed is not None and speed >= self.ROLLING_MPS
-                   and pct is not None and 0 <= pct < 1)
-        if not rolling:
-            self.last_pct = None
-            return None
+        valid = (sample.get('on_pit_road') is False and sample.get('on_track') is True
+                 and sample.get('is_replay') is False and speed is not None and speed >= 0
+                 and pct is not None and 0 <= pct < 1)
+        rolling = valid and speed >= self.ROLLING_MPS
         at = finite(sample.get('session_time'))
+        length = finite(facts.get('track_length_m'))
+        if length and length > 0:
+            self.track_length = length
+        else:
+            length = self.track_length
+        # The first rolling frame can precede grid placement. Only its immediate
+        # successor can start this check. LiveReporting can visit each frame twice.
+        if sample.get('lmu_scoring_held') is True:
+            # Do not advance distance or refresh the last observation on held scoring.
+            # A later fresh sample still has to pass the time and continuity checks.
+            self.interrupted = True
+            self._grid_wait = None
+            self._first_roll = False
+            return None
+        grid_ok = (valid and at is not None and length is not None and length > 0
+                   and finite(sample.get('session_flags')) in (0, 0x10000000))
+        if self._grid_wait is not None:
+            if not grid_ok:
+                self._grid_wait = None
+                return None
+            if not self._grid_rollout(at, speed, pct, length):
+                return None
+            # Start at the observed rolling position, with no credit for the
+            # jump, slow approach or line crossing. Keep the original plan.
+            self.block_code = self.blocked = None
+            self.origin, self.span = pct, 1. - pct
+            self.last_pct = self.last_at = None
+        elif self._first_roll:
+            if valid and speed <= self.GRID_STOP_MPS and .2 <= abs(pct - self.origin) <= .8:
+                self._first_roll = False
+                dt = at - self.last_at if at is not None else None
+                self.block_code = 'position_jump' if dt is not None and 0 <= dt <= 2 else 'source_gap'
+                self.blocked = self.POSITION_UNCERTAIN
+                if grid_ok and 0 < dt <= self.GRID_GAP_S:
+                    self._grid_wait = at, pct, False, 0., pct
+                    self.last_at, self.last_pct, self.last_speed = at, pct, speed
+                return None
+            self._first_roll = grid_ok and (at, pct, speed) == (self.last_at, self.last_pct, self.last_speed)
         at = now if at is None else at
+        # Track a slow crossing once underway, but do not start speaking at a crawl.
+        if not rolling:
+            if (self.last_at is None or sample.get('on_pit_road') is not False
+                    or sample.get('on_track') is not True or sample.get('is_replay') is not False
+                    or not 0 <= at - self.last_at <= 2):
+                self.last_pct = self.last_at = None
+                return None
+            self.interrupted = True
+            if (pct is None or not 0 <= pct < 1 or speed is None or speed <= 0
+                    or not length or length <= 0):
+                return None
         if self.origin is None:
             self.origin, self.span = pct, 1 - pct
+            self._first_roll = grid_ok and speed <= 2 * self.ROLLING_MPS
         crossed = False
         if self.last_pct is not None:
-            step = (pct - self.last_pct) % 1
-            if step >= .2 or self.last_at is not None and not 0 <= at - self.last_at <= 2:
-                self.blocked = '위치 점프 또는 연결 공백으로 이번 구간의 안내를 중지했습니다.'
-            else:
+            # A fresh scoring anchor can be a little behind the projected
+            # position. Keep the furthest confirmed point, including at wrap,
+            # so oscillation cannot add distance or count another crossing.
+            step = pct - self.last_pct
+            if step < -.5:
+                step += 1.
+            elif step > .5:
+                step -= 1.
+            continuous = 0 <= at - self.last_at <= 2
+            tolerance = min(.001, 5. / length) if length and length > 0 else .001
+            if continuous and -tolerance <= step < 0:
+                if self.last_at != at:
+                    self.corrections += 1
+                self.last_at = at
+                return None
+            if not continuous or not 0 <= step < .2:
+                self.block_code = 'position_jump' if continuous else 'source_gap'
+                self.blocked = self.POSITION_UNCERTAIN
+            elif (not self.interrupted or (length and length > 0 and
+                    step * length <= max(self.last_speed, speed) * (at - self.last_at) + 2.)):
                 self.driven += step
                 crossed = pct < self.last_pct
-        self.last_pct, self.last_at = pct, at
+        self.last_pct, self.last_at, self.last_speed = pct, at, speed
+        self.interrupted = not rolling
         if crossed and self.blocked in (None, self.LINE_TIME_SHORTAGE):
             # A grid can be just before the line. Crossing it while the sim
             # still confirms parade laps is a continuation, not the race start.
             # Extend only after observing the crossing; late/short segments
             # retain their conservative pre-line budget. Gaps/jumps stay vetoes.
-            self.span += 1.
-            self.blocked = None
-        if self.blocked or self.completed:
+            self.crossings += 1
+            self.span = self.driven + (1. - pct)
+            self.blocked = self.block_code = None
+        if self.blocked or not rolling:
             return None
         if not allow_output:
             return None
@@ -334,13 +440,23 @@ class FormationBrief:
         if not chosen:
             self.said += 1
             return None
-        length = finite(facts.get('track_length_m'))
-        if length and (self.span - self.driven) * length / speed < len(chosen) * self.SENTENCE_S + 2:
+        # Never budget more than the distance to the next line, even if
+        # a stop or rejected position update left accumulated progress behind.
+        remaining = min(self.span - self.driven, 1. - pct)
+        if length and remaining * length / speed < len(chosen) * self.SENTENCE_S + 2:
+            self.block_code = 'line_time_shortage'
             self.blocked = self.LINE_TIME_SHORTAGE
             return None
         self.said += 1
         self.next_at = now + len(chosen) * self.SENTENCE_S + self.PAUSE_S
         return topic[0], topic[1], chosen
+
+    def diagnostics(self):
+        """Bounded counters only. A queue entry is not evidence of playback."""
+        return dict(calls=self.calls, planned=len(self.plan or ()), queued=self.queued,
+                    crossings=self.crossings, corrections=self.corrections,
+                    blocked=self.block_code, waiting_for_radio=self.waiting_for_radio,
+                    completed=self.completed)
 
     def view(self):
         return {'planned': len(self.plan or []), 'generated': self.said, 'origin_pct': self.origin,

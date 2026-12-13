@@ -17,7 +17,8 @@ const item = { id: 'review:1', key: 'pit_exit', text: '피트 출구입니다.',
   priority: 2, serial: 1, run_id: 'review', expires_in_ms: 10000, alert_categories: ['spotter.pit'] };
 const frame = (events = [item]) => ({ type: 'spotter', active: true, occupied: false,
   raw_state: 1, state: 1, serial: 1, run_id: 'review',
-  radio: { connected: true, run_id: 'review', quiet: true, session_time: 10, events }, events: [] });
+  radio: { connected: true, run_id: 'review', quiet: true, session_time: 10, events,
+    workload_in_s: 8, lap_window: { safe: true, traffic: 'CLEAR' } }, events: [] });
 const send = message => sockets[0].onmessage({ data: JSON.stringify(message) });
 const wrapper = ({ children }) => <GameContext.Provider value={{ selectedGame: 'iracing', activeGame: 'iracing', liveGame: 'iracing' }}>{children}</GameContext.Provider>;
 
@@ -30,7 +31,8 @@ beforeEach(() => {
   });
   global.WebSocket = jest.fn(() => { const socket = { close: jest.fn() }; sockets.push(socket); return socket; });
   global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
-    ? { event: item, audio_base64: 'test-clip' }
+    ? { event: item, audio_base64: 'test-clip', audio_timing: { version: 1, basis: 'selected_audio_bytes', duration_s: 1,
+      part_seconds: [1], part_sha256: ['a'.repeat(64)] } }
     : { voice: 'Fenrir', clips: { test: { audio_base64: 'test' } } } }));
 });
 afterEach(() => {

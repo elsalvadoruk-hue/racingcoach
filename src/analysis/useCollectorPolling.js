@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
 export function useCollectorPolling({
+  captureOwner,
   collectorAutoContextRef, collectorHandledJobRef, collectorTerminalRetryRef, garage61Collector,
   loadExternalReferences, loadGarage61CollectorStatus, maybeStartGarage61Collection, pitRule,
   selectedFileRef, sessionMode, setPendingReferences
@@ -31,16 +32,18 @@ export function useCollectorPolling({
       if (cancelled || stopped || inFlight) return;
       inFlight = true;
       let nextDelayMs = 5000;
+      const filename = selectedFileRef.current;
+      const owner = captureOwner();
+      const current = () => !cancelled && owner() && selectedFileRef.current === filename;
 
       try {
-        const filename = selectedFileRef.current;
         if (!filename) {
           stopPolling();
           return;
         }
 
-        const payload = await loadGarage61CollectorStatus(filename);
-        if (cancelled) return;
+        const payload = await loadGarage61CollectorStatus(filename, current);
+        if (!current() || !payload) return;
         const job = payload?.job;
         if (!job?.job_id) {
           nextDelayMs = 5000;
@@ -67,8 +70,8 @@ export function useCollectorPolling({
         const currentContext = payload?.health?.context?.context_key;
         if (job.context_key && currentContext && job.context_key !== currentContext) {
           collectorHandledJobRef.current = job.job_id;
+          void maybeStartGarage61Collection(filename, null, current);
           stopPolling();
-          void maybeStartGarage61Collection(filename);
           return;
         }
 
@@ -82,11 +85,8 @@ export function useCollectorPolling({
         // runAnalysis's callback identity. In v2.7.0 that restarted this effect
         // before terminal handling could finish, producing an endless status /
         // external-reference request loop and preventing the final /api/analyze.
-        const referencePayload = await loadExternalReferences(filename, false);
-        if (cancelled || selectedFileRef.current !== filename) {
-          stopPolling();
-          return;
-        }
+        const referencePayload = await loadExternalReferences(filename, false, current);
+        if (!current() || !referencePayload) return;
 
         const expectedCached = Number(
           job.context_csv_count ?? job.cached_csv_count ?? job.downloaded_count ?? 0
@@ -116,6 +116,9 @@ export function useCollectorPolling({
         nextDelayMs = 5000;
       } finally {
         inFlight = false;
+        // A revoked flight only releases single-flight and schedules a fresh GET;
+        // its payload, terminal retry delay and publications cannot continue.
+        if (!current()) nextDelayMs = 5000;
         if (!cancelled && !stopped) schedule(nextDelayMs);
       }
     };
@@ -125,7 +128,7 @@ export function useCollectorPolling({
       cancelled = true;
       stopPolling();
     };
-  }, [garage61Collector?.job?.job_id, garage61Collector?.job?.busy, garage61Collector?.job?.state,
+  }, [captureOwner, garage61Collector?.job?.job_id, garage61Collector?.job?.busy, garage61Collector?.job?.state,
     loadExternalReferences, loadGarage61CollectorStatus, maybeStartGarage61Collection, pitRule, sessionMode,
     collectorAutoContextRef, collectorHandledJobRef, collectorTerminalRetryRef, selectedFileRef, setPendingReferences]);
 }

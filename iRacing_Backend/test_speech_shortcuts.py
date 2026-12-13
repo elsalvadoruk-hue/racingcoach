@@ -1,3 +1,4 @@
+from test_radio_button_budget import InlineReader
 import asyncio
 import json
 from pathlib import Path
@@ -171,7 +172,7 @@ class ShortcutTests(unittest.TestCase):
                         return {code for code,*_ in bindings} if self.pressed else set()
                     def close(self):pass
                 with patch('radio_button_input.WindowsButtons',Native):
-                    asyncio.run(buttons.pump())
+                    asyncio.run(buttons.pump(InlineReader(buttons)))
                 self.assertTrue(all(KEY['code'] in codes for codes in assigned))
                 for queue in (local,cloud):
                     self.assertEqual([queue.get_nowait()['down'] for _ in range(queue.qsize())],[True,False])

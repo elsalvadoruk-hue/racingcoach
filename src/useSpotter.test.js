@@ -10,12 +10,18 @@ import { playBeep } from './drillBeeps';
 
 jest.mock('./drillBeeps', () => ({ ...jest.requireActual('./drillBeeps'), playBeep: jest.fn() }));
 
+// Independent test pages use distinct API identities; production lanes never reset.
+let fixtureSerial = 0, fixtureApi;
 const originalFetch = global.fetch, originalSocket = global.WebSocket;
 let sockets, audio, manifest;
+const lapTiming = { version: 1, basis: 'selected_audio_bytes', duration_s: 1,
+  part_seconds: [1], part_sha256: ['a'.repeat(64)] };
 beforeEach(() => {
+  fixtureApi = `http://test-${++fixtureSerial}`;
   localStorage.clear();
   sockets = [];
   manifest = { voice: 'ko-KR-Chirp3-HD-Fenrir', clips: Object.fromEntries(['left', 'right', 'clear_left', 'unavailable', 'test'].map((key) => [key, { audio_base64: key, text: key }])) };
+  manifest.clips.test.audio_timing = lapTiming;
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => manifest }));
   global.WebSocket = jest.fn(() => { const socket = { close: jest.fn() }; sockets.push(socket); return socket; });
   audio = { play: jest.fn(async (_encoded, _mime, options) => { options?.onStatus?.('started'); return true; }), setPriorityGate: jest.fn(), cancelPriority: jest.fn(), muted: false, volume: 1 };
@@ -29,10 +35,10 @@ const enable = async (result) => act(async () => result.current.toggle());
 
 test('prepared audio is prefetched during other playback and reuses cache only after the live window opens',async()=>{
   audio.audioBusy=jest.fn(()=>true);
-  const {result,unmount}=renderHook(()=>useSpotter('http://test',audio));
+  const {result,unmount}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);
   const event=radioEvent('straight_brief');
-  global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prefetched'})}));
+  global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prefetched',audio_timing:lapTiming})}));
   await act(async()=>send(sockets[0],radioFrame([event])));
   expect(global.fetch.mock.calls[0][0]).toContain('/render?prepared=1');
   expect(audio.play).not.toHaveBeenCalled();
@@ -45,7 +51,7 @@ test('prepared audio is prefetched during other playback and reuses cache only a
 
 test('a prepared-only cache miss backs off instead of polling the render route on every frame',async()=>{
   audio.audioBusy=jest.fn(()=>true);
-  const {result,unmount}=renderHook(()=>useSpotter('http://test',audio));
+  const {result,unmount}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);
   const event=radioEvent('straight_brief');
   global.fetch=jest.fn(async()=>({ok:true,json:async()=>({busy:true,prepared_unavailable:true})}));
@@ -61,7 +67,7 @@ test.each(['banter', 'oval'])('%s candidates are observed once without audio, re
   const method = kind === 'oval' ? 'observeOval' : 'observeBanter';
   recordDelivery[method] = jest.fn();
   audio.audioBusy = () => false;
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   const message = frame(1, null, { radio: { run_id: 'run', session_time: 20, events: [] },
     [kind === 'oval' ? 'oval_shadow' : 'banter_shadow']: [{ run_id: 'run', candidate_id: 'one', session_time: 19 }, { run_id: 'old', candidate_id: 'old' }] });
@@ -77,7 +83,7 @@ test.each(['banter', 'oval'])('%s candidates are observed once without audio, re
 test('an optional shadow observer failure leaves overlap warnings working', async () => {
   const recordDelivery = jest.fn();
   recordDelivery.observeBanter = () => { throw Error('synthetic'); };
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], frame(2, 'left', { radio: { run_id: 'run', session_time: 20, events: [] },
     banter_shadow: [{ run_id: 'run', candidate_id: 'one', session_time: 19 }] }));
@@ -87,7 +93,7 @@ test('an optional shadow observer failure leaves overlap warnings working', asyn
 test.each([true, false])('oval overlap uses optional cached audio when present=%s and logs the actual fallback', async (available) => {
   const recordDelivery = jest.fn();
   if (available) manifest.clips.oval_inside = { text: '안쪽 차량.', audio_base64: 'inside-audio' };
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], frame(2, null, { profile: 'ASPHALT_OVAL', current_audio_key: 'oval_inside',
     events: [{ serial: 1, key: 'left', audio_key: 'oval_inside', text: '안쪽 차량.', state: 2, run_id: 'run', expires_in_ms: 500 }] }));
@@ -99,7 +105,7 @@ test.each([true, false])('oval overlap uses optional cached audio when present=%
 
 test('oval ready reconnect uses the current side clip and a profile change invalidates it', async () => {
   manifest.clips.oval_outside = { text: '바깥쪽 차량.', audio_base64: 'outside-audio' };
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, null, { type: 'ready', profile: 'ASPHALT_OVAL', current_key: 'left', current_audio_key: 'oval_outside' }));
   expect(audio.play).toHaveBeenCalledWith('outside-audio', 'audio/mpeg', expect.any(Object));
@@ -111,7 +117,7 @@ test('oval ready reconnect uses the current side clip and a profile change inval
 
 test('an oval raw clear candidate keeps the confirmed overlap audio until confirmation', async () => {
   manifest.clips.oval_inside = { text: '안쪽 차량.', audio_base64: 'inside-audio' };
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, null, { type: 'ready', profile: 'ASPHALT_OVAL', current_key: 'left', current_audio_key: 'oval_inside' }));
   const valid = audio.play.mock.calls[0][2].valid, calls = audio.cancelPriority.mock.calls.length;
@@ -123,10 +129,11 @@ test('editing LMU preserves iRacing settings and resends the connected game on t
   localStorage.setItem('iracing.spotter.settings', JSON.stringify({ repeat_seconds: 5 }));
   let context = { selectedGame: 'lmu', activeGame: 'iracing', liveGame: 'iracing' };
   const wrapper = ({ children }) => <GameContext.Provider value={context}>{children}</GameContext.Provider>;
-  const { result, rerender } = renderHook(() => useSpotter('http://test', audio), { wrapper });
+  const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio), { wrapper });
   expect(result.current.settings.repeat_seconds).toBe(5);
   await act(async () => result.current.changeSettings({ repeat_seconds: 2 }));
-  expect(global.fetch).not.toHaveBeenCalled();
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/prepare'))).toHaveLength(0);
+  expect(JSON.parse(global.fetch.mock.calls[0][1].body).repeat_seconds).toBe(5);
   expect(JSON.parse(localStorage.getItem('iracing.spotter.settings.lmu')).repeat_seconds).toBe(2);
   expect(JSON.parse(localStorage.getItem('iracing.spotter.settings')).repeat_seconds).toBe(5);
   await enable(result);
@@ -136,8 +143,8 @@ test('editing LMU preserves iRacing settings and resends the connected game on t
   rerender();
   await waitFor(() => expect(sockets).toHaveLength(2));
   const put = global.fetch.mock.calls.filter(([, options]) => options.method === 'PUT');
-  expect(put).toHaveLength(1);
-  expect(JSON.parse(put[0][1].body).repeat_seconds).toBe(2);
+  expect(put).toHaveLength(2); // Initial explicit reconciliation, then the new game.
+  expect(JSON.parse(put[1][1].body).repeat_seconds).toBe(2);
   expect(oldSocket.close).toHaveBeenCalled();
   send(sockets[1], frame(2, 'left'));
   expect(audio.play).toHaveBeenCalledWith('left', 'audio/mpeg', expect.any(Object));
@@ -146,12 +153,14 @@ test('editing LMU preserves iRacing settings and resends the connected game on t
 });
 
 test('only explicit enable prepares clips and starts a dedicated websocket without a microphone', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
-  expect(global.fetch).not.toHaveBeenCalled(); expect(sockets).toHaveLength(0);
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/prepare'))).toHaveLength(0);
+  expect(sockets).toHaveLength(0);
   await enable(result);
-  expect(global.fetch).toHaveBeenCalledWith('http://test/api/live-coach/spotter/prepare', expect.objectContaining({ method: 'POST',
-    body: JSON.stringify(result.current.settings) }));
-  expect(global.WebSocket).toHaveBeenCalledWith('ws://test/api/live-coach/spotter/events?compact=1');
+  expect(global.fetch).toHaveBeenCalledWith(`${fixtureApi}/api/live-coach/spotter/prepare`, expect.objectContaining({ method: 'POST',
+    body: JSON.stringify({ ...result.current.settings, voice_packs: {}, custom_pack: null, brief_playback: { rate: 1.3, spotterRate: 1.15, pitwallRate: 1.15 } }) }));
+  expect(global.WebSocket).toHaveBeenCalledWith(`${fixtureApi.replace('http:', 'ws:')}/api/live-coach/spotter/events?compact=1`);
   expect(result.current.voice).toBe('Fenrir');
   send(sockets[0], frame(2, 'left'));
   expect(audio.setPriorityGate).toHaveBeenCalledWith(true);
@@ -164,7 +173,7 @@ test('only explicit enable prepares clips and starts a dedicated websocket witho
 });
 
 test('disabling overlap retains the visual picture and releases the priority gate without replaying a suppressed serial', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   await act(async () => result.current.changeSettings({ alerts: { ...result.current.settings.alerts, overlap: false } }));
   send(sockets[0], frame(2, 'left'));
@@ -179,7 +188,7 @@ test('disabling overlap retains the visual picture and releases the priority gat
 
 test('a setting change rejects in-flight multipart audio even after the switch is enabled again', async () => {
   let wallAlerts = { battle: true }, finish;
-  const { result, rerender } = renderHook(() => useSpotter('http://test', audio, { wallAlerts }));
+  const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio, { wallAlerts }));
   await enable(result);
   global.fetch.mockImplementation(async (url) => url.endsWith('/render') ? new Promise(resolve => { finish = resolve; }) : { ok: true, json: async () => ({}) });
   const event = { id: 'run:10', key: 'lap_time', engineer: 'spotter', priority: 2, serial: 10, run_id: 'run', expires_in_ms: 10000,
@@ -195,7 +204,7 @@ test('a setting change rejects in-flight multipart audio even after the switch i
 
 test('spotter-owned results remain selectable when pitwall is stopped, regardless of the speaking role', async () => {
   const wallAlerts = { battle: true };
-  const { result } = renderHook(() => useSpotter('http://test', audio, { specialists: false, wallAlerts }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { specialists: false, wallAlerts }));
   await enable(result);
   const event = { id:'run:11', key:'race_result', engineer:'race', priority:2, serial:11, run_id:'run', expires_in_ms:10000,
     alert_categories:['spotter.result'] };
@@ -207,7 +216,7 @@ test('spotter-owned results remain selectable when pitwall is stopped, regardles
 test.each(['basic','short','custom','prepared-default'])('finish uses the prepared %s spotter clip and keeps the measured rank visible', async mode => {
   const recordDelivery=jest.fn();
   manifest.clips.finish={audio_base64:`finish-${mode}`,text:'체커드 플래그. 경기 종료 표시 확인.'};
-  const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio,{recordDelivery}));
   await enable(result);
   const event={id:'run:finish',key:'race_result',audio_key:'finish',cached:true,prepared_only:true,
     variant:0,engineer:'spotter',priority:2,serial:1,run_id:'run',expires_in_ms:10000,
@@ -228,7 +237,7 @@ test('spotter warms the selected pit-entry variants and plays the current event 
   const second = { audio_base64: 'pit-second', text: '피트로드입니다.' };
   manifest.clips.pit_enter = { variants: [first, second] };
   audio.preparePitEntry = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   expect(audio.preparePitEntry).toHaveBeenCalledWith(['pit-first', 'pit-second']);
   const event = { id: 'run:pit', key: 'pit_enter', cached: true, variant: 1, engineer: 'spotter', priority: 2,
@@ -242,7 +251,7 @@ test('spotter warms the selected pit-entry variants and plays the current event 
 test.each(['overlap','finish'])('missing prepared %s audio can recover on the next explicit start without rendering',async missing=>{
   const recordDelivery=jest.fn();
   delete manifest.clips.right;
-  const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio,{recordDelivery}));
   await enable(result);
   const event={id:'run:finish',key:'race_result',audio_key:'finish',cached:true,prepared_only:true,
     variant:0,engineer:'spotter',priority:2,serial:1,run_id:'run',expires_in_ms:10000,
@@ -265,7 +274,7 @@ test.each(['overlap','finish'])('missing prepared %s audio can recover on the ne
 });
 
 test('stale, mismatched and duplicate events cannot replay old directions', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   send(sockets[0], frame(2, 'left'));
@@ -277,7 +286,7 @@ test('stale, mismatched and duplicate events cannot replay old directions', asyn
 
 test('mute suppresses audio but preserves visual spotting and normal audio priority gate', async () => {
   audio.muted = true;
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   expect(result.current.view.last_text).toBe('left');
@@ -287,7 +296,7 @@ test('mute suppresses audio but preserves visual spotting and normal audio prior
 
 test('a short socket loss stays silent and reconnect starts with the current direction', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   act(() => sockets[0].onclose());
@@ -305,7 +314,7 @@ test('a short socket loss stays silent and reconnect starts with the current dir
 
 test('a brief frame gap cancels stale directions and recovers on the same socket', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   const valid = audio.play.mock.calls[0][2].valid;
@@ -324,7 +333,7 @@ test('a brief frame gap cancels stale directions and recovers on the same socket
 
 test('repeated short frame gaps do not announce a stopped spotter', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   for (let i = 0; i < 8; i += 1) {
     send(sockets[0], radioFrame([]));
@@ -344,7 +353,7 @@ test('a stale socket cannot announce stopped guidance when the source health is 
     ?{ok:true,json:async()=>({version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'})}
     :fallback(url,...args));
   const recordDelivery=jest.fn();
-  const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio,{recordDelivery}));
   await enable(result);
   send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(4000));
@@ -366,7 +375,7 @@ test('recovery before source verification completes cannot play a late loss noti
   global.fetch=jest.fn((url,...args)=>url.endsWith('/spotter/link-health')
     ?new Promise(resolve=>{finishHealth=()=>resolve({ok:true,json:async()=>({version:1,connected:false,state:'WAITING'})});})
     :fallback(url,...args));
-  const {result}=renderHook(()=>useSpotter('http://test',audio));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);send(sockets[0],radioFrame([]));
   sockets[0].close.mockImplementation(()=>sockets[0].onclose());
   await act(async()=>jest.advanceTimersByTime(3700));
@@ -382,7 +391,7 @@ test('a source verification request is bounded and cancelled on unmount',async()
   const fallback=global.fetch;
   global.fetch=jest.fn((url,options,...args)=>url.endsWith('/spotter/link-health')
     ?(signal=options.signal,new Promise(()=>{})):fallback(url,options,...args));
-  const view=renderHook(()=>useSpotter('http://test',audio));
+  const view=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(view.result);send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(3700));
   expect(signal?.aborted).toBe(false);
@@ -400,7 +409,7 @@ test('repeated minute-scale socket stalls stay silent while fresh source health 
   global.WebSocket=jest.fn(()=>{
     const socket={close:jest.fn(()=>socket.onclose?.())};sockets.push(socket);return socket;
   });
-  const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio,{recordDelivery}));
   await enable(result);
   for(let cycle=0;cycle<3;cycle+=1){
     for(let sample=0;sample<126;sample+=1){
@@ -422,7 +431,7 @@ test('an unresponsive source-health read aborts and stays silent',async()=>{
   const fallback=global.fetch;
   global.fetch=jest.fn((url,options,...args)=>url.endsWith('/spotter/link-health')
     ?(signal=options.signal,new Promise(()=>{})):fallback(url,options,...args));
-  const {result}=renderHook(()=>useSpotter('http://test',audio));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(3700));
   expect(audio.play).not.toHaveBeenCalled();expect(signal.aborted).toBe(false);
@@ -439,7 +448,7 @@ test('fresh explicit pause from source health cancels the pending loss notice',a
   global.fetch=jest.fn(async(url,...args)=>url.endsWith('/spotter/link-health')
     ?{ok:true,json:async()=>({version:1,connected:false,state:'WAITING',link_state:'OFF_TRACK',sample_age_s:null})}
     :fallback(url,...args));
-  const {result}=renderHook(()=>useSpotter('http://test',audio,{recordDelivery}));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio,{recordDelivery}));
   await enable(result);send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(4000));
   expect(audio.play).not.toHaveBeenCalled();
@@ -454,7 +463,7 @@ test('a healthy source observation expires if transport never recovers and a lat
       ?{version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'}
       :{version:1,connected:false,state:'WAITING',link_state:'DISCONNECTED',sample_age_s:null}}
     :fallback(url,...args));
-  const {result}=renderHook(()=>useSpotter('http://test',audio));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(3700));
   expect(checks).toBe(1);expect(audio.play).not.toHaveBeenCalled();
@@ -472,7 +481,7 @@ test('a fresh source-loss frame after verified transport trouble starts a new so
       ?{version:1,connected:true,state:'CONNECTED',link_state:'DRIVING',sample_age_s:.02,game:'iracing',run_id:'run'}
       :{version:1,connected:false,state:'WAITING',link_state:'DISCONNECTED',sample_age_s:null}}
     :fallback(url,...args));
-  const {result}=renderHook(()=>useSpotter('http://test',audio));
+  const {result}=renderHook(()=>useSpotter(fixtureApi,audio));
   await enable(result);send(sockets[0],radioFrame([]));
   await act(async()=>jest.advanceTimersByTime(3700));
   expect(sockets).toHaveLength(2);
@@ -486,7 +495,7 @@ test('a fresh source-loss frame after verified transport trouble starts a new so
 test('a sustained loss records once with the original session and closes the frozen socket once', async () => {
   jest.useFakeTimers();
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], radioFrame([]));
   act(() => jest.advanceTimersByTime(3600));
@@ -503,7 +512,7 @@ test('a sustained loss records once with the original session and closes the fro
 test('silent loss diagnosis rearms only after sustained fresh data', async () => {
   jest.useFakeTimers();
   const recordDelivery=jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio,{recordDelivery}));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio,{recordDelivery}));
   await enable(result);
   send(sockets[0], radioFrame([]));
   const remainDisconnected = async () => {
@@ -529,7 +538,7 @@ test('silent loss diagnosis rearms only after sustained fresh data', async () =>
 
 test('inactive telemetry gets a grace period but a connected pit-lane radio needs no loss notice', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([]));
   for (let i = 0; i < 10; i += 1) {
@@ -552,7 +561,7 @@ test('inactive telemetry gets a grace period but a connected pit-lane radio need
 
 test.each(['REPLAY', 'OFF_TRACK'])('explicit %s stays silent and resumes safety calls on the same socket', async linkState => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([]));
   // A source gap may precede the explicit end-of-drive observation.
@@ -576,7 +585,7 @@ test.each(['REPLAY', 'OFF_TRACK'])('explicit %s stays silent and resumes safety 
 
 test.each([undefined, 'UNKNOWN', 'DISCONNECTED'])('%s keeps inactive directions disabled without a voice notice', async linkState => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([]));
   for (let i = 0; i < 35; i += 1) {
@@ -590,7 +599,7 @@ test.each([undefined, 'UNKNOWN', 'DISCONNECTED'])('%s keeps inactive directions 
 
 test('a delayed packet invalidates old warnings without forcing a reconnect', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left', { sent_at: Date.now() / 1000 }));
   const valid = audio.play.mock.calls[0][2].valid;
@@ -606,7 +615,7 @@ test('a delayed packet invalidates old warnings without forcing a reconnect', as
 
 test('disabling cancels a pending loss notice', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([]));
   act(() => sockets[0].onclose());
@@ -617,7 +626,7 @@ test('disabling cancels a pending loss notice', async () => {
 });
 
 test('disabling invalidates callbacks and later enable reuses the loaded manifest', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   const valid = audio.play.mock.calls[0][2].valid;
@@ -633,10 +642,11 @@ test('disabling invalidates callbacks and later enable reuses the loaded manifes
 test('cancelled preparation cannot enable a spotter after its response arrives', async () => {
   let resolve;
   global.fetch = jest.fn(() => new Promise((done) => { resolve = done; }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   let pending;
   act(() => { pending = result.current.toggle(); });
   expect(result.current.preparing).toBe(true);
+  await waitFor(() => expect(resolve).toBeDefined());
   await enable(result);
   await act(async () => { resolve({ ok: true, json: async () => manifest }); await pending; });
   expect(result.current.enabled).toBe(false); expect(sockets).toHaveLength(0);
@@ -644,7 +654,7 @@ test('cancelled preparation cannot enable a spotter after its response arrives',
 
 test('preparation failure is visible and does not claim the spotter is enabled', async () => {
   global.fetch = jest.fn(async () => ({ ok: false, json: async () => ({ detail: '음성 연결 필요' }) }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   await waitFor(() => expect(result.current.error).toBe('음성 연결 필요'));
   expect(result.current.enabled).toBe(false); expect(sockets).toHaveLength(0);
@@ -653,10 +663,11 @@ test('preparation failure is visible and does not claim the spotter is enabled',
 const radioEvent = (key, extra = {}) => ({ id: `run:${key}`, serial: 1, key, text: key,
   engineer: 'spotter', priority: 1, run_id: 'run', cached: false, expires_in_ms: 15000, ...extra });
 const radioFrame = (events, quiet = true, extra = {}) => frame(1, null, { serial: 0,
-  radio: { connected: true, run_id: 'run', events, quiet }, ...extra });
+  radio: { connected: true, run_id: 'run', events, quiet, workload_in_s: 8, source_age_s: 0,
+    lap_window: { safe: quiet, traffic: 'CLEAR' } }, ...extra });
 
 test('off-course calls use the passage budget and never repeat a car already heard at the five-second transition', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'warning' }) }));
   const timed = radioEvent('reentry_approach', { expires_in_ms: 5700, priority: 2,
@@ -674,7 +685,7 @@ test('off-course calls use the passage budget and never repeat a car already hea
 });
 
 test('a routine rank waits for enough road and rechecks at audio start', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'rank' }) }));
   const rank = radioEvent('position', { speech_required_s: 3 });
@@ -697,7 +708,7 @@ test('a routine rank waits for enough road and rechecks at audio start', async (
 
 test('a recovered recording uses its longer budget after rendering and logs the actual words', async () => {
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   const rank = radioEvent('position', { speech_required_s: 2, spoken_text: 'Original phrase.' });
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({
@@ -722,7 +733,7 @@ test('a recovered recording uses its longer budget after rendering and logs the 
 
 test('selected whole audio duration replaces the text estimate at the applied role speed', async () => {
   audio.applied = { muted: false, volume: 1, spotterRate: 1.3, pitwallRate: 1, rate: 1.1 };
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('position', { speech_required_s: 9 });
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: { ...event }, audio_base64: 'selected',
@@ -739,7 +750,7 @@ test('selected whole audio duration replaces the text estimate at the applied ro
 });
 
 test.each([2, 3])('urgent priority %s bypasses whole sentence fit and can interrupt', async priority => {
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('red', { priority, speech_required_s: 30 });
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: { ...event }, audio_base64: 'urgent',
@@ -757,7 +768,7 @@ test.each([2, 3])('urgent priority %s bypasses whole sentence fit and can interr
 
 test('fresh overlap marks explicit safety preemption and becomes invalid after the frame expires', async () => {
   jest.useFakeTimers();
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   expect(audio.play).toHaveBeenCalledWith('left', 'audio/mpeg', expect.objectContaining({ priority: 3, interrupt: true, safety: 'overlap' }));
@@ -769,7 +780,7 @@ test('fresh overlap marks explicit safety preemption and becomes invalid after t
 });
 
 test('changing voice invalidates queued old payloads and their timing before the next playback window', async () => {
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('position', { speech_required_s: 9 });
   let voice = 'old';
@@ -789,7 +800,7 @@ test('changing voice invalidates queued old payloads and their timing before the
 
 test('brief rank uses gentle-steering road, records its budget and still rechecks workload before start', async () => {
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'brief-rank' }) }));
   const rank = radioEvent('position', { brief: true, speech_required_s: 3 });
@@ -813,7 +824,7 @@ test('brief rank uses gentle-steering road, records its budget and still recheck
 
 test('a pit wall completion blocks a prepared generic call before the server frame arrives', async () => {
   const receipts = createClassApproaches();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { classApproaches: receipts }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { classApproaches: receipts }));
   await enable(result);
   const notice = {cars:[5], side:'behind'};
   const event = radioEvent('traffic_faster_behind', {priority:2, cached:true, audio_key:'test', class_notice:notice});
@@ -828,7 +839,7 @@ test('a pit wall completion blocks a prepared generic call before the server fra
 
 test('a generic approach cannot suppress the actual blue flag for the same car', async () => {
   const receipts = createClassApproaches(), notice = { cars:[5], side:'behind' };
-  const { result } = renderHook(() => useSpotter('http://test', audio, { classApproaches:receipts }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { classApproaches:receipts }));
   await enable(result);
   receipts.remember('run',notice);
   const event=radioEvent('blue',{priority:2,cached:true,audio_key:'test',class_notice:notice});
@@ -839,9 +850,10 @@ test('a generic approach cannot suppress the actual blue flag for the same car',
 
 test('pit wall alone plays the selected race plan and leaves spotter and drill sounds off', async () => {
   const alerts = { race_pack: true };
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio,
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio,
     { specialists: true, racePlanEnabled: true, wallAlerts: alerts }));
   expect(result.current.enabled).toBe(false);
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'battle-audio' }) }));
   const plan = radioEvent('pack_fight', { group: 'race_plan', engineer: 'race', expires_in_ms: 2000 });
   await act(async () => send(sockets[0], radioFrame([radioEvent('green'), plan], true,
@@ -857,10 +869,11 @@ test.each([
   ['pit_cycle_ahead', 'pit_cycle'], ['fuel_defence', 'fuel_defence'], ['fuel_defence_target', 'fuel_defence'],
 ])('pit wall alone renders %s as a routine report for the selected category', async (key, category) => {
   const wallAlerts = { [category]: true };
-  const { result } = renderHook(() => useSpotter('http://test', audio, {
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, {
     specialists: true, racePlanEnabled: true, wallAlerts,
   }));
   expect(result.current.enabled).toBe(false);
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'strategy-audio' }) }));
   const event = radioEvent(key, { engineer: 'strategy', group: 'race_plan', expires_in_ms: 2000 });
   await act(async () => send(sockets[0], radioFrame([radioEvent('green'), event])));
@@ -881,11 +894,11 @@ test.each(['pit_cycle_behind', 'fuel_defence_feedback'])('%s yields to a new two
     return true;
   });
   const wallAlerts = { pit_cycle: true, fuel_defence: true };
-  const { result } = renderHook(() => useSpotter('http://test', audio, {
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, {
     specialists: true, racePlanEnabled: true, wallAlerts,
   }));
   await enable(result);
-  global.fetch = jest.fn(async url => ({ ok: true, json: async () => ({ event: {}, audio_base64: url.includes('lap_time') ? 'lap' : 'strategy' }) }));
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () => ({ event: {}, audio_base64: url.includes('lap_time') ? 'lap' : 'strategy', audio_timing: lapTiming }) }));
   const strategy = radioEvent(key, { engineer: 'strategy', group: 'race_plan', expires_in_ms: 2000 });
   await act(async () => send(sockets.at(-1), radioFrame([strategy])));
   expect(playing?.routineReport).toBe(true);
@@ -899,10 +912,11 @@ test.each(['pit_cycle_behind', 'fuel_defence_feedback'])('%s yields to a new two
 test.each([
   ['control_tc_more', false], ['setup_rear_arb_pit', false], ['control_tc_more', true],
 ])('pit wall alone delivers the selected %s recommendation during a clear window (compact=%s)', async (key, compact) => {
-  const { result } = renderHook(() => useSpotter('http://test', audio, {
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, {
     specialists: true, racePlanEnabled: true, wallAlerts: { tc: true, arb: true },
   }));
   expect(result.current.enabled).toBe(false);
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'setting' }) }));
   const event = radioEvent(key, { group: 'control_advice', engineer: 'coach' });
   const cars = { nearby: [{ close: true }] };
@@ -927,10 +941,10 @@ test.each([
 
 test('a hung routine render cannot occupy the lap preparation slot', async () => {
   const recordDelivery = jest.fn();
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   global.fetch = jest.fn(url => url.includes('position/render') ? new Promise(() => {})
-    : Promise.resolve({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap-audio' }) }));
+    : Promise.resolve({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap-audio', audio_timing: lapTiming }) }));
   const routine = radioEvent('position'), lap = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
   send(sockets[0], radioFrame([routine]));
   await act(async () => {});
@@ -944,7 +958,7 @@ test('a hung routine render cannot occupy the lap preparation slot', async () =>
 
 test('reviewed overlap takes cycle independently of the old wording variant count', async () => {
   manifest.clips.left = { reviewed: true, variants: [0,1,2].map(i => ({ text: 'left', audio_base64: `take${i}`, reviewed: true })) };
-  const { result, unmount } = renderHook(() => useSpotter('http://test', audio));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   for (let serial = 1; serial <= 4; serial += 1) {
     send(sockets[0], frame(2, null, { serial, events: [{ serial, key:'left', variant: serial % 2, state:2, run_id:'run', expires_in_ms:500 }] }));
@@ -958,7 +972,7 @@ test.each(['overlap', 'close_battle', 'coach_busy', 'audio_busy', 'render_busy']
   jest.useFakeTimers();
   const recordDelivery = jest.fn();
   audio.audioBusy = () => reason === 'audio_busy';
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery, busy: reason === 'coach_busy' }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery, busy: reason === 'coach_busy' }));
   await enable(result);
   if (reason === 'render_busy') {
     global.fetch = jest.fn(() => new Promise(() => {}));
@@ -967,8 +981,11 @@ test.each(['overlap', 'close_battle', 'coach_busy', 'audio_busy', 'render_busy']
   }
   const event = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
   const events = reason === 'render_busy' ? [radioEvent('position'),event] : [event];
+  if (['coach_busy', 'audio_busy'].includes(reason)) global.fetch = jest.fn(async () => ({ ok: true,
+    json: async () => ({ event: {}, audio_base64: 'lap', audio_timing: lapTiming }) }));
   const message = radioFrame(events, false, { occupied: reason === 'overlap', radio: {
     connected: true, run_id: 'run', events, quiet: false,
+    workload_in_s: 8, lap_window: { safe: true, traffic: reason === 'close_battle' ? 'BLOCKED' : 'CLEAR' },
     traffic: { nearby: reason === 'close_battle' ? [{ gap_estimate_s: .5 }] : [] },
   } });
   for (let i = 0; i < 9; i += 1) {
@@ -989,7 +1006,7 @@ test.each(['overlap', 'close_battle', 'coach_busy', 'audio_busy', 'render_busy']
 
 test('waiting history follows one event, resets for the next run and never reports per frame', async () => {
   const recordDelivery = jest.fn();
-  const { result, rerender } = renderHook(({ busy }) => useSpotter('http://test', audio, { busy, recordDelivery }), { initialProps: { busy: true } });
+  const { result, rerender } = renderHook(({ busy }) => useSpotter(fixtureApi, audio, { busy, recordDelivery }), { initialProps: { busy: true } });
   await enable(result);
   const event = radioEvent('personal_best', { cached: true, immediate: true, audio_key: 'test' });
   send(sockets[0], radioFrame([event]));
@@ -1000,7 +1017,8 @@ test('waiting history follows one event, resets for the next run and never repor
   await act(async () => { await Promise.resolve(); });
   expect(recordDelivery.mock.calls[0][0].waiting.reasons.coach_busy).toBe(2);
   const next = { ...event, id: 'next:personal_best', run_id: 'next' };
-  send(sockets[0], radioFrame([next],true,{ run_id:'next', radio:{ connected:true, run_id:'next',events:[next],quiet:true } }));
+  send(sockets[0], radioFrame([next],true,{ run_id:'next', radio:{ connected:true, run_id:'next',events:[next],quiet:true,
+    workload_in_s:8,lap_window:{safe:true,traffic:'CLEAR'} } }));
   await act(async () => { await Promise.resolve(); });
   const row = recordDelivery.mock.calls.find(([data]) => data.event_id === next.id);
   expect(row[0].waiting.reasons.coach_busy).toBeUndefined();
@@ -1016,7 +1034,7 @@ test.each(['preparing_audio', 'render_deferred', 'playback_pending', 'playback_d
     json: async () => url.endsWith('/render') ? { busy: true } : manifest }));
   if (reason === 'playback_pending') audio.play = jest.fn(() => new Promise(() => {}));
   if (reason === 'playback_declined') audio.play = jest.fn(async () => false);
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   const event = radioEvent('personal_best', { immediate: true, expires_in_ms: 2000,
     cached: ['playback_pending','playback_declined'].includes(reason), audio_key: 'test' });
@@ -1026,32 +1044,38 @@ test.each(['preparing_audio', 'render_deferred', 'playback_pending', 'playback_d
     act(() => jest.advanceTimersByTime(250));
   }
   send(sockets[0], radioFrame([]));
-  const row = recordDelivery.mock.calls.find(([data,status]) => data.event_id === event.id && status === 'expired');
+  const row = recordDelivery.mock.calls.find(([data,status]) => data.event_id === event.id && status === (reason === 'render_deferred' ? 'failed' : 'expired'));
   expect(row[0].waiting.reasons[reason]).toBeGreaterThan(0);
   if (reason === 'preparing_audio') {
     expect(row[0].playback).toMatchObject({ stage: 'preparation', started: false });
     expect(row[0].waiting.preparation).toMatchObject({ status: 'deadline_expired', limit: 'event_deadline', budget_ms: 2000 });
+  } else if (reason === 'render_deferred') {
+    expect(row[0].playback).toMatchObject({ stage: 'preparation', started: false });
+    expect(row[0].waiting.preparation.requests).toBe(3);
   } else expect(row[0].playback).toBeUndefined();
   expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(0);
 });
 
-test('immediate lap bypasses driving hold and the routine gap without raising safety priority', async () => {
+test('immediate lap waits for driving hold and retains normal safety priority', async () => {
   global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
-    ? { event: {}, audio_base64: 'lap-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+    ? { event: {}, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 })], false));
+  await act(async () => {});
+  expect(audio.play).not.toHaveBeenCalled();
+  send(sockets[0], radioFrame([radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 })], true));
   await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
   const options = audio.play.mock.calls[0][2];
   expect(options.priority).toBe(1);
   expect(options.interrupt).toBe(false);
   expect(options.valid()).toBe(true);
-  expect(options.workloadValid).toBeUndefined();
+  expect(options.workloadValid()).toBe(true);
   expect(options.startDeadline).toEqual(expect.any(Number));
 });
 
 test('disabling overlap speech does not allow a lap time during a physical overlap', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   await act(async () => result.current.changeSettings({ alerts: { ...result.current.settings.alerts, overlap: false } }));
   const event = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
@@ -1063,7 +1087,7 @@ test('disabling overlap speech does not allow a lap time during a physical overl
 
 test.each([{ close: true }, { side: 'ahead', gap_estimate_s: .5 }])('immediate lap respects close battle %j and expires without replay', async car => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
   send(sockets[0], radioFrame([event], false, { radio: { connected: true, run_id: 'run', events: [event],
@@ -1085,7 +1109,7 @@ test('lap render deadline is expiry rather than a slow server and late audio sta
   global.fetch = jest.fn(url => url.endsWith('/render') ? new Promise(resolve => { finish = resolve; })
     : Promise.resolve({ ok: true, json: async () => manifest }));
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   const event = radioEvent('lap_time', { immediate: true, expires_in_ms: 2000 });
   send(sockets[0], radioFrame([event]));
@@ -1105,7 +1129,7 @@ test('lap render deadline is expiry rather than a slow server and late audio sta
 test('near-expired lap skips render without counting a request or reporting server delay', async () => {
   jest.useFakeTimers();
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], radioFrame([radioEvent('lap_time', { immediate: true, expires_in_ms: 10 })]));
   await act(async () => {});
@@ -1120,7 +1144,7 @@ test('hung render times out and releases the next dynamic announcement', async (
   global.fetch = jest.fn(url => url.endsWith('/render') && ++count === 1 ? new Promise(() => {})
     : Promise.resolve({ ok: true, json: async () => url.endsWith('/render') ? { event: {}, audio_base64: 'next-audio' } : manifest }));
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   const event = radioEvent('position');
   send(sockets[0], radioFrame([event]));
@@ -1146,7 +1170,7 @@ test('session transition cancels a hung render immediately and late completion c
     requests.push(options);
     return new Promise(resolve => { if (requests.length === 1) finishOld = resolve; else finishNew = resolve; });
   });
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([radioEvent('position')]));
   await act(async () => {});
@@ -1164,8 +1188,8 @@ test('session transition cancels a hung render immediately and late completion c
 
 test('prepared routine speech waits until the hold allows a start while urgent spotting stays immediate', async () => {
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
-    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time', { text: '이번 랩은 1분 40초입니다.', brief: true });
   // The server folds the driver's hold into the flag: false while braking or shortly before it.
@@ -1186,8 +1210,8 @@ test('prepared routine speech waits until the hold allows a start while urgent s
 
 test('lap audio prepares before a short driving window and synthesis is reused once', async () => {
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
-    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time', { brief: true });
   send(sockets[0], radioFrame([event], false));
@@ -1201,7 +1225,7 @@ test('lap audio prepares before a short driving window and synthesis is reused o
 
 test('discarded undelivered calls record expiry reason without replaying', async () => {
   const recordDelivery = jest.fn();
-  const { result } = renderHook(() => useSpotter('http://test', audio, { busy: true, recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { busy: true, recordDelivery }));
   await enable(result);
   const event = radioEvent('lap_time', { expires_in_ms: 1 });
   send(sockets[0], radioFrame([event], false));
@@ -1213,8 +1237,8 @@ test('discarded undelivered calls record expiry reason without replaying', async
 
 test('routine lap report waits for quiet driving and is acknowledged once it was heard to the end', async () => {
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
-    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time');
   send(sockets[0], radioFrame([event], false));
@@ -1233,11 +1257,11 @@ test('routine lap report waits for quiet driving and is acknowledged once it was
 
 test('a call cut off by something more urgent is said again from the start, at most twice', async () => {
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
-    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio' } : manifest }));
+    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
   jest.spyOn(Date, 'now');
   let clock = 1000000;
   Date.now.mockImplementation(() => clock);
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time');
   const acks = () => global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack')).length;
@@ -1256,8 +1280,8 @@ test('a call cut off by something more urgent is said again from the start, at m
 
 test('a call the driver stopped himself is not repeated', async () => {
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
-    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+    url.endsWith('/render') ? { event: { id: 'run:lap_time' }, audio_base64: 'lap-audio', audio_timing: lapTiming } : manifest }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('lap_time');
   send(sockets[0], radioFrame([event]));
@@ -1273,7 +1297,7 @@ test('cached warning does not wait for a routine cloud synthesis and overlap inv
   let resolve;
   global.fetch = jest.fn((url) => url.endsWith('/render') ? new Promise((done) => { resolve = done; })
     : Promise.resolve({ ok: true, json: async () => manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const lap = radioEvent('lap_time');
   send(sockets[0], radioFrame([lap]));
@@ -1287,7 +1311,7 @@ test('cached warning does not wait for a routine cloud synthesis and overlap inv
 
 test('mute records dynamic basic text without synthesizing and specialist stop prevents detailed calls', async () => {
   audio.muted = true;
-  const { result } = renderHook(() => useSpotter('http://test', audio, { specialists: false }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { specialists: false }));
   await enable(result);
   send(sockets[0], radioFrame([radioEvent('repair_detail', { engineer: 'race' })]));
   expect(global.fetch).toHaveBeenCalledTimes(1);
@@ -1301,7 +1325,7 @@ test('driver-started drill speech plays with pit-wall reports off and still expi
   const event = radioEvent('drill_ready', { engineer: 'coach', priority: 2 });
   global.fetch = jest.fn(async (url) => ({ ok: true, json: async () =>
     url.endsWith('/render') ? { event, audio_base64: 'drill-ready-audio' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio, { specialists: false, level: 'off' }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { specialists: false, level: 'off' }));
   await enable(result);
   send(sockets[0], radioFrame([event]));
   await waitFor(() => expect(audio.play).toHaveBeenCalledWith('drill-ready-audio', 'audio/mpeg', expect.objectContaining({ priority: 2 })));
@@ -1314,7 +1338,7 @@ test('driver-started drill speech plays with pit-wall reports off and still expi
 test('a rejected overlap retries the current state once, without waiting for a new serial', async () => {
   jest.useFakeTimers();
   audio.play.mockImplementationOnce(async () => false);
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], frame(2, 'left'));
   await act(async () => {});
@@ -1331,7 +1355,7 @@ test('sink routing may finish after event expiry when live confirmed overlap is 
   jest.useFakeTimers();
   let resolve;
   audio.play.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   const valid = audio.play.mock.calls[0][2].valid;
   for (let n = 0; n < 4; n += 1) {
@@ -1343,7 +1367,7 @@ test('sink routing may finish after event expiry when live confirmed overlap is 
 });
 
 test('brief raw clear candidates leave confirmed overlap audio intact', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   await act(async () => {});
   const valid = audio.play.mock.calls[0][2].valid;
@@ -1360,7 +1384,7 @@ test('brief raw clear candidates leave confirmed overlap audio intact', async ()
 
 test('interruptions retry only the latest direction and never resurrect an old side', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   await act(async () => {});
   const options = audio.play.mock.calls[0][2];
@@ -1378,7 +1402,7 @@ test('interruptions retry only the latest direction and never resurrect an old s
 
 test('expired clear is not retried after late routing failure', async () => {
   jest.useFakeTimers();
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   await act(async () => {});
   let resolve;
@@ -1395,7 +1419,7 @@ test('expired clear is not retried after late routing failure', async () => {
 
 test('unmute speaks the authoritative current overlap without a new event', async () => {
   jest.useFakeTimers(); audio.muted = true;
-  const { result, rerender } = renderHook(() => useSpotter('http://test', audio));
+  const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   expect(audio.play).not.toHaveBeenCalled();
   audio.muted = false; rerender();
@@ -1406,7 +1430,7 @@ test('unmute speaks the authoritative current overlap without a new event', asyn
 
 test('disable cancels pending retry and rejected promises never escape', async () => {
   jest.useFakeTimers(); audio.play.mockRejectedValueOnce(new Error('device failure'));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result); send(sockets[0], frame(2, 'left'));
   await act(async () => {});
   expect(result.current.view.delivery_status).toBe('failed');
@@ -1416,13 +1440,15 @@ test('disable cancels pending retry and rejected promises never escape', async (
 });
 
 test('spotter preferences persist and apply without reconnecting or preparing new clips', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await act(async () => result.current.changeSettings({ repeat_seconds: 5, clear_delay: .3 }));
-  expect(global.fetch).not.toHaveBeenCalled();
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/prepare'))).toHaveLength(0);
+  expect(JSON.parse(global.fetch.mock.calls[0][1].body).voice_packs).toEqual({});
   await enable(result);
-  expect(JSON.parse(global.fetch.mock.calls[0][1].body).repeat_seconds).toBe(5);
+  const prepare = global.fetch.mock.calls.find(([url]) => url.endsWith('/prepare'));
+  expect(JSON.parse(prepare[1].body)).toMatchObject({ repeat_seconds: 5, clear_delay: .3 });
   await act(async () => result.current.changeSettings({ pit_box_enabled: true }));
-  expect(global.fetch.mock.calls.at(-1)[0]).toBe('http://test/api/live-coach/spotter/settings');
+  expect(global.fetch.mock.calls.at(-1)[0]).toBe(`${fixtureApi}/api/live-coach/spotter/settings`);
   expect(JSON.parse(localStorage.getItem('iracing.spotter.settings.iracing')).pit_box_enabled).toBe(true);
   expect(sockets).toHaveLength(1);
   expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/prepare'))).toHaveLength(1);
@@ -1430,7 +1456,7 @@ test('spotter preferences persist and apply without reconnecting or preparing ne
 
 test('short traffic and pit calls use cached audio, are not started late and are never cut once started', async () => {
   manifest.clips.traffic_faster_behind = { audio_base64: 'traffic', text: '뒤에서 빠른 클래스 접근.' };
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   const event = radioEvent('traffic_faster_behind', { cached: true, priority: 2, expires_in_ms: 2000 });
   send(sockets[0], radioFrame([event], false));
@@ -1444,14 +1470,15 @@ test('short traffic and pit calls use cached audio, are not started late and are
 });
 
 test('settings respond immediately while saving and roll back when the server rejects them', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   let resolve, saving;
   global.fetch.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
   act(() => { saving = result.current.changeSettings({ pit_box_enabled: true }); });
   expect(result.current.settings.pit_box_enabled).toBe(true);
   expect(result.current.settingsBusy).toBe(true);
-  await act(async () => { resolve({ ok: false }); await saving; });
+  await waitFor(() => expect(resolve).toBeDefined());
+  await act(async () => { resolve({ ok: false, status: 500, json: async () => ({ detail: '스포터 설정을 적용하지 못했습니다.' }) }); await saving; });
   expect(result.current.settings.pit_box_enabled).toBe(false);
   expect(result.current.settingsBusy).toBe(false);
   expect(result.current.error).toContain('설정을 적용하지 못했습니다');
@@ -1460,21 +1487,23 @@ test('settings respond immediately while saving and roll back when the server re
 
 test('corner drill beeps sound for new events only, on the radio output device', async () => {
   playBeep.mockClear();
-  const { result } = renderHook(() => useSpotter('http://test', { ...audio, outputId: 'headset', volume: 0.7 }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, { ...audio, outputId: 'headset', volume: 0.7 }));
   await enable(result);
   const drill = (serial, events) => frame(1, null, { drill: { active: true, serial, events } });
   send(sockets[0], drill(3, [{ serial: 3, kind: 'end_beep' }]));                 // already there when connecting
   expect(playBeep).not.toHaveBeenCalled();
   send(sockets[0], drill(5, [{ serial: 3, kind: 'end_beep' }, { serial: 4, kind: 'brake_beep', step: 2, last: false }, { serial: 5, kind: 'brake_beep', step: 3, last: true }]));
   expect(playBeep.mock.calls.map((call) => call[0])).toEqual(['brake_beep', 'brake_point']);
-  expect(playBeep.mock.calls[0][1]).toEqual({ outputId: 'headset', volume: 0.7, muted: false });
+  const { outputId, volume, muted, valid, signal, startDeadline } = playBeep.mock.calls[0][1];
+  expect({ outputId, volume, muted }).toEqual({ outputId: 'headset', volume: 0.7, muted: false });
+  expect(valid()).toBe(true); expect(signal.aborted).toBe(false); expect(startDeadline).toBeGreaterThan(Date.now());
   send(sockets[0], drill(5, [{ serial: 5, kind: 'brake_beep', step: 3, last: true }]));    // the same frame again
   expect(playBeep).toHaveBeenCalledTimes(2);
 });
 
 test('closing the tab while the spotter is on asks first, and not once it is off', async () => {
   const leave = () => { const event = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; };
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   expect(leave()).toBe(false);
   await enable(result);
   expect(result.current.enabled).toBe(true);
@@ -1488,7 +1517,7 @@ test.each([['lap_time', 'spotter', 'spotter', undefined], ['repair_detail', 'rac
   const event = radioEvent(key, { engineer, priority: 2 });
   global.fetch = jest.fn(async url => ({ ok: true, json: async () =>
     url.endsWith('/render') ? { event, audio_parts: ['first', 'second'] } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   send(sockets[0], radioFrame([event]));
   await waitFor(() => expect(audio.play).toHaveBeenCalledWith(['first', 'second'], 'audio/mpeg', expect.objectContaining({ channel, rate })));
@@ -1508,13 +1537,60 @@ describe('partially prepared radio calls', () => {
   afterEach(() => { global.Audio = originalAudio; });
 
   test.each([
+    ['disable', false], ['disable', true], ['immediate lap', false],
+  ])('%s interrupts a started position exactly once (multipart=%s)', async (action, multipart) => {
+    const recordDelivery = jest.fn();
+    const position = radioEvent('position', { speech_required_s: 3 });
+    const lap = radioEvent('lap_time', { serial: 2, immediate: true, expires_in_ms: 2000 });
+    global.fetch = jest.fn(async url => ({ ok: true, json: async () => {
+      if (!url.endsWith('/render')) return manifest;
+      if (multipart) return { event: position, audio_parts: ['rank', 'detail'] };
+      return { event: {}, audio_base64: url.includes('lap_time') ? 'lap' : 'rank', audio_timing: lapTiming };
+    } }));
+    const { result } = renderHook(() => useSpotter(fixtureApi, useAudioOutput(), { recordDelivery }));
+    const statuses = () => recordDelivery.mock.calls.filter(([row]) => row.event_id === position.id).map(([, status]) => status);
+    await enable(result);
+    await act(async () => send(sockets[0], radioFrame([position])));
+    expect(statuses()).toEqual(['started']);
+    if (multipart) await act(async () => players[0].onended());
+    const active = players[multipart ? 1 : 0];
+    const lateEnd = active.onended;
+    if (action === 'immediate lap') await act(async () => send(sockets[0], radioFrame([position, lap])));
+    else await act(async () => result.current.toggle());
+    expect(active.pause).toHaveBeenCalledTimes(1);
+    await act(async () => lateEnd());
+    await act(async () => send(sockets[0], radioFrame([position])));
+    expect(statuses()).toEqual(['started', 'interrupted']);
+    expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(1);
+    expect(players).toHaveLength(multipart || action === 'immediate lap' ? 2 : 1);
+    if (action === 'immediate lap') {
+      expect(players[1].src).toBe('data:audio/mpeg;base64,lap');
+      expect(players[1].play).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test('disabling the spotter leaves another priority zero report playing', async () => {
+    const onStatus = jest.fn();
+    const { result } = renderHook(() => {
+      const output = useAudioOutput();
+      return { ...useSpotter(fixtureApi, output), play: output.play };
+    });
+    await enable(result);
+    await act(async () => result.current.play('fuel', 'audio/mpeg', { priority: 0, routineReport: true, onStatus }));
+    await act(async () => result.current.toggle());
+    expect(players[0].pause).not.toHaveBeenCalled();
+    await act(async () => players[0].onended());
+    expect(onStatus.mock.calls.map(([status]) => status)).toEqual(['started', 'completed']);
+  });
+
+  test.each([
     ['spotter', ['lap'], 1.05], ['race', ['lap'], 1.2], ['spotter', ['lap', 'position'], 1.4],
   ])('%s plays the retained %j clips at the rate for their actual count and logs omissions', async (engineer, parts, rate) => {
     const recordDelivery = jest.fn();
     const event = radioEvent('lap_time', { engineer, speech_parts: ['lap', 'pace', 'position'] });
     global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
       ? { event, audio_parts: parts, audio_base64: 'unused-fallback', dropped_parts: 3 - parts.length } : manifest }));
-    const { result } = renderHook(() => useSpotter('http://test', useAudioOutput(), { recordDelivery }));
+    const { result } = renderHook(() => useSpotter(fixtureApi, useAudioOutput(), { recordDelivery }));
     await enable(result);
     send(sockets[0], radioFrame([event]));
     await waitFor(() => expect(players[0]?.play).toHaveBeenCalledTimes(1));
@@ -1544,7 +1620,7 @@ test('prepared omissions survive waiting, interruption retries, and a late compl
   const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
   global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
     ? { event, audio_parts: ['lap', 'position'], audio_base64: 'lap', dropped_parts: 1 } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   try {
     await enable(result);
     send(sockets[0], radioFrame([event], false));
@@ -1569,7 +1645,7 @@ test('prepared omissions are retained when the driver mutes before playback', as
   const recordDelivery = jest.fn(), event = radioEvent('lap_time');
   global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
     ? { event, audio_parts: ['lap'], audio_base64: 'lap', dropped_parts: 2 } : manifest }));
-  const { result, rerender } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], radioFrame([event], false));
   await act(async () => {});
@@ -1585,7 +1661,7 @@ test('prepared omissions remain in cancelled delivery logs before any playback',
   const recordDelivery = jest.fn(), event = radioEvent('lap_time');
   global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.endsWith('/render')
     ? { event, audio_parts: ['lap'], audio_base64: 'lap', dropped_parts: 2 } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], radioFrame([event], false));
   await act(async () => {});
@@ -1598,7 +1674,7 @@ test('missing essential audio still fails preparation without playing or acknowl
   const recordDelivery = jest.fn(), event = radioEvent('lap_time');
   global.fetch = jest.fn(async url => ({ ok: !url.endsWith('/render'), json: async () => url.endsWith('/render')
     ? { detail: '필수 랩타임 음성 없음' } : manifest }));
-  const { result } = renderHook(() => useSpotter('http://test', audio, { recordDelivery }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
   await enable(result);
   send(sockets[0], radioFrame([event]));
   await waitFor(() => expect(result.current.error).toBe('필수 랩타임 음성 없음'));
@@ -1614,8 +1690,9 @@ test.each([
   ['both with rival enabled', true, true, true, true],
 ])('post-pass rival follows the spotter selection (%s)', async (_, enableSpotter, wall, selected, hearRival) => {
   localStorage.setItem('iracing.spotter.settings', JSON.stringify({ alerts: { class_pass_rival: selected } }));
-  const { result } = renderHook(() => useSpotter('http://test', audio, { specialists: wall, racePlanEnabled: wall }));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { specialists: wall, racePlanEnabled: wall }));
   if (enableSpotter) await enable(result);
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
   const socket = sockets.at(-1);
   const rival = radioEvent('class_pass_rival', { alert_categories: ['spotter.class_pass_rival'], expires_in_ms: 4000 });
   const plan = radioEvent('pack_fight', { id: 'run:plan', group: 'race_plan', serial: 2, engineer: 'race' });
@@ -1635,7 +1712,7 @@ test.each([
 });
 
 test('post-pass rival rechecks available media time and raw overlap just before sound', async () => {
-  const { result } = renderHook(() => useSpotter('http://test', audio));
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
   await enable(result);
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'rival' }) }));
   const rival = radioEvent('class_pass_rival');
@@ -1649,4 +1726,24 @@ test('post-pass rival rechecks available media time and raw overlap just before 
   expect(playback.windowSeconds()).toBeLessThanOrEqual(2);
   await act(async () => send(sockets[0], { ...closing, raw_state: 3 }));
   expect(playback.valid()).toBe(false);
+});
+
+test.each(['preempted', 'nearby_car'])('interrupted routine position is not restarted after %s', async reason => {
+  const event = radioEvent('position');
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () =>
+    url.endsWith('/render') ? { event, audio_base64: 'position-audio', audio_timing: lapTiming } : manifest }));
+  let clock = 1000000;
+  const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
+  try {
+    await enable(result);
+    send(sockets[0], radioFrame([event]));
+    await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    expect(audio.play.mock.calls[0][2]).toMatchObject({ priority: 0, routineReport: true });
+    act(() => audio.play.mock.calls[0][2].onStatus('interrupted', reason));
+    clock += 2000;
+    await act(async () => send(sockets[0], radioFrame([event])));
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(1);
+  } finally { now.mockRestore(); unmount(); }
 });

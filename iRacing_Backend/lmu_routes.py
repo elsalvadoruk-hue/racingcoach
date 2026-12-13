@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import math
+import ntpath
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -103,6 +105,94 @@ def _file_fingerprint(path: Path):
     return main.st_size, main.st_mtime_ns, wal_signature
 
 
+def _path_identity(path: Path):
+    """Windows file identity spelling, after resolving relative/junction aliases."""
+    return ntpath.normcase(str(path.resolve())).casefold()
+
+
+def _source_content(path: Path):
+    with path.open('rb') as stream:
+        main = hashlib.file_digest(stream, 'sha256').hexdigest()
+    try:
+        with Path(str(path)+'.wal').open('rb') as stream:
+            wal = hashlib.file_digest(stream, 'sha256').hexdigest()
+    except FileNotFoundError:
+        wal = None
+    return main, wal
+
+
+def _source_stamp(path: Path):
+    stat = path.stat()
+    return _path_identity(path), stat.st_dev, stat.st_ino, _file_fingerprint(path)
+
+
+@dataclass(frozen=True)
+class _BoundSource:
+    locator: Path
+    path: Path
+    stamp: tuple
+    content: tuple
+
+    @classmethod
+    def resolve(cls, locator):
+        locator = Path(locator)
+        path = locator.resolve(strict=True)
+        stamp = _source_stamp(path)
+        content = _source_content(path)
+        bound = cls(locator, path, stamp, content)
+        bound.check()
+        return bound
+
+    def check(self):
+        if (_path_identity(self.locator) != self.stamp[0] or _source_stamp(self.path) != self.stamp
+                or _source_content(self.path) != self.content):
+            raise ValueError('분석 중 기록 파일이 변경됐습니다. 기록을 종료한 뒤 다시 검사하세요.')
+
+
+def _resolved_selections(selected, paths, reader_factory):
+    """Resolve allowlisted sources, then bind each actual segment before dedup.
+
+    Filename/legacy IDs, Windows spelling aliases and byte-identical copies
+    cannot create another observation of one segment. A different time span
+    in the same recording is still an independent measured pass.
+    """
+    known = _known(paths)
+    folded = {key.casefold(): path for key, path in known.items()}
+    if any(key.casefold() not in folded for key, _ in selected):
+        raise HTTPException(status_code=404, detail='선택한 LMU 파일을 찾을 수 없습니다.')
+    bindings, laps, readers, cache = [], [], [], {}
+    seen_paths, seen_content = set(), set()
+    for key, number in selected:
+        locator = folded[key.casefold()]
+        identity = _path_identity(locator)
+        if identity not in cache:
+            cache[identity] = _BoundSource.resolve(locator)
+        bound = cache[identity]
+        bound.check()
+        reader = reader_factory(bound.path)
+        if _path_identity(reader.path) != identity:
+            raise ValueError('선택한 LMU 원본과 분석 원본이 다릅니다.')
+        lap = reader.analysis_lap(number)
+        bound.check()
+        segment = lap.start_time_s, lap.end_time_s
+        if not all(math.isfinite(value) for value in segment) or segment[1] <= segment[0]:
+            raise ValueError('분석할 랩의 실제 시간 구간을 확인할 수 없습니다.')
+        path_key, content_key = (identity, segment), (bound.content, segment)
+        if path_key in seen_paths or content_key in seen_content:
+            raise ValueError('같은 파일의 같은 랩을 중복 선택하거나 비교할 수 없습니다.')
+        seen_paths.add(path_key)
+        seen_content.add(content_key)
+        bindings.append(bound)
+        laps.append(lap)
+        readers.append(reader)
+    return bindings, laps, readers
+
+
+def _check_sources(bindings):
+    for bound in bindings:
+        bound.check()
+
+
 def _inspect(path: Path, reader_factory: Callable) -> dict[str, Any]:
     before = _file_fingerprint(path)
     info = _file_info(path)
@@ -138,10 +228,15 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
         except LmuLiveUnavailable as exc:
             if source_factory is SharedMemorySource and exc.code in ('NATIVE_NOT_BUILT', 'ABI_MISMATCH'):
                 from lmu_bridge_downloads import downloads
-                state = downloads.status(source.sdk_dir)['state']
-                if state == 'READY':
-                    state = 'CONNECTION_DOWNLOAD_FAILED'
-                exc = _unavailable(state)
+                try:
+                    download = downloads.status(source.sdk_dir)
+                except LmuLiveUnavailable as status_error:
+                    exc = status_error
+                else:
+                    state = download['state']
+                    if state == 'READY':
+                        state = 'CONNECTION_DOWNLOAD_FAILED'
+                    exc = _unavailable(state)
             message = exc.message
             if reader == 'python' and exc.code in ('ABI_MISMATCH', 'NATIVE_NOT_BUILT'):
                 message = 'LMU 연결 구성 파일을 확인할 수 없습니다. 앱을 다시 설치해 주세요.'
@@ -406,20 +501,11 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
         def replay():
             dependency_check()
             selected = [(item.file_id, item.lap_number) for item in request.selections]
-            if len(set(selected)) != len(selected):
-                raise HTTPException(status_code=422, detail="같은 파일의 같은 랩을 중복 선택할 수 없습니다.")
-            known = _known(files())
-            if any(key not in known for key, _ in selected):
-                raise HTTPException(status_code=404, detail="선택한 LMU 파일을 찾을 수 없습니다.")
-            paths = [known[key] for key, _ in selected]
             try:
-                before = [_file_fingerprint(path) for path in paths]
-                laps = [services.reader_factory(path).analysis_lap(number)
-                        for path, (_, number) in zip(paths, selected)]
+                bindings, laps, _ = _resolved_selections(selected, files(), services.reader_factory)
+                paths = [bound.path for bound in bindings]
                 result = replay_laps(laps, request.points)
-                after = [_file_fingerprint(path) for path in paths]
-                if before != after:
-                    raise ValueError("재생 데이터 생성 중 기록 파일이 변경됐습니다. 기록을 종료한 뒤 다시 검사하세요.")
+                _check_sources(bindings)
             except LmuTelemetryUnavailable as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except FileNotFoundError as exc:
@@ -467,19 +553,15 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
         def compare():
             from lmu_vehicle_compare import compare_vehicle_laps
             dependency_check()
-            known = _known(files())
-            if reference_file_id not in known or target_file_id not in known:
-                raise HTTPException(status_code=404, detail='선택한 LMU 파일을 찾을 수 없습니다.')
-            if reference_file_id == target_file_id and reference_lap_number == target_lap_number:
-                raise HTTPException(status_code=422, detail='같은 파일의 같은 랩은 비교할 수 없습니다.')
-            paths = [known[key] for key in (reference_file_id, target_file_id)]
             try:
-                before = [_file_fingerprint(path) for path in paths]
-                report = compare_vehicle_laps(services.reader_factory(paths[0]), reference_lap_number,
-                                              services.reader_factory(paths[1]), target_lap_number,
+                bindings, _, readers = _resolved_selections(
+                    [(reference_file_id, reference_lap_number), (target_file_id, target_lap_number)],
+                    files(), services.reader_factory)
+                paths = [bound.path for bound in bindings]
+                report = compare_vehicle_laps(readers[0], reference_lap_number,
+                                              readers[1], target_lap_number,
                                               channel_name, points)
-                if before != [_file_fingerprint(path) for path in paths]:
-                    raise ValueError('차량 상태 비교 중 기록 파일이 변경됐습니다. 기록을 종료한 뒤 다시 검사하세요.')
+                _check_sources(bindings)
             except LmuTelemetryUnavailable as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except FileNotFoundError as exc:
@@ -497,20 +579,11 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
         def analyze():
             dependency_check()
             selected = [(item.file_id, item.lap_number) for item in request.selections]
-            if len(set(selected)) != len(selected):
-                raise HTTPException(status_code=422, detail="같은 파일의 같은 랩을 중복 선택할 수 없습니다.")
-            known = _known(files())
-            if any(key not in known for key, _ in selected):
-                raise HTTPException(status_code=404, detail="선택한 LMU 파일을 찾을 수 없습니다.")
-            paths = [known[key] for key, _ in selected]
             try:
-                before = [_file_fingerprint(path) for path in paths]
-                laps = [services.reader_factory(path).analysis_lap(number)
-                        for path, (_, number) in zip(paths, selected)]
+                bindings, laps, _ = _resolved_selections(selected, files(), services.reader_factory)
+                paths = [bound.path for bound in bindings]
                 result = corner_consistency(laps)
-                after = [_file_fingerprint(path) for path in paths]
-                if before != after:
-                    raise ValueError("일관성 분석 중 기록 파일이 변경됐습니다. 기록을 종료한 뒤 다시 검사하세요.")
+                _check_sources(bindings)
             except LmuTelemetryUnavailable as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except FileNotFoundError as exc:
@@ -599,21 +672,13 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
                                 sector_length_m: int = Query(default=500, ge=100, le=2000)):
         def compare():
             dependency_check()
-            known = _known(files())
-            if reference_file_id not in known or target_file_id not in known:
-                raise HTTPException(status_code=404, detail="선택한 LMU 파일을 찾을 수 없습니다.")
-            if reference_file_id == target_file_id and reference_lap == target_lap:
-                raise HTTPException(status_code=422, detail="같은 파일의 같은 랩은 비교할 수 없습니다.")
-            paths = [known[key] for key in (reference_file_id, target_file_id)]
             try:
-                before = [_file_fingerprint(path) for path in paths]
-                laps = [services.reader_factory(path).analysis_lap(number)
-                        for path, number in zip(paths, (reference_lap, target_lap))]
+                bindings, laps, _ = _resolved_selections(
+                    [(reference_file_id, reference_lap), (target_file_id, target_lap)], files(), services.reader_factory)
+                paths = [bound.path for bound in bindings]
                 result = compare_normalized_laps(*laps, points=points, sector_length_m=sector_length_m)
                 result["corner_comparison"] = compare_corners(*laps)
-                after = [_file_fingerprint(path) for path in paths]
-                if before != after:
-                    raise ValueError("비교 중 기록 파일이 변경됐습니다. 기록을 종료한 뒤 다시 검사하세요.")
+                _check_sources(bindings)
             except LmuTelemetryUnavailable as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except FileNotFoundError as exc:

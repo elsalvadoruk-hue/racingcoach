@@ -309,10 +309,17 @@ def export(store, run_id, app_version, include_questions=False, extras=(), limit
     if health is not None:
         document = scrub({**json.loads(health['health_json']), 'identity': json.loads(health['identity_json'])})
         if 'control_trials' in document:
+            from temerario_controls import PRACTICE_SESSIONS
+            summary = document['control_trials']
+            practice = observed.get('game') == 'iracing' and str(observed.get('session_type') or '').strip().lower() in PRACTICE_SESSIONS
+            counters = summary.setdefault('practice_counts', {}) if practice else summary['counts']
             keys = {'tc':'control_tc_wheelspin', 'abs':'control_abs_wet_map', 'brake_bias':'control_bias_corner'}
             for control, key in keys.items():
-                calls = [e for e in radio if e.get('key')==key and e.get('event_id')]
-                counts = document['control_trials']['counts'][control]
+                accepted = (key, 'control_tc_exit') if practice and control == 'tc' else (key,)
+                calls = [e for e in radio if e.get('key') in accepted and e.get('event_id')]
+                if practice and not calls:
+                    continue
+                counts = counters.setdefault(control, {})
                 for status in ('started','completed'):
                     counts[status] = len({e['event_id'] for e in calls if e.get('status')==status
                                           and (status!='completed' or not e.get('dropped_parts'))})

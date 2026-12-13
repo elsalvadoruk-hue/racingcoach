@@ -33,6 +33,9 @@ class LocalSpeechRuntime:
         self.error = ''
         self.setup_process = None
         self.closed = False
+        self.workers = []
+        self.shutdown_debt = []
+        self.stop_event = threading.Event()
         self.enhancement_ready = False
         atexit.register(self.close)
 
@@ -55,7 +58,7 @@ class LocalSpeechRuntime:
             if self.process and self.process.poll() is not None:
                 logger.info('Local speech worker exited before status refresh')
                 self._stop()
-            running = bool(self.process and self.process.poll() is None)
+            running = bool(self.owner and not self.shutdown_debt and self.process and self.process.poll() is None)
             return {'installed': {name: self.installed(name) for name in MODELS},
                     'enhancement_installed': enhancement.installed(self.root / 'sensevoice'),
                     'enhancement_ready': running and self.enhancement_ready,
@@ -68,7 +71,8 @@ class LocalSpeechRuntime:
                     }, 'packages_url': 'https://pypi.org/project/faster-whisper/1.2.1/', 'shared_packages_mb': 292,
                     'state': 'busy' if self.busy and running else 'ready' if running else 'off',
                     'model': self.model, 'setup': self.setup_state, 'error': self.error,
-                    'cpu_threads': 2, 'device': 'cpu', 'compute_type': 'int8', 'max_seconds': 10}
+                    'cpu_threads': 2, 'device': 'cpu', 'compute_type': 'int8', 'max_seconds': 10,
+                    'shutdown_debt': self.shutdown_debt}
 
     def setup(self, model, enhancement_only=False):
         if model not in MODELS:
@@ -83,7 +87,9 @@ class LocalSpeechRuntime:
             if enhancement_only and (model != 'sensevoice' or not self.installed(model)):
                 raise ValueError('SenseVoice를 먼저 설치하세요.')
             self.setup_state, self.error = ('model' if enhancement_only else 'packages'), ''
-            threading.Thread(target=self._setup, args=(model, enhancement_only), daemon=True, name='local-speech-install').start()
+            worker = threading.Thread(target=self._setup, args=(model, enhancement_only), daemon=True, name='local-speech-install')
+            self.workers.append(worker)
+            worker.start()
         return self.status()
 
     def _run_setup(self, command):
@@ -131,14 +137,16 @@ class LocalSpeechRuntime:
                 self.error = '인식기 설치에 실패했습니다. 인터넷·디스크 여유·Python의 pip 설치를 확인한 뒤 다시 시도하세요.'
 
     @staticmethod
-    def _read(process, timeout):
+    def _read(process, timeout, workers=None):
         result = queue.Queue(maxsize=1)
         def read():
             try:
                 result.put(process.stdout.readline())
             except (OSError, ValueError):
                 result.put('')
-        threading.Thread(target=read, daemon=True, name='local-speech-response').start()
+        worker = threading.Thread(target=read, daemon=True, name='local-speech-response')
+        if workers is not None: workers.append(worker)
+        worker.start()
         try:
             line = result.get(timeout=timeout)
         except queue.Empty as exc:
@@ -152,6 +160,8 @@ class LocalSpeechRuntime:
             raise ValueError('인식기 요청을 확인하세요.')
         with self.lock:
             self.status()
+            if self.shutdown_debt:
+                raise ValueError('이전 인식기 종료를 아직 확인하지 못했습니다.')
             if self.owner and self.owner != owner:
                 raise ValueError('다른 앱 창에서 로컬 마이크를 사용 중입니다.')
             if self.process:
@@ -172,7 +182,7 @@ class LocalSpeechRuntime:
                 raise
             self.process = process
         try:
-            ready = self._read(process, 45)
+            ready = self._read(process, 45, self.workers)
             if not ready.get('ready'):
                 raise ValueError('인식 모델을 불러오지 못했습니다.')
             with self.lock:
@@ -181,8 +191,10 @@ class LocalSpeechRuntime:
                 self.busy = False
                 self.enhancement_ready = bool(ready.get('enhancement_ready'))
                 self.error = ''
-                threading.Thread(target=self._lease_watch, args=(process,), daemon=True,
-                                 name='local-speech-lease').start()
+                worker = threading.Thread(target=self._lease_watch, args=(process,), daemon=True,
+                                          name='local-speech-lease')
+                self.workers.append(worker)
+                worker.start()
                 return self.status()
         except Exception:
             with self.lock:
@@ -192,7 +204,8 @@ class LocalSpeechRuntime:
 
     def _lease_watch(self, process):
         while True:
-            time.sleep(5)
+            if self.stop_event.wait(5):
+                return
             with self.lock:
                 if self.process is not process:
                     return
@@ -221,7 +234,7 @@ class LocalSpeechRuntime:
         try:
             process.stdin.write(json.dumps({'audio': audio, 'enhance': enhance}) + '\n')
             process.stdin.flush()
-            result = self._read(process, 15)
+            result = self._read(process, 15, self.workers)
             if result.get('error'):
                 raise ValueError(result['error'])
             with self.lock:
@@ -244,24 +257,60 @@ class LocalSpeechRuntime:
                 self._stop()
 
     def _stop(self):
-        process, self.process = self.process, None
+        process = self.process
         self.owner, self.busy = None, False
+        errors, debt = self._release_process(process, 'recognizer')
+        self.shutdown_debt = debt
+        if not debt: self.process = None
+        if errors:
+            primary = sys.exception()
+            if primary is not None:
+                for error in errors: primary.add_note(f'Speech cleanup: {error!r}')
+            else:
+                raise BaseExceptionGroup('Speech process cleanup failed', errors)
+
+    @staticmethod
+    def _release_process(process, name):
+        errors, debt = [], []
+        def attempt(callback):
+            try: callback()
+            except BaseException as error: errors.append(error)
         if process:
-            if process.poll() is None:
-                process.kill()
+            running = True
+            try: running = process.poll() is None
+            except BaseException as error: errors.append(error); debt.append(name)
+            if running:
+                attempt(process.kill)
+            attempt(lambda: process.wait(timeout=1.0))
+            for key in ('stdin','stdout'):
+                pipe = getattr(process, key, None)
+                if pipe is not None: attempt(pipe.close)
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            for pipe in (process.stdin, process.stdout):
-                try:
-                    pipe.close()
-                except (OSError, ValueError):
-                    pass
+                if process.poll() is None or errors: debt.append(name)
+            except BaseException as error: errors.append(error); debt.append(name)
+        return errors, debt
 
     def close(self):
+        primary = sys.exception()
+        errors, debt = [], []
         with self.lock:
             self.closed = True
-            self._stop()
-            if self.setup_process and self.setup_process.poll() is None:
-                self.setup_process.kill()
+            if hasattr(self, 'stop_event'): self.stop_event.set()
+            try: self._stop()
+            except BaseException as error: errors.append(error)
+            debt.extend(getattr(self, 'shutdown_debt', []))
+            more, retained = self._release_process(self.setup_process, 'setup_process')
+            errors.extend(more); debt.extend(retained)
+        deadline = time.monotonic() + 1.0
+        for worker in getattr(self, 'workers', []):
+            try:
+                if worker.ident is not None: worker.join(timeout=max(0., deadline-time.monotonic()))
+                if worker.is_alive(): debt.append(worker.name)
+            except BaseException as error: errors.append(error); debt.append('speech_worker')
+        self.shutdown_debt = debt
+        if errors:
+            if primary is not None:
+                for error in errors: primary.add_note(f'Speech cleanup: {error!r}')
+            else:
+                raise BaseExceptionGroup('Speech cleanup failed', errors)
+        return {'closed': not debt, 'shutdown_debt': debt}

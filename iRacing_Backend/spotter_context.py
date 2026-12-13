@@ -7,6 +7,31 @@ def finite(value):
     return float(value) if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def position_observation(race, at, *, ingress_source_at=None):
+    """Pure scoring-clock decision. Host receive leases are checked by the owner.
+
+    ingress_source_at is the source SessionTime passed to RaceEngineer.ingest,
+    for direct callers without serialized metadata; it is never a host clock.
+    """
+    at = finite(at)
+    sample = finite(race.get('sample_time'))
+    if sample is None:
+        sample = finite(ingress_source_at)
+    scoring = finite(race.get('scoring_sample_time')) if 'scoring_sample_time' in race else sample
+    age = finite(race.get('position_age_s')) if 'position_age_s' in race else 0.
+    reason = None
+    if race.get('position_source') == 'HELD':
+        reason = 'HELD_SCORING'
+    elif at is None or sample is None or scoring is None or age is None:
+        reason = 'SCORING_CLOCK_MISSING'
+    elif not 0 <= at - sample <= 2 or not 0 <= at - scoring <= 2 or not 0 <= age <= 2:
+        reason = 'SCORING_STALE_OR_REWOUND'
+    elif not race.get('cars'):
+        reason = 'POSITIONS_MISSING'
+    return {'status': 'UNKNOWN' if reason else 'CURRENT', 'reason': reason,
+            'source_time': scoring, 'source_age_s': at - scoring if at is not None and scoring is not None else None}
+
+
 def progress(car):
     lap, pct = finite(car.get('lap_completed')), finite(car.get('distance_pct'))
     if (lap is None or lap < 0 or pct is None or not 0 <= pct < 1
@@ -67,23 +92,26 @@ class TrafficApproach:
         self.nearby = []
         self.updated_at = None
         self.source_at = None
+        self.source_age = None
         self.available = False
         self._traffic_view = None
 
     def ingest(self, race, now):
-        if self.updated_at == now:
-            return
         wall_at = now
-        source_at = finite(race.get('sample_time'))
+        decision = position_observation(race, race.get('sample_time'))
+        source_at = decision['source_time']
+        # Revocation precedes duplicate detection: repeated metadata can become HELD.
+        if decision['status'] != 'CURRENT':
+            self.reset()
+            return
+        if self.updated_at is not None and not 0 <= wall_at-self.updated_at < 2:
+            self.reset()
         if source_at is not None:
             if self.source_at == source_at:
                 return
             if self.source_at is not None and source_at < self.source_at:
                 self.reset()
             now = source_at
-        if race.get('position_age_s') is not None and not 0 <= race['position_age_s'] <= 2:
-            self.reset()
-            return
         cars = race.get('cars') or []
         own = next((c for c in cars if c.get('idx') == race.get('player_idx')), {})
         own_progress = progress(own)
@@ -94,6 +122,7 @@ class TrafficApproach:
             self.reset()
             return
         self.updated_at, self.available, self.source_at = wall_at, True, source_at
+        self.source_age = decision['source_age_s']
         # Lap counts only describe race order; practice/qualifying counts are unrelated.
         race_session = str(race.get('session_type') or '').lower() == 'race'
         own_class_pace = finite(own.get('class_est_lap_s'))
@@ -187,7 +216,8 @@ class TrafficApproach:
         self.observations, self.nearby, self.armed = observations, nearby, armed
 
     def view(self, now):
-        fresh = self.updated_at is not None and 0 <= now - self.updated_at < 2
+        fresh = (self.updated_at is not None and 0 <= now - self.updated_at < 2
+                 and self.source_age is not None and 0 <= self.source_age + now - self.updated_at <= 2)
         cached = self._traffic_view
         if cached and cached[0] is self.nearby and cached[1] == fresh:
             return cached[2]
@@ -234,6 +264,61 @@ def traffic_context(race, at):
     return 'UNKNOWN' if unknown else 'SOLO'
 
 
+def comparison_traffic_context(race, at, car_left_right):
+    """Comparison only: measured rear proximity is not inferred defensive intent.
+
+    Reuse the existing complete-coverage, source-clock and NEAR_S contract.
+    Explicit side clearance remains required; LR0 is not observed clearance.
+    Shared traffic_context/progress and every control/slip consumer stay strict.
+    """
+    if car_left_right != 1:
+        return 'BLOCKED' if car_left_right in (2,3,4,5,6) else 'UNKNOWN'
+    return lap_traffic_context(race, at)
+
+
+def lap_traffic_context(race, at, *, immediate=False):
+    """Lap-only exception; never changes shared learning/controls eligibility.
+
+    Use the existing source clock, progress validation and 2.5 s proximity
+    window. Only the immediate numeric call can distinguish validated
+    front proximity from a block. Check all cars before permitting it.
+    """
+    if race.get('game') == 'lmu' and position_observation(race, at)['status'] != 'CURRENT':
+        return 'UNKNOWN'
+    stamp = finite(race.get('sample_time'))
+    cars = [c for c in race.get('cars') or [] if not c.get('is_pace_car')]
+    own = next((c for c in cars if c.get('idx') == race.get('player_idx')), {})
+    if (stamp is None or at is None or not 0 <= at - stamp <= 2 or progress(own) is None
+            or race.get('position_age_s') is not None and not 0 <= race['position_age_s'] <= 2):
+        return 'UNKNOWN'
+    pace = finite(own.get('last_lap_s'))
+    if pace is None or not 20 < pace < 1800:
+        pace = finite(own.get('class_est_lap_s'))
+    if pace is None or not 20 < pace < 1800:
+        return 'UNKNOWN'
+    front = rear = False
+    for car in cars:
+        if car is own or car.get('on_pit_road') is True:
+            continue
+        # Both adapters normalize these explicit non-contact states. Missing
+        # surface, off-track and conflicting pit-lane coverage remain unknown.
+        if race.get('game') in ('iracing', 'lmu') and car.get('track_surface') in (-1, 1):
+            continue
+        if progress(car) is None:
+            return 'UNKNOWN'
+        delta = (car['distance_pct'] - own['distance_pct'] + .5) % 1 - .5
+        if abs(delta) * pace <= TrafficApproach.NEAR_S:
+            if abs(delta) <= .0001 or (delta > 0 and not immediate):
+                return 'BLOCKED'
+            if delta > 0:
+                front = True
+            else:
+                rear = True
+    if front:
+        return 'FRONT_NEAR'
+    return 'REAR_ONLY' if rear else 'CLEAR'
+
+
 class HazardWatch:
     """Off-track or nearly stopped cars a few seconds ahead, from 1Hz positions.
 
@@ -247,9 +332,12 @@ class HazardWatch:
     there; until a stretch is known only a car that has all but stopped is called.
     """
     BINS, KNOWN, SLOW, STOPPED = 200, 8, .35, .1
+    LMU_MIN_PLAYER_MPS, LMU_STOPPED_MPS, LMU_MAX_GAP_M = 20., 3., 300.
 
     def __init__(self):
         self.rates = {}
+        self.scope = None
+        self.epoch = 0
         self.reset()
 
     def usual(self, pct):
@@ -258,53 +346,174 @@ class HazardWatch:
         return sorted(seen)[len(seen) * 3 // 4] if seen and len(seen) >= self.KNOWN else None
 
     def reset(self):
+        self.epoch += 1
         self.previous = {}
+        self.first_lap = None
         self.hazards = []
         self.updated_at = None
+        self.source_at = None
+        self.source_age = None
 
-    def ingest(self, race, now):
+    def ingest(self, race, now, *, run_id=None, game=None):
+        scope = (game or race.get('game'), run_id, race.get('track_name'), race.get('track_config'))
+        if scope != self.scope:
+            self.reset()
+            self.rates.clear()
+            self.scope = scope
+        decision = position_observation(race, race.get('sample_time'))
+        source_at = decision['source_time']
+        if (decision['status'] != 'CURRENT' or finite(now) is None
+                or self.source_at is not None and source_at < self.source_at
+                or self.updated_at is not None and not 0 <= now - self.updated_at < 2):
+            self.reset()
+        if decision['status'] != 'CURRENT' or finite(now) is None:
+            return
+        if self.source_at == source_at and self.first_lap is None:
+            return
         cars = race.get('cars') or []
         own = next((c for c in cars if c.get('idx') == race.get('player_idx')), {})
         own_pct = finite(own.get('distance_pct'))
         pace = finite(own.get('last_lap_s'))
         if pace is None or not 20 < pace < 1800:
             pace = finite(own.get('class_est_lap_s'))
+        if (scope[0] == 'lmu' and race.get('game', scope[0]) == 'lmu'
+                and (pace is None or not 20 < pace < 1800)):
+            self._lmu_first_lap(race, own, now, decision)
+            return
+        if self.first_lap is not None:
+            self.reset()
         if (own_pct is None or not 0 <= own_pct < 1 or own.get('on_pit_road') is not False
                 or own.get('track_surface') != 3 or pace is None or not 20 < pace < 1800):
             self.reset()
             return
         old_own = self.previous.get(own['idx'])
-        current, hazards = {own['idx']: {'at': now, 'pct': own_pct, 'surface': 3}}, []
+        current, hazards = {own['idx']: {'at': source_at, 'pct': own_pct, 'surface': 3}}, []
         for car in cars:
             pct, surface = finite(car.get('distance_pct')), car.get('track_surface')
             if (car.get('idx') == own['idx'] or pct is None or not 0 <= pct < 1
                     or car.get('on_pit_road') is not False or surface not in (0, 3)):
                 continue
-            current[car['idx']] = {'at': now, 'pct': pct, 'surface': surface}
+            current[car['idx']] = {'at': source_at, 'pct': pct, 'surface': surface}
             gap = ((pct - own_pct + .5) % 1 - .5) * pace
             old = self.previous.get(car['idx'])
-            if not old or not .4 <= now - old['at'] <= 2:
+            if not old or not .4 <= source_at - old['at'] <= 2:
                 continue
             moved = (pct - old['pct'] + .5) % 1 - .5
-            rate = moved / (now - old['at'])
+            rate = moved / (source_at - old['at'])
             usual = self.usual(pct)
             if surface == 3 and old['surface'] == 3 and 0 < moved < .05:
                 self.rates.setdefault(int(pct * self.BINS) % self.BINS, deque(maxlen=30)).append(rate)
             if not 1.5 <= gap <= 10 or not old_own or old['at'] != old_own['at']:
                 continue
             own_moved = (own_pct - old_own['pct'] + .5) % 1 - .5
-            if own_moved * pace / (now - old['at']) < .5:
+            if own_moved * pace / (source_at - old['at']) < .5:
                 continue
             slow = rate < self.STOPPED / pace or (usual is not None and rate < usual * self.SLOW)
             kind = ('hazard_off_ahead' if surface == 0 and old['surface'] == 0
                     else 'hazard_slow_ahead' if surface == 3 and slow else None)
             if kind:
-                hazards.append({'idx': car['idx'], 'name': car.get('name'), 'kind': kind, 'gap_estimate_s': round(gap, 1)})
+                hazards.append({'idx': car['idx'], 'name': car.get('name'), 'kind': kind,
+                                'evidence_epoch': self.epoch, 'gap_estimate_s': round(gap, 1)})
         self.previous, self.updated_at = current, now
+        self.source_at, self.source_age = source_at, decision['source_age_s']
         self.hazards = sorted(hazards, key=lambda h: h['gap_estimate_s'])
 
+    @staticmethod
+    def _lmu_positions(cars, player):
+        """Only rivals may be off track. Keep that evidence local to this watch."""
+        positions, seen = {}, set()
+        for car in cars:
+            idx = car.get('idx')
+            if type(idx) is not int or idx < 0:
+                continue
+            if idx in seen:
+                return {}
+            seen.add(idx)
+            lap, pct = finite(car.get('lap_completed')), finite(car.get('distance_pct'))
+            surface, cls = finite(car.get('track_surface')), finite(car.get('class_id'))
+            if (lap is None or not lap.is_integer() or lap < 0 or pct is None or not 0 <= pct < 1
+                    or car.get('on_pit_road') is not False or surface not in (0, 3)
+                    or (surface == 0 and (idx == player or cls is None or cls <= 0 or not cls.is_integer()))
+                    or car.get('is_pace_car') or car.get('is_ghost') or car.get('is_spectator')
+                    or ('position' in car and (finite(car['position']) or 0) <= 0)):
+                continue
+            # A wrap must agree with the lap counter.
+            positions[idx] = (lap + pct, cls, surface, car.get('name'))
+        return positions
+
+    def recheck_first_lap(self, sample):
+        """Withdraw only yellow-dependent calls when a local flag clears."""
+        if self.first_lap is None:
+            return
+        if sample.get('track_surface') != 3:
+            self.reset()
+        elif not int(sample.get('session_flags') or 0) & 0x8:
+            self.hazards = [h for h in self.hazards if h['kind'] != 'hazard_off_ahead']
+
+    def _lmu_first_lap(self, race, own, now, decision):
+        """Use only measured approach before a lap time exists, including the out-lap."""
+        length = finite(race.get('track_length_m'))
+        sample, source = race['sample_time'], decision['source_time']
+        player = race.get('player_idx')
+        key = (player, length, race.get('session_type'))
+        projected = race.get('position_source') == 'EXTRAPOLATED'
+        flags = finite(race.get('flags', 0))
+        positions = self._lmu_positions(race['cars'], player)
+        if (length is None or not 1000 <= length <= 30000 or race.get('state', 4) != 4
+                or flags is None or not flags.is_integer() or flags < 0 or int(flags) & 0xC011
+                or type(player) is not int or player not in positions or finite(own.get('lap_completed')) not in (0, 1)
+                or not (race.get('position_source') == 'OBSERVED' or projected and 'scoring_sample_time' in race)
+                or decision['source_age_s'] > .5 or race.get('position_age_s', 0) > .5):
+            self.reset()
+            return
+        yellow = int(flags) & 0x8
+        if self.previous or (self.first_lap and self.first_lap[0] != key):
+            self.reset()
+        old = self.first_lap
+        if old and source == self.source_at:
+            if (sample < old[1] or old[2].keys() != positions.keys()
+                    or (sample == old[1] and positions != old[2])
+                    or (not yellow and any(h['kind'] == 'hazard_off_ahead' for h in self.hazards))):
+                self.reset()
+            return
+        self.first_lap = key, sample, positions
+        previous_source = self.source_at
+        self.source_at, self.source_age = source, decision['source_age_s']
+        self.updated_at, self.hazards = now, []
+        # LMU projects distances to sample_time. Require two distinct scoring
+        # anchors as well, so projection alone cannot confirm a stopped car.
+        if not old or not .4 <= source - previous_source <= 2:
+            return
+        dt, previous = sample - old[1], old[2]
+        here, cls, _, _ = positions[player]
+        before, old_cls, _, _ = previous[player]
+        if not .4 <= dt <= 2 or cls != old_cls:
+            return
+        # Discard floating-point noise from fractional laps at inclusive limits.
+        if not self.LMU_MIN_PLAYER_MPS <= round((here - before) * length / dt, 6) <= 105:
+            return
+        for idx, (there, cls, surface, name) in positions.items():
+            if idx == player or idx not in previous or (surface == 0 and not yellow):
+                continue
+            prior, old_cls, old_surface, _ = previous[idx]
+            if (cls != old_cls or surface != old_surface
+                    or not 0 <= round((there - prior) * length / dt, 6) <= self.LMU_STOPPED_MPS):
+                continue
+            gap = round(((there - here + .5) % 1 - .5) * length, 6)
+            old_gap = round(((prior - before + .5) % 1 - .5) * length, 6)
+            if not 0 < gap <= self.LMU_MAX_GAP_M or old_gap <= gap:
+                continue
+            eta = gap * dt / (old_gap - gap)
+            if 1.5 <= eta <= 10:
+                kind = 'hazard_off_ahead' if surface == 0 else 'hazard_slow_ahead'
+                self.hazards.append({'idx': idx, 'name': name, 'kind': kind,
+                                     'evidence_epoch': self.epoch, 'gap_estimate_s': round(eta, 1)})
+        self.hazards.sort(key=lambda h: h['gap_estimate_s'])
+
     def view(self, now):
-        return self.hazards if self.updated_at is not None and 0 <= now - self.updated_at < 2 else []
+        return self.hazards if (self.updated_at is not None and finite(now) is not None
+            and 0 <= now - self.updated_at < 2 and self.source_age is not None
+            and 0 <= self.source_age + now - self.updated_at <= 2) else []
 
 
 class PitBoxGuide:
@@ -341,8 +550,13 @@ class PitBoxGuide:
         length, box = finite(metadata.get('track_length_m')), finite(metadata.get('pit_box_pct'))
         pct, speed = finite(sample.get('distance_pct')), finite(sample.get('speed_mps'))
         signature = (length, box, metadata.get('player_idx'))
-        valid = (length is not None and 100 < length < 100000 and box is not None and 0 <= box < 1
-                 and type(metadata.get('player_idx')) is int and 0 <= metadata['player_idx'] < 128
+        # LMU indexes by native vehicle ID, independent of the field size.
+        lmu = metadata.get('game') == 'lmu'
+        max_id = 65535 if lmu else 127
+        # Held projections integrate the same speed used to check pit travel.
+        held = lmu and (sample.get('lmu_scoring_held') is True or metadata.get('position_source') == 'HELD')
+        valid = (not held and length is not None and 100 < length < 100000 and box is not None and 0 <= box < 1
+                 and type(metadata.get('player_idx')) is int and 0 <= metadata['player_idx'] <= max_id
                  and pct is not None and 0 <= pct < 1 and speed is not None and speed >= 0
                  and sample.get('on_track') is True and sample.get('is_replay') is False
                  and (finite(sample.get('tow_time_s')) or 0) <= 0)

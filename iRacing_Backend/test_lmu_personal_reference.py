@@ -3,11 +3,13 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 from lmu_routes import LmuRoutesServices, _file_id, _file_fingerprint
-from lmu_workspace import workspace_payload
-from personal_reference import PersonalReferenceIndex
-from lmu_personal_reference import reference_compatibility
+from lmu_workspace import workspace_payload, LmuWorkspace, _eligible
+from personal_reference import PersonalReferenceIndex, identity, LMU_NATIVE_SAMPLE_BASIS
+from lmu_personal_reference import reference_compatibility,select_reference
 from test_lmu_analysis import make_analysis_file
 from test_lmu_telemetry import duckdb
 
@@ -109,6 +111,34 @@ class LmuPersonalReferenceTests(unittest.TestCase):
             db.execute("UPDATE metadata SET value='Different layout' WHERE key='TrackLayout'")
         result = self.session()
         self.assertEqual(result['reference_filename'], _file_id(self.paths[0]))
+
+    def test_index_retains_actual_native_half_open_ranges_and_unknown_validity_authority(self):
+        result=self.session()
+        selected=result['personalReference']
+        self.assertEqual(selected['sample_basis'],LMU_NATIVE_SAMPLE_BASIS)
+        self.assertEqual(selected['range_end'],'EXCLUSIVE')
+        self.assertEqual(selected['validity'],'UNVERIFIED')
+        self.assertEqual(selected['eligibility_authority'],'NATIVE_DIAGNOSTIC_VALIDITY_UNKNOWN')
+        reader=self.services.reader_factory(self.paths[1])
+        summary=reader.summary()
+        lap=next(lap for lap in summary.laps if lap.lap_number==selected['lap'])
+        self.assertEqual(selected['sample_range'],[lap.start_index,lap.end_index])
+        self.assertEqual([selected['source_start_s'],selected['source_end_s']],[lap.start_time_s,lap.end_time_s])
+        self.assertIsNone(lap.valid)
+        key=identity({**summary.metadata,'track_config':summary.metadata.get('track_layout','')})
+        self.assertTrue(self.index.candidates('LMU',key,sample_basis=LMU_NATIVE_SAMPLE_BASIS))
+        self.assertEqual(self.index.candidates('LMU',key),[])  # Shared60Hz consumer never reads native rows.
+
+    def test_ambiguous_native_number_has_a_defined_refusal_without_inventing_a_range(self):
+        adapter=LmuWorkspace(self.services,self.paths,_file_id,_file_fingerprint)
+        file_id=_file_id(self.paths[0]);reader=adapter.reader(file_id);summary=reader.summary()
+        eligible=[lap for lap in summary.laps if _eligible(lap)]
+        self.assertGreaterEqual(len(eligible),2)
+        repeated=replace(summary,laps=tuple(replace(lap,lap_number=1) for lap in eligible))
+        before=self.index.path.exists()
+        with patch.object(reader,'summary',return_value=repeated),self.assertRaisesRegex(ValueError,'네이티브 랩 번호'):
+            select_reference(adapter,file_id,1)
+        self.assertEqual(self.index.path.exists(),before)
 
 
 class LmuReferenceWeatherPolicyTests(unittest.TestCase):

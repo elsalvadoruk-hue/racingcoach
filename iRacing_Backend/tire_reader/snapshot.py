@@ -76,6 +76,7 @@ class TireSnapshot:
     session_time_of_day_s: float | None=None
     fixed_setup: bool | None=None
     weather_forecast: dict | None=None  # weather_panel.Forecast.view(): air temperature by quarter hour
+    weather_owner: str=''
 
     @property
     def source_ok(self):
@@ -101,6 +102,14 @@ class TireSnapshot:
 
 
 def from_iracing(row,context,now):
+    from .weather_panel import forecast_owner
+    weather_owner = forecast_owner(context)
+    forecast = context.get('weather_forecast')
+    source_t = finite(context.get('SessionTime'))
+    forecast_t = finite(forecast.get('source_time')) if isinstance(forecast, dict) else None
+    if (not isinstance(forecast, dict) or forecast.get('owner') != weather_owner
+            or source_t is None or forecast_t is None or not 0 <= source_t-forecast_t < 2.5):
+        forecast = None
     measured=row.get('status') in ('reading','waiting_for_agreement') and row.get('overlay_ready') is True
     wheels={w:WheelState(
         pressure_kpa=bounded(row.get('raw_kpa_'+w),40,400) if measured else None,
@@ -139,7 +148,7 @@ def from_iracing(row,context,now):
         pit_snapshot=context.get('pit_snapshot'),
         session_time_of_day_s=bounded(context.get('SessionTimeOfDay'),0,86400*2),
         fixed_setup=context.get('fixed_setup') if type(context.get('fixed_setup')) is bool else None,
-        weather_forecast=context.get('weather_forecast') if isinstance(context.get('weather_forecast'),dict) else None)
+        weather_forecast=forecast, weather_owner=weather_owner)
 
 
 class TireReadings:

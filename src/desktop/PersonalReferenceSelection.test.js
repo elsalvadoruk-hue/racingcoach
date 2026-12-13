@@ -93,7 +93,12 @@ test.each(['iracing', 'lmu'])('%s falls back from unavailable Garage61 to a comp
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
   await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
   expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({ reference_selection: 'AUTO',
-    reference_filename: 'best-file', reference_lap: 7, reference_mode: 'LOCAL', external_reference_files: [] }));
+    reference_lap: null, reference_sample_range: null, reference_mode: 'LOCAL', external_reference_files: [] }), expect.any(AbortSignal));
+  const [, request, signal] = labRequest.mock.calls.find(([route]) => route === 'comparison');
+  expect(request).not.toHaveProperty('reference_filename');
+  expect(signal.aborted).toBe(false);
+  expect(onApply.mock.calls[0][0]).toMatchObject({ reference_filename: 'best-file', resolvedSelection: { referenceFilename: 'best-file', referenceLap: 7 } });
+  expect(onApply.mock.calls[0][2]).toBe('7');
 });
 
 test('a Garage61 lookup error retains the local session and its automatic reference', async () => {

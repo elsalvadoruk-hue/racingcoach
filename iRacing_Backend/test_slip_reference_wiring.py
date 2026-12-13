@@ -148,8 +148,13 @@ class LifespanReferenceWiringTests(unittest.TestCase):
                 self.assertIs(overlay.slip_reference_observer,live.observe_slip_reference)
         # Replace the module reference, not threading.Thread process-wide:
         # asyncio.to_thread must still be able to run lifecycle cleanup.
+        import threading
         thread=Mock()
-        with patch('application_runtime.threading',SimpleNamespace(Thread=thread)):
+        thread.return_value.is_alive.return_value=False
+        with (patch('application_runtime.threading',SimpleNamespace(Thread=thread,Event=threading.Event)),
+              patch('application_runtime.AsgiWatchdog',autospec=True) as watchdog):
+            watchdog.return_value.start.return_value=None
+            watchdog.return_value.close.return_value={'closed':True,'shutdown_debt':[]}
             asyncio.run(use())
         self.assertIsNone(overlay.slip_reference_observer)
         live.start.assert_called_once();live.stop.assert_called_once();overlay.close.assert_called_once()

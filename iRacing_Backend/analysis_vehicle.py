@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Optional
 import numpy as np
+from analysis_support import observation_support, OBSERVATION_CONTRACT_VERSION
+from analysis_lap_identity import lap_key
 from telemetry_types import LapSegment
 from analysis_models import AnalyzeRequest, SessionMode, session_policy
 
@@ -157,6 +159,7 @@ class VehicleAnalysis:
             lap_trend.append(
                 {
                     "lap_number": lap.lap_number,
+                    "sample_range": [lap.start_idx, lap.end_idx],
                     "lap_time_s": round_or_none(lap.lap_time_s, 4),
                     "mean_surface_temp_c": round_or_none(mean_finite(surface_values), 1),
                     "mean_hot_pressure_kpa": round_or_none(mean_finite(pressure_values), 1),
@@ -164,12 +167,15 @@ class VehicleAnalysis:
                 }
             )
 
+        trend_axis = [item['lap_number'] for item in lap_trend]
+        if len(set(trend_axis)) != len(trend_axis):
+            trend_axis = list(range(1, len(lap_trend) + 1))
         temp_slope = self._trend_slope(
-            [item["lap_number"] for item in lap_trend],
+            trend_axis,
             [item.get("mean_surface_temp_c") for item in lap_trend],
         )
         pressure_slope = self._trend_slope(
-            [item["lap_number"] for item in lap_trend],
+            trend_axis,
             [item.get("mean_hot_pressure_kpa") for item in lap_trend],
         )
         valid_lap_count = len(self.valid_laps)
@@ -248,7 +254,9 @@ class VehicleAnalysis:
             values = self.channels.get(name)
             if values is None:
                 continue
-            mm = values[mask].astype(float) * 1000.0
+            mm = values[mask & np.isfinite(values)].astype(float) * 1000.0
+            if not len(mm):
+                continue
             stats[name] = {
                 "minimum_mm": round_or_none(float(np.min(mm)), 1),
                 "p0_1_mm": round_or_none(float(np.quantile(mm, 0.001)), 1),
@@ -261,10 +269,22 @@ class VehicleAnalysis:
         if self.channels.get("LFrideHeight") is not None and self.channels.get("RFrideHeight") is not None:
             front_avg = (self.channels["LFrideHeight"] + self.channels["RFrideHeight"]) / 2.0
         bottoming_mask = np.zeros(len(speed), dtype=bool)
+        observed = np.zeros(len(speed), dtype=bool)
         if center is not None:
+            observed |= mask & np.isfinite(center)
             bottoming_mask |= (center * 1000.0 <= 3.0) & mask
         if front_avg is not None:
+            observed |= mask & np.isfinite(front_avg)
             bottoming_mask |= (front_avg * 1000.0 <= 5.0) & mask
+        support = observation_support(['CFSRrideHeight OR (LFrideHeight AND RFrideHeight)'],
+            int(np.count_nonzero(observed)), int(np.count_nonzero(mask)),
+            source_units={name: 'm' for name in stats}, source_stage='SHARED_NORMALIZED',
+            window={'speed_min_kph': 80}, minimum_coverage=.95)
+        if support['status'] != 'AVAILABLE':
+            return {'status': 'MISSING' if not np.any(observed) else 'PARTIAL',
+                    'bottoming_detected': None, 'bottoming_events': None, 'channels': stats,
+                    'observation_contract_version': OBSERVATION_CONTRACT_VERSION,
+                    'support': support, 'reason': 'INSUFFICIENT_RIDE_HEIGHT_SUPPORT'}
         events = contiguous_groups(np.flatnonzero(bottoming_mask), max_gap=self.telemetry.tick_rate // 5, min_len=2)
         affected_valid_laps = [
             lap.lap_number
@@ -276,6 +296,10 @@ class VehicleAnalysis:
             "bottoming_detected": bool(events),
             "bottoming_events": len(events),
             "affected_valid_laps": affected_valid_laps,
+            "affected_segments": [list(lap_key(lap)) for lap in self.valid_laps
+                                  if np.any(bottoming_mask[lap.start_idx:lap.end_idx + 1])],
+            "observation_contract_version": OBSERVATION_CONTRACT_VERSION,
+            "support": support,
             "threshold_note": "center splitter <=3 mm or front axle mean <=5 mm above 80 km/h",
             "channels": stats,
         }

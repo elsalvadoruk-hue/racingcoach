@@ -195,6 +195,7 @@ def fixed_catalog_entries():
     from tire_reader.advisor import PHRASES as TIRE_PHRASES
     from driving_phrases import VARIANTS as DRIVING_PHRASES
     from race_wheelspin import voice_catalog
+    from tc_exit_coach import KEY as EXIT_KEY, LIFT, CORRECTION
     from race_braking import voice_catalog as braking_phrases, WET_CHECK
     yield from ((key, CALLS[key][0], text) for key in CALLS for text in texts(key))
     yield from (('precision_' + key, role, text) for key, (role, text) in LINES.items() if role != 'spotter')
@@ -205,6 +206,7 @@ def fixed_catalog_entries():
     yield from (('tire_' + key, 'coach', text) for key, text in TIRE_PHRASES.items())
     yield from (('learned_' + key, 'coach', text) for key, choices in DRIVING_PHRASES.items() for text in choices)
     yield from (('control_tc_more', 'coach', text) for text in voice_catalog())
+    yield from ((EXIT_KEY, 'coach', text) for text in (LIFT, CORRECTION))
     yield from (('control_abs_wet_map' if text == WET_CHECK else 'control_bias_step', 'coach', text)
                 for text in braking_phrases())
 
@@ -276,7 +278,7 @@ class RadioAudioCache:
         from local_question_audio import UNAVAILABLE, require_unavailable_selection
         if (role, text) == UNAVAILABLE:
             require_unavailable_selection(self.custom_packs)
-        if self.custom_packs is not None and self.custom_packs.has(role,text):
+        if self.custom_packs is not None and getattr(self.custom_packs, 'has_binding', self.custom_packs.has)(role,text):
             return self.custom_packs.audio(role,text)
         from public_audio_recovery import replacement
         if replacement(role, text) != text:
@@ -302,6 +304,28 @@ class RadioAudioCache:
         data=self.path(role,text).read_bytes()
         if len(data)<100:raise ValueError('Prepared audio is missing or incomplete.')
         return base64.b64encode(data).decode('ascii')
+
+    def rendition(self, role, text, *, prepared_only=False, require_selected=False):
+        """Resolve once; actual selected wording accompanies exactly these bytes."""
+        from race_engineer import role_voice
+        packs = self.custom_packs
+        selection = (getattr(packs, 'generation', 0), packs.selections.get(role) if packs else None, role_voice(role))
+        try:
+            if packs is not None and (packs.has_binding(role, text) or require_selected and packs.has_selection(role)):
+                result = packs.rendition(role, text)
+            else:
+                reader = self.read_prepared if prepared_only else self.phrase
+                result = {'audio_base64':reader(role, text),'spoken_text':text,'source_text':text,
+                          'source':'prepared_default','role':role,'voice':selection[2]}
+            current = (getattr(packs, 'generation', 0), packs.selections.get(role) if packs else None, role_voice(role))
+            if current != selection:
+                raise ValueError('준비 중 목소리가 변경되었습니다.')
+            return {**result,'selection_binding':selection}
+        except Exception:
+            observer = getattr(self, 'readiness_failure', None)
+            if observer is not None:
+                observer()
+            raise
 
     def phrase(self, role, text):
         """One whole call as a single clip, synthesized once per voice and wording."""

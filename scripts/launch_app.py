@@ -1,7 +1,7 @@
 """Double-click launcher: supervise the API and the screen without npm commands.
 
-The built screen (build/) is served when it is at least as new as its sources;
-otherwise, or with --dev, the React dev server is used.
+An authored screen uses its successful build-input receipt. Extracted copies
+retain their static-screen fallback without Node or development tools.
 
 An update the screen downloaded (iRacing_Backend/app_update.py) is copied over the program here,
 before anything starts. When the screen asks to apply it right away the backend exits with
@@ -10,6 +10,8 @@ app_update.RESTART_EXIT and this launcher starts itself again, so the new launch
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,6 +22,9 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import stat
+import uuid
 import time
 import urllib.error
 import urllib.request
@@ -104,16 +109,498 @@ def port_busy(port: int) -> bool:
     return False
 
 
-def build_is_current() -> bool:
-    """True when build/ exists and no screen source is newer than it."""
-    index = BUILD_DIR / "index.html"
-    if not index.is_file():
-        return False
-    built = index.stat().st_mtime
-    sources = [ROOT / name for name in ("package.json", "tailwind.config.js", "postcss.config.js", ".env.development")]
+def production_inputs(root: Path) -> list[Path]:
+    """CRA production inputs; dotenv order matches react-scripts/config/env.js.
+
+    Only metadata is needed here. Never load or log potentially private dotenv values.
+    Development/test dotenv files do not participate in a production build.
+    """
+    names = ("package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
+             "jsconfig.json", "tsconfig.json", "tailwind.config.js", "postcss.config.js",
+             ".browserslistrc", "browserslist",
+             ".env.production.local", ".env.local", ".env.production", ".env")
+    sources = [root / name for name in names]
     for folder in ("src", "public"):
-        sources.extend(path for path in (ROOT / folder).rglob("*") if path.is_file())
-    return all(not path.is_file() or path.stat().st_mtime <= built for path in sources)
+        sources.append(root / folder)
+        sources.extend((root / folder).rglob("*"))
+    return sources
+
+
+BUILD_RECEIPT = '.production-build-receipt.json'
+BUILD_LOCK = '.production-build.lock'
+BUILD_RECEIPT_FORMAT = 'iracing-production-build-v1'
+PROMOTION_LOCK = '.production-promotion.lock'
+
+
+def _build_file_state(path: Path, contents: bool = True) -> dict:
+    """Metadata identity plus optional content hash; dotenv values are never read."""
+    if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+        raise ValueError('Build input/output aliases are not supported.')
+    before = path.stat()
+    if not (stat.S_ISREG(before.st_mode) or stat.S_ISDIR(before.st_mode)):
+        raise ValueError('Build inputs and outputs must be ordinary files or directories.')
+    state = {'device': before.st_dev, 'inode': before.st_ino, 'bytes': before.st_size,
+             'mtime_ns': before.st_mtime_ns, 'ctime_ns': before.st_ctime_ns,
+             'kind': 'directory' if path.is_dir() else 'file'}
+    if contents and state['kind'] == 'file':
+        if (path.name.casefold() == '.env' or path.name.casefold().startswith('.env.') or path.name.casefold() in ('gcp-key.json', 'garage61_api_token.txt')
+                or path.suffix.casefold() in ('.db', '.sqlite', '.sqlite3')):
+            raise ValueError('Private configuration/database files are not build assets.')
+        sha = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1 << 20), b''):
+                sha.update(block)
+        state['sha256'] = sha.hexdigest()
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError('Build input/output changed while being captured.')
+    return state
+
+
+def production_input_state(root: Path) -> dict:
+    """Include absent optional root inputs and every src/public member.
+
+    No project-root directory time, process environment or installed dependency
+    identity is inferred from this receipt. Root-relative names contain no values.
+    """
+    state = {}
+    for path in sorted(production_inputs(root)):
+        dotenv = path.name == '.env' or path.name.startswith('.env.')
+        state[path.relative_to(root).as_posix()] = _build_file_state(path, not dotenv) if path.exists() else None
+    return state
+
+
+def _production_output_state(build_dir: Path) -> dict:
+    return {p.relative_to(build_dir).as_posix(): _build_file_state(p)
+            for p in sorted(build_dir.rglob('*')) if p.is_file() and p.name != BUILD_RECEIPT}
+
+
+def _cleanup_build(primary, actions):
+    debt, failures = [], []
+    for operation, path, action in actions:
+        try:
+            action()
+        except BaseException as error:
+            failures.append(error)
+            debt.append({'operation': operation, 'path': str(path), 'reason': type(error).__name__ + ': ' + str(error),
+                         'retained_paths': getattr(error, 'build_cleanup_paths', []), 'notes': getattr(error, '__notes__', [])})
+    if debt:
+        error = primary or failures[0]
+        error.build_cleanup_debt = getattr(error, 'build_cleanup_debt', []) + debt
+        if hasattr(error, 'add_note'):
+            error.add_note('Build cleanup debt: ' + json.dumps(debt, ensure_ascii=True))
+        if primary is None:
+            raise error
+    return debt
+
+
+def _marker_id(path: Path) -> tuple:
+    value = os.lstat(path)
+    if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or getattr(value, 'st_reparse_tag', 0):
+        raise ValueError('Ownership marker is not an exclusive ordinary file.')
+    return value.st_dev, value.st_ino
+
+
+def _check_owned_marker(path: Path, identity: tuple | None, token: str) -> None:
+    if identity is None or _marker_id(path) != identity or path.read_text(encoding='utf-8') != token:
+        raise ValueError('Ownership marker was substituted; preserving it.')
+
+
+def _remove_owned_marker(path: Path, identity: tuple | None, token: str) -> None:
+    _check_owned_marker(path, identity, token)
+    retired = path.with_name('.build-lock-cleanup-' + uuid.uuid4().hex)
+    os.rename(path, retired)
+    try:
+        _check_owned_marker(retired, identity, token)
+        retired.unlink()
+    except BaseException as primary:
+        try:
+            os.rename(retired, path)  # Windows no-replace; never remove a foreign lock
+        except BaseException as secondary:
+            primary.build_cleanup_paths = [str(retired)]
+            if hasattr(primary, 'add_note'):
+                primary.add_note('Retained lock marker: ' + str(retired) + ': ' + str(secondary))
+        raise
+
+
+def _produce_build(command, root, build_dir, runner=None, environment=None, finalize=None) -> int:
+    receipt = build_dir / BUILD_RECEIPT
+    lock = root / BUILD_LOCK
+    lock_stream = lock.open('x', encoding='utf-8')
+    lock_id, primary, successful, invalidate_receipt = None, None, False, False
+    token = uuid.uuid4().hex
+    try:
+        held = os.fstat(lock_stream.fileno())
+        lock_id = (held.st_dev, held.st_ino)
+        lock_stream.write(token)
+        lock_stream.flush()
+        if (root / PROMOTION_LOCK).exists():
+            raise ValueError('A build promotion is in progress.')
+        invalidate_receipt = True
+        receipt.unlink(missing_ok=True)
+        inputs = production_input_state(root)
+        previous_index = _build_file_state(build_dir / 'index.html') if (build_dir / 'index.html').is_file() else None
+        started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        kwargs = {'cwd': root, 'check': False}
+        if environment is not None:
+            kwargs['env'] = environment
+            lock_stream.close()  # only the owned marker state spans the external builder
+        result = (runner or subprocess.run)(command, **kwargs)
+        if result.returncode:
+            return result.returncode
+        _check_owned_marker(lock, lock_id, token)
+        if production_input_state(root) != inputs:
+            raise ValueError('Production inputs or build ownership changed during the build.')
+        provenance = finalize() if finalize is not None else None
+        outputs = _production_output_state(build_dir)
+        if 'index.html' not in outputs or outputs['index.html'] == previous_index:
+            raise ValueError('The successful build did not produce a new index.html; no success receipt was written.')
+        value = {'format': BUILD_RECEIPT_FORMAT, 'producer': 'launch_app.build_production',
+                 'started_utc': started, 'completed_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 'inputs': inputs, 'outputs': outputs}
+        if provenance is not None:
+            value['provenance'] = provenance
+        if production_input_state(root) != inputs or _production_output_state(build_dir) != outputs:
+            raise ValueError('Build inputs or produced outputs changed before receipt publication.')
+        handle, name = tempfile.mkstemp(prefix='.build-receipt-', suffix='.tmp', dir=build_dir)
+        temporary, write_error = Path(name), None
+        try:
+            with os.fdopen(handle, 'w', encoding='utf-8', newline='\n') as stream:
+                json.dump(value, stream, ensure_ascii=True, sort_keys=True)
+            os.replace(temporary, receipt)
+        except BaseException as error:
+            write_error = error
+            raise
+        finally:
+            _cleanup_build(write_error, [('receipt_temporary', temporary, lambda: temporary.unlink(missing_ok=True))])
+        _check_owned_marker(lock, lock_id, token)
+        if (production_input_state(root) != inputs
+                or _production_output_state(build_dir) != outputs):
+            raise ValueError('Build inputs or outputs changed while publishing the receipt.')
+        successful = True
+        return 0
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        actions = [] if successful or not invalidate_receipt else [('receipt_invalidation', receipt, lambda: receipt.unlink(missing_ok=True))]
+        actions += [('lock_stream_close', lock, lock_stream.close),
+                    ('owned_lock_release', lock, lambda: _remove_owned_marker(lock, lock_id, token))]
+        _cleanup_build(primary, actions)
+
+
+def build_production(command: list[str], root: Path | None = None, runner=None) -> int:
+    """Capture before the actual build and finalize only its successful new output.
+
+    The installer calls this after npm ci. Root final verification uses the
+    explicit --stage-parent path and a separate reviewed promotion; this legacy
+    installer path writes root/build. No command stamps an existing build.
+    """
+    root = ROOT if root is None else root
+    return _produce_build(command, root, root / 'build', runner)
+
+
+def _tree_state(folder: Path) -> dict:
+    if not folder.is_dir():
+        raise ValueError('Expected an existing build directory.')
+    result = {'.': _build_file_state(folder, False)}
+    for path in sorted(folder.rglob('*')):
+        value = os.lstat(path)
+        if stat.S_ISREG(value.st_mode) and value.st_nlink != 1:
+            raise ValueError('Build file hard-link aliases are not supported.')
+        result[path.relative_to(folder).as_posix()] = _build_file_state(path)
+    return result
+
+
+def _content_state(state: dict) -> dict:
+    return {name: {key: value[key] for key in ('kind', 'bytes', 'mtime_ns', 'sha256') if key in value}
+            for name, value in state.items()}
+
+
+def _workspace(root: Path, workspace: Path, create: bool = True) -> Path:
+    root, workspace = root.resolve(), workspace.absolute()
+    if workspace != workspace.resolve() or not workspace.is_relative_to(root) or workspace == root:
+        raise ValueError('Select a contained workspace directory without aliases.')
+    relative = workspace.relative_to(root)
+    if relative.parts[0].casefold() in ('build', 'src', 'public', 'scripts', 'iracing_backend', 'manual',
+                                       'data', '.git', '.update', '.agents', 'runtime', 'node_modules'):
+        raise ValueError('Build staging/backup cannot overlap source, active build or user data.')
+    for path in (workspace, *workspace.parents):
+        if path == root:
+            break
+        if path.exists() and (path.is_symlink() or getattr(path, 'is_junction', lambda: False)()):
+            raise ValueError('Workspace aliases are not supported.')
+    ancestor = workspace
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    if ancestor.stat().st_dev != root.stat().st_dev:
+        raise ValueError('Build staging and promotion require the same volume.')
+    if create:
+        workspace.mkdir(parents=True, exist_ok=True)
+    elif not workspace.is_dir():
+        raise ValueError('Reviewed workspace no longer exists.')
+    return workspace
+
+
+def _new_envelope(root: Path, workspace: Path, kind: str) -> dict:
+    workspace = _workspace(root, workspace)
+    envelope = workspace / ('production-' + kind + '-' + uuid.uuid4().hex)
+    envelope.mkdir()  # exclusive; never reuse a foreign namespace
+    output = envelope / 'output'
+    owner = envelope / 'owner.json'
+    try:
+        output.mkdir()
+        value = {'kind': kind, 'token': uuid.uuid4().hex, 'root': str(root.resolve()),
+                 'envelope_id': list(_marker_directory_id(envelope)), 'output_id': list(_marker_directory_id(output))}
+        with owner.open('x', encoding='utf-8') as stream:
+            json.dump(value, stream, sort_keys=True)
+        return {'envelope': str(envelope), 'output': str(output), 'owner': value, 'owner_pin': _build_file_state(owner)}
+    except BaseException as error:
+        error.build_cleanup_debt = [{'operation': 'incomplete_envelope_ownership', 'path': str(envelope),
+                                     'reason': 'Ownership could not be finalized; retaining the namespace.'}]
+        raise
+
+
+def _marker_directory_id(path: Path) -> tuple:
+    value = os.lstat(path)
+    if not stat.S_ISDIR(value.st_mode) or getattr(value, 'st_reparse_tag', 0):
+        raise ValueError('Owned directory was substituted.')
+    return value.st_dev, value.st_ino
+
+
+def _verify_envelope(root: Path, descriptor: dict, output_present: bool = True) -> tuple[Path, Path]:
+    envelope, output = Path(descriptor['envelope']), Path(descriptor['output'])
+    _workspace(root, envelope.parent, False)
+    if output != envelope / 'output' or descriptor['owner']['root'] != str(root.resolve()):
+        raise ValueError('Stage belongs to a different source root.')
+    if list(_marker_directory_id(envelope)) != descriptor['owner']['envelope_id']:
+        raise ValueError('Staging envelope identity changed.')
+    owner = envelope / 'owner.json'
+    if (_build_file_state(owner) != descriptor['owner_pin']
+            or json.loads(owner.read_text(encoding='utf-8')) != descriptor['owner']
+            or (output_present and list(_marker_directory_id(output)) != descriptor['owner']['output_id'])):
+        raise ValueError('Stage ownership or output identity changed.')
+    if {p.name for p in envelope.iterdir()} - {'owner.json', 'output', 'candidate.json'}:
+        raise ValueError('Foreign content appeared in the staging envelope.')
+    return envelope, output
+
+
+def _discard_envelope(root: Path, descriptor: dict) -> None:
+    envelope, output = _verify_envelope(root, descriptor)
+    _tree_state(output)  # refuse aliases before any recursive deletion
+    shutil.rmtree(envelope)
+
+
+def retained_asset_plan(root: Path, paths: list[str]) -> dict:
+    active = _tree_state(root / 'build')
+    rows = []
+    for name in paths:
+        normalized = app_update.validated_path(name)
+        if normalized != name or not name.startswith('static/') or name.lower().endswith(('.html', '.json', '.sqlite3', '.db')):
+            raise ValueError('Retain only explicitly selected immutable static program assets.')
+        if name not in active or active[name]['kind'] != 'file':
+            raise ValueError('Retained asset is missing or is not a file.')
+        rows.append({'path': name, 'immutable': True, 'pin': active[name]})
+    if len({r['path'].casefold() for r in rows}) != len(rows):
+        raise ValueError('Retained asset aliases are ambiguous.')
+    return {'format': 'iracing-retained-assets-v1', 'active': active, 'files': rows}
+
+
+def stage_production_build(command: list[str], root: Path, workspace: Path, retained_plan: dict | None = None, runner=None) -> dict:
+    """Explicit same-source BUILD_PATH build; never modifies/promotes active build."""
+    root = root.resolve()
+    active = _tree_state(root / 'build')
+    plan = retained_plan or {'format': 'iracing-retained-assets-v1', 'active': active, 'files': []}
+    if plan != retained_asset_plan(root, [row['path'] for row in plan['files']]):
+        raise ValueError('Retained plan does not match exact current active pins.')
+    owned = _new_envelope(root, workspace, 'stage')
+    envelope, output = Path(owned['envelope']), Path(owned['output'])
+    primary = None
+    try:
+        def finalize():
+            _verify_envelope(root, owned)
+            if _tree_state(root / 'build') != active:
+                raise ValueError('Active build changed during staged compilation.')
+            generated = _production_output_state(output)
+            provenance = {name: {'kind': 'new'} for name in generated}
+            for row in plan['files']:
+                name = row['path'];source, target = root / 'build' / name, output / name
+                if _build_file_state(source) != row['pin']:
+                    raise ValueError('Pinned retained asset changed.')
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                    copied = _build_file_state(target)
+                    if any(copied[key] != row['pin'][key] for key in ('sha256', 'bytes', 'mtime_ns')):
+                        raise ValueError('Retained asset copy does not match its plan.')
+                    provenance[name] = {'kind': 'retained', 'source_pin': row['pin']}
+                if _build_file_state(source) != row['pin']:
+                    raise ValueError('Retained source changed during copying.')
+            if _tree_state(root / 'build') != active:
+                raise ValueError('Active build changed during retained capture.')
+            return provenance
+        environment = dict(os.environ, BUILD_PATH=str(output))
+        code = _produce_build(command, root, output, runner, environment, finalize)
+        if code:
+            raise RuntimeError('Staged production build failed with exit ' + str(code))
+        _verify_envelope(root, owned)
+        if not build_is_current(root, output) or _tree_state(root / 'build') != active:
+            raise ValueError('Staged build/input verification failed.')
+        _stage_checks(root, output)
+        candidate = dict(owned, format='iracing-staged-build-v1', inputs=production_input_state(root),
+                         outputs=_tree_state(output), receipt=_build_file_state(output / BUILD_RECEIPT),
+                         active=active, retained_plan=plan,
+                         provenance=json.loads((output / BUILD_RECEIPT).read_text(encoding='utf-8'))['provenance'])
+        with (envelope / 'candidate.json').open('x', encoding='utf-8') as stream:
+            json.dump(candidate, stream, sort_keys=True)
+        return candidate
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        if primary is not None:
+            _cleanup_build(primary, [('owned_stage_cleanup', envelope, lambda: _discard_envelope(root, owned))])
+
+
+def _stage_checks(root: Path, output: Path) -> dict:
+    from make_share_copy import scan
+    paths = _tree_state(output)
+    if any(name != '.' and (Path(name).name.casefold() == 'agents.md' or
+           any(part.casefold() in ('data', 'logs', 'backups', '.git', 'node_modules') for part in Path(name).parts)) for name in paths):
+        raise ValueError('Private/runtime content is not a staged program asset.')
+    hits = scan(output, {'Windows 사용자 이름': Path.home().name, 'source root': str(root)})
+    if hits:
+        raise ValueError('Staged privacy marker check failed: ' + str(hits))
+    return {'resource_files': len(_production_output_state(output)), 'privacy_hits': []}
+
+
+def stage_review_pins(root: Path, candidate: dict) -> dict:
+    envelope, output = _verify_envelope(root, candidate)
+    if (json.loads((envelope / 'candidate.json').read_text(encoding='utf-8')) != candidate
+            or production_input_state(root) != candidate['inputs'] or _tree_state(output) != candidate['outputs']
+            or _build_file_state(output / BUILD_RECEIPT) != candidate['receipt'] or not build_is_current(root, output)):
+        raise ValueError('Reviewed stage, source or receipt changed.')
+    receipt = json.loads((output / BUILD_RECEIPT).read_text(encoding='utf-8'))
+    plan = candidate['retained_plan']
+    if (candidate['format'] != 'iracing-staged-build-v1' or candidate['owner']['kind'] != 'stage'
+            or _tree_state(root / 'build') != candidate['active']
+            or plan != retained_asset_plan(root, [row['path'] for row in plan['files']])
+            or plan['active'] != candidate['active'] or receipt.get('provenance') != candidate['provenance']
+            or set(candidate['provenance']) != set(receipt['outputs'])):
+        raise ValueError('Retained plan or produced provenance changed.')
+    planned = {row['path']: row['pin'] for row in plan['files']}
+    for name, origin in candidate['provenance'].items():
+        if origin != {'kind': 'new'} and origin != {'kind': 'retained', 'source_pin': planned.get(name)}:
+            raise ValueError('Output provenance is not bound to an approved retained asset.')
+    return {'candidate': _build_file_state(envelope / 'candidate.json'), 'owner': candidate['owner_pin'],
+            'receipt': candidate['receipt'], 'outputs': candidate['outputs'], 'inputs': candidate['inputs'],
+            'checks': _stage_checks(root, output)}
+
+
+def backup_active_build(root: Path, workspace: Path) -> dict:
+    root = root.resolve();active = _tree_state(root / 'build');owned = _new_envelope(root, workspace, 'prior')
+    envelope, output = Path(owned['envelope']), Path(owned['output'])
+    primary = None
+    try:
+        shutil.copytree(root / 'build', output, dirs_exist_ok=True, copy_function=shutil.copy2)
+        _verify_envelope(root, owned)
+        state = _tree_state(output)
+        if _tree_state(root / 'build') != active or _content_state(state) != _content_state(active):
+            raise ValueError('Permanent prior backup verification failed.')
+        result = dict(owned, format='iracing-permanent-build-backup-v1', active=active, outputs=state)
+        with (envelope / 'candidate.json').open('x', encoding='utf-8') as stream:
+            json.dump(result, stream, sort_keys=True)
+        return result
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        if primary is not None:
+            _cleanup_build(primary, [('owned_backup_cleanup', envelope, lambda: _discard_envelope(root, owned))])
+
+
+def promote_staged_build(root: Path, candidate: dict, reviewed: dict, active_pins: dict, backup: dict) -> dict:
+    """Separate reviewed same-volume adoption, with strict final-path precommit check."""
+    import make_patch
+    root = root.resolve();lock = root / PROMOTION_LOCK
+    stream = lock.open('x', encoding='utf-8');lock_id = None;primary = None;result = None;token = uuid.uuid4().hex
+    try:
+        held = os.fstat(stream.fileno());lock_id = (held.st_dev, held.st_ino)
+        stream.write(token);stream.flush()
+        def verify_backup():
+            envelope, directory = _verify_envelope(root, backup)
+            if (backup['format'] != 'iracing-permanent-build-backup-v1' or backup['active'] != active_pins
+                    or json.loads((envelope / 'candidate.json').read_text(encoding='utf-8')) != backup
+                    or _tree_state(directory) != backup['outputs']
+                    or _content_state(backup['outputs']) != _content_state(active_pins)):
+                raise ValueError('Permanent backup or its exact prior pins changed.')
+        def precommit():
+            _check_owned_marker(lock, lock_id, token)
+            if ((root / BUILD_LOCK).exists() or _tree_state(root / 'build') != active_pins
+                    or candidate['active'] != active_pins or stage_review_pins(root, candidate) != reviewed):
+                raise ValueError('Promotion source/stage/active pins changed.')
+            verify_backup()
+        def postcommit():
+            _check_owned_marker(lock, lock_id, token)
+            envelope, _ = _verify_envelope(root, candidate, False)
+            if (production_input_state(root) != candidate['inputs'] or _tree_state(root / 'build') != reviewed['outputs']
+                    or _build_file_state(root / 'build' / BUILD_RECEIPT) != reviewed['receipt']
+                    or _build_file_state(envelope / 'candidate.json') != reviewed['candidate']
+                    or not build_is_current(root)):
+                raise ValueError('Final-path strict currentness or reviewed output verification failed.')
+            verify_backup()
+            if _stage_checks(root, root / 'build') != reviewed['checks']:
+                raise ValueError('Final staged resource/privacy checks changed.')
+            for name, origin in candidate['provenance'].items():
+                if origin['kind'] == 'retained':
+                    actual = _build_file_state(root / 'build' / name)
+                    if any(actual[key] != origin['source_pin'][key] for key in ('sha256', 'bytes', 'mtime_ns')):
+                        raise ValueError('Promoted retained provenance changed.')
+        staged = Path(candidate['output'])
+        expected = {str(Path(name)): tuple(value[key] for key in ('device', 'inode', 'bytes', 'mtime_ns', 'ctime_ns'))
+                    for name, value in reviewed['outputs'].items()}
+        debt = make_patch.publish_outputs([(staged, root / 'build')], verify=precommit, post_verify=postcommit,
+                                          expected_states={staged: expected})
+        result = {'committed': True, 'outputs': reviewed['outputs'], 'receipt': candidate['receipt'],
+                  'backup': backup, 'provenance': candidate['provenance'], 'cleanup_debt': debt}
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            _cleanup_build(primary, [('promotion_stream_close', lock, stream.close),
+                                     ('owned_promotion_lock_release', lock, lambda: _remove_owned_marker(lock, lock_id, token))])
+        except BaseException as error:
+            if result is None:
+                raise
+            result['cleanup_debt'] += getattr(error, 'build_cleanup_debt', [])
+    return result
+
+
+def build_is_current(root: Path | None = None, build_dir: Path | None = None) -> bool:
+    """An authored build requires its successful before/after input binding.
+
+    Extracted receiver fallback is handled separately by commands(), including
+    receivers without Node or development tools; it never certifies a sender.
+    """
+    root = ROOT if root is None else root
+    build_dir = BUILD_DIR if build_dir is None and root == ROOT else (build_dir or root / 'build')
+    try:
+        if (root / BUILD_LOCK).exists() or not (build_dir / 'index.html').is_file():
+            return False
+        receipt = build_dir / BUILD_RECEIPT
+        if receipt.is_symlink() or getattr(receipt, 'is_junction', lambda: False)():
+            return False
+        if receipt.stat().st_size > 16 << 20:
+            return False
+        value = json.loads(receipt.read_text(encoding='utf-8'))
+        return (value.get('format') == BUILD_RECEIPT_FORMAT and value.get('producer') == 'launch_app.build_production'
+                and isinstance(value.get('started_utc'), str) and isinstance(value.get('completed_utc'), str)
+                and value.get('inputs') == production_input_state(root)
+                and value.get('outputs') == _production_output_state(build_dir))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def commands(need_api: bool, need_ui: bool) -> dict[str, list[str]]:
@@ -134,13 +621,13 @@ def commands(need_api: bool, need_ui: bool) -> dict[str, list[str]]:
         dev_tools = (ROOT / "node_modules" / "react-scripts").is_dir()
         if not USE_DEV_SERVER and (current or ((not node or not dev_tools) and (BUILD_DIR / "index.html").is_file())):
             if not current and dev_tools:
-                print("화면 소스가 빌드보다 새롭습니다. Node.js가 없어 기존 빌드를 사용합니다.", flush=True)
+                print("화면 입력·빌드 기록을 확인할 수 없습니다. Node.js가 없어 기존 빌드를 사용합니다.", flush=True)
             result["frontend"] = [sys.executable, str(ROOT / "scripts" / "serve_ui.py")]
             return result
         if not node:
             raise RuntimeError("Node.js가 없습니다. Node.js LTS를 설치한 뒤 다시 실행하세요.")
         if not USE_DEV_SERVER:
-            print("화면 빌드가 없거나 오래되어 개발 서버로 실행합니다. 가볍게 실행하려면 npm run build를 한 번 실행하세요.", flush=True)
+            print("화면 빌드 기록이 없거나 오래되어 개발 서버로 실행합니다. python scripts/launch_app.py --build-production으로 운영 화면을 빌드하세요.", flush=True)
         start = ROOT / "node_modules" / "react-scripts" / "scripts" / "start.js"
         if not start.is_file():
             raise RuntimeError("화면 패키지가 없습니다. 프로젝트 폴더에서 최초 한 번 npm ci를 실행하세요.")
@@ -280,12 +767,56 @@ def main() -> int:
     parser.add_argument("--no-browser", action="store_true", help="브라우저 자동 열기 생략")
     parser.add_argument("--startup-timeout", type=float, default=120, help="시작 대기 시간(초)")
     parser.add_argument("--dev", action="store_true", help="빌드 대신 React 개발 서버로 화면 실행")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--build-production", action="store_true", help="운영 화면을 빌드하고 성공한 입력·출력 기록을 함께 만듭니다")
+    modes.add_argument('--backup-active-build', type=Path, help='현재 운영 화면의 영구 백업을 만드는 작업 폴더')
+    modes.add_argument('--review-stage', type=Path, help='별도 검토할 candidate.json의 정확한 핀 확인')
+    modes.add_argument('--promote-build', type=Path, help='검토된 candidate/reviewed/active/backup 요청 JSON으로 별도 승격')
+    parser.add_argument('--stage-parent', type=Path, help='BUILD_PATH로 사용할 별도 스테이징 작업 폴더; 자동 승격 없음')
+    parser.add_argument('--retain-plan', type=Path, help='명시적으로 고른 불변 이전 자산의 핀 목록 JSON')
+    parser.add_argument('--ticket-out', type=Path, help='메타데이터 결과를 UTF-8 JSON 새 파일로 저장')
     args = parser.parse_args()
     global USE_DEV_SERVER
     USE_DEV_SERVER = args.dev
     if os.name == "nt":
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
     try:
+        if args.ticket_out:
+            _workspace(ROOT, args.ticket_out.parent)
+        def load_ticket(path):
+            return json.loads(path.read_text(encoding='utf-8-sig'))
+        def emit_ticket(value):
+            if args.ticket_out:
+                with args.ticket_out.open('x', encoding='utf-8') as stream:
+                    json.dump(value, stream, ensure_ascii=True, sort_keys=True)
+            else:
+                print(json.dumps(value, ensure_ascii=True, sort_keys=True))
+            return 0
+        if args.backup_active_build:
+            return emit_ticket(backup_active_build(ROOT, args.backup_active_build))
+        if args.review_stage:
+            return emit_ticket(stage_review_pins(ROOT, load_ticket(args.review_stage)))
+        if args.promote_build:
+            request = load_ticket(args.promote_build)
+            promoted = promote_staged_build(ROOT, request['candidate'], request['reviewed'], request['active'], request['backup'])
+            try:
+                return emit_ticket(promoted)
+            except OSError as error:
+                promoted['cleanup_debt'].append({'operation': 'committed_ticket_write', 'path': str(args.ticket_out), 'reason': str(error)})
+                print(json.dumps(promoted, ensure_ascii=True, sort_keys=True))
+                return 0
+        if (args.stage_parent or args.retain_plan) and not args.build_production:
+            raise ValueError('Staging requires --build-production.')
+        if args.build_production:
+            npm = shutil.which('npm.cmd' if sys.platform == 'win32' else 'npm')
+            if not npm:
+                raise RuntimeError('npm을 찾을 수 없습니다.')
+            if args.stage_parent:
+                plan = load_ticket(args.retain_plan) if args.retain_plan else None
+                return emit_ticket(stage_production_build([npm, 'run', 'build'], ROOT, args.stage_parent, plan))
+            if args.retain_plan or args.ticket_out:
+                raise ValueError('Retained plans and metadata tickets require explicit staging.')
+            return build_production([npm, 'run', 'build'])
         print("iRacing 주행 코치 실행 도우미", flush=True)
         if args.check:
             commands(True, True)
@@ -293,8 +824,10 @@ def main() -> int:
             return 0
         code = run(args.startup_timeout, not args.no_browser)
         return relaunch() if code == app_update.RESTART_EXIT else code
-    except (RuntimeError, OSError) as error:
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"\n실행하지 못했습니다. {error}", file=sys.stderr, flush=True)
+        for debt in getattr(error, 'build_cleanup_debt', []) + getattr(error, 'publication_recovery_debt', []):
+            print('빌드·복구 확인 필요: ' + json.dumps(debt, ensure_ascii=True), file=sys.stderr, flush=True)
         return 1
 
 

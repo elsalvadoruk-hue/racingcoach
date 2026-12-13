@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 import numpy as np
 from analysis_numeric import round_or_none
-from setup_evidence import canonical_setup_changes, setup_learning_eligibility, speed_class_label, coach_issue_label
+from setup_evidence import canonical_setup_changes, setup_learning_eligibility, speed_class_label, coach_issue_label, setup_event_view
+from analysis_support import legacy_observation_view
 logger = logging.getLogger('iRacingSetupTuner')
 
 
@@ -708,9 +709,9 @@ class LongTermMemoryStore:
             ("issue_tags_json", []), ("out_lap_json", {}),
             ("memory_summary_json", {}), ("analysis_json", {}),
         ]:
-            payload[field.removesuffix("_json")] = self._loads(payload.pop(field), default)
+            payload[field.removesuffix("_json")] = legacy_observation_view(self._loads(payload.pop(field), default))
         payload["laps"] = [self._loads(item[0], {}) for item in laps]
-        payload["corner_metrics"] = [self._loads(item[0], {}) for item in corners]
+        payload["corner_metrics"] = [legacy_observation_view(self._loads(item[0], {})) for item in corners]
         payload["driver_feedback_history"] = [
             {
                 "created_at": item[0],
@@ -748,7 +749,7 @@ class LongTermMemoryStore:
                 "pace_slope_delta_s_per_lap": item[11],
                 "track_temp_delta_c": item[12],
                 "setup_diff": self._loads(item[13], {}),
-                "result": self._loads(item[14], {}),
+                "result": legacy_observation_view(self._loads(item[14], {})),
             }
             for item in results
         ]
@@ -757,7 +758,7 @@ class LongTermMemoryStore:
     def _session_row(self, row: sqlite3.Row) -> dict[str, Any]:
         payload = dict(row)
         payload["issue_tags"] = self._loads(payload.pop("issue_tags_json", None), [])
-        payload["memory_summary"] = self._loads(payload.pop("memory_summary_json", None), {})
+        payload["memory_summary"] = legacy_observation_view(self._loads(payload.pop("memory_summary_json", None), {}))
         return payload
 
     @staticmethod
@@ -1147,11 +1148,11 @@ class LongTermMemoryStore:
             ).fetchall()
 
         events = [dict(row) for row in rows]
-        for event in events:
+        for index, event in enumerate(events):
             stored_diff = self._loads(event.pop("setup_diff_json", "{}"), {})
             stored_result = self._loads(event.pop("result_json", "{}"), {})
             full_diff = stored_diff.get("full_setup", stored_diff)
-            event["learning_eligible"] = setup_learning_eligibility(stored_result, full_diff if isinstance(full_diff, dict) else {})["eligible"]
+            events[index] = setup_event_view(event, full_diff if isinstance(full_diff, dict) else {}, stored_result)
         grouped: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
         for item in events:
             grouped[(str(item.get("setting") or ""), int(item.get("direction") or 0))].append(item)
@@ -1200,6 +1201,10 @@ class LongTermMemoryStore:
                         "created_at": item.get("created_at"), "track_name": item.get("track_name"),
                         "verdict": item.get("verdict"), "median_delta_s": item.get("median_delta_s"),
                         "delta_value": item.get("delta_value"), "confidence": item.get("confidence"),
+                        "event_id": item.get("event_id"), "baseline_value": item.get("baseline_value"),
+                        "candidate_value": item.get("candidate_value"), "unit": item.get("unit"),
+                        "stored_unit_evidence": item.get("stored_unit_evidence"),
+                        "unit_support_status": item.get("unit_support_status"),
                         "confounded": bool(item.get("confounded")),
                     }
                     for item in items[:3]

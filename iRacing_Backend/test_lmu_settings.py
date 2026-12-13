@@ -15,6 +15,8 @@ class LmuSettingsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        self.enterContext(patch('lmu_install.steam_libraries', return_value=[self.root / 'Steam']))
+        self.enterContext(patch('lmu_install.registry_game_folder', return_value=None))
         self.path = self.root / 'settings' / 'lmu.json'
         self.env = patch.dict(os.environ, {'LMU_SETTINGS_PATH': str(self.path), 'LMU_TELEMETRY_DIRS': ''})
         self.env.start()
@@ -65,9 +67,11 @@ class LmuSettingsTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), before)
 
     def test_corrupt_settings_fall_back_without_rewriting(self):
+        from lmu_install import GAME_FOLDER
         self.path.parent.mkdir()
         self.path.write_bytes(b'corrupt')
         self.assertEqual(self.client.get('/api/lmu/settings').json()['source'], 'DEFAULT')
+        self.assertIn(self.root / 'Steam' / GAME_FOLDER / 'UserData' / 'Telemetry', discover_lmu_telemetry_dirs())
         self.assertEqual(self.path.read_bytes(), b'corrupt')
 
 

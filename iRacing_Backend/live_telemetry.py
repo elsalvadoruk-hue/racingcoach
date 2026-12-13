@@ -1,10 +1,12 @@
 """Read-only iRacing SDK sampling and bounded, timestamped question context."""
 from __future__ import annotations
 from live_coaching import LiveCoaching
+from temerario_controls import CAR as TEMERARIO
 from live_energy import EnergyWatch
 from live_views import LiveViews
 from live_reporting import LiveReporting
 from live_drive_lifecycle import DriveLifecycle, sdk_boolean
+from live_input_channels import InputChannelTracker, idle_input_channels_view
 from live_pipeline_diagnostics import PipelineDiagnostics
 
 from collections import deque
@@ -31,6 +33,7 @@ from live_controls import ControlAdvisor
 from control_recommendations import ControlRecommendations
 from corner_controls import CornerControls
 from race_wheelspin import RaceWheelspin
+from tc_exit_coach import ExitCoach
 from race_braking import WetAbsReminder
 from setup_advisor import SetupAdvisor
 from setup_capabilities import read_setup_channels,session_setup_values,fixed_setup
@@ -71,6 +74,8 @@ def session_identity(weekend, driver_info):
         'track_name': weekend.get('TrackDisplayName') or '',
         'track_config': weekend.get('TrackConfigName') or '',
         'car_id': str(driver.get('CarID') or ''),
+        **({'car_version': driver_info['DriverCarVersion']}
+           if driver.get('CarPath') == TEMERARIO and driver_info.get('DriverCarVersion') else {}),
         'car_path': driver.get('CarPath') or '',
         'car_name': driver.get('CarScreenName') or '',
     }
@@ -80,13 +85,14 @@ CHANNELS = {
     **{f'{w}_wheel_speed': f'{w}speed' for w in ('LF','RF','LR','RR')},
     **{f'{w}_shock': f'{w}shockDefl' for w in ('LF','RF','LR','RR')},
     **{f'{w}_rumble': f'Tire{w}_RumblePitch' for w in ('LF','RF','LR','RR')},
-    'session_time': 'SessionTime', 'session_num': 'SessionNum', 'lap_number': 'Lap',
+    'session_time': 'SessionTime', 'session_num': 'SessionNum', 'session_tick': 'SessionTick', 'lap_number': 'Lap',
     'distance_pct': 'LapDistPct', 'speed_mps': 'Speed', 'brake': 'Brake',
     'throttle': 'Throttle', 'throttle_raw': 'ThrottleRaw', 'brake_raw': 'BrakeRaw',
     'pitch_rate': 'PitchRate', 'roll_rate': 'RollRate',
     'steering_rad': 'SteeringWheelAngle', 'steering_lock_ratio': 'SteeringLockRatio', 'gear': 'Gear',
+    'rpm': 'RPM', 'clutch': 'Clutch',
     'fuel_l': 'FuelLevel', 'virtual_energy_pct': 'VirtualEnergyPct', 'brake_bias': 'dcBrakeBias', 'abs_setting': 'dcABS',
-    'tc_setting': 'dcTractionControl', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
+    'tc_setting': 'dcTractionControl', 'tc_active': 'LmuTcActive', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
     'is_replay': 'IsReplayPlaying', 'track_temp_c': 'TrackTempCrew',
     'air_temp_c': 'AirTemp', 'incidents': 'PlayerCarMyIncidentCount',
     'incident_severity': 'PlayerIncidents',
@@ -118,6 +124,10 @@ CHANNELS = {
     'lmu_wheel_sample_time': 'LmuWheelSampleTime',
     'lmu_scoring_sample_time': 'LmuScoringSampleTime', 'lmu_telemetry_sample_time': 'LmuTelemetrySampleTime',
     'lmu_scoring_held': 'LmuScoringHeld',
+    'lmu_telemetry_updated': 'LmuTelemetryUpdated', 'lmu_scoring_updated': 'LmuScoringUpdated',
+    'lmu_individual_phase': 'LmuIndividualPhase',
+    'lmu_rpm_quality': 'LmuRpmQuality', 'lmu_clutch_quality': 'LmuClutchQuality',
+    'lmu_abs_active_quality': 'LmuAbsActiveQuality', 'lmu_tc_active_quality': 'LmuTcActiveQuality',
 }
 
 
@@ -145,6 +155,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.identity = {}
         self.game = 'iracing'
         self.pipeline_diagnostics = PipelineDiagnostics()
+        self.input_channel_tracker = InputChannelTracker()
         self._race_read_at, self._race_session = -math.inf, None
         self.run_id = None
         self.overlay_preparation = None
@@ -185,14 +196,18 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.controls = ControlAdvisor()
         self.corner_controls = CornerControls()
         self.wheelspin = RaceWheelspin()
+        self.tc_exit = ExitCoach()
+        self.radio.tc_exit_valid = lambda token, now, text: self.tc_exit.valid(
+            token, self.radio.latest, self.radio, now, text)
         self.wet_abs = WetAbsReminder()
         self.radio.wet_abs_valid = lambda token,now:self.wet_abs.event_valid(token,self.radio.latest,self.radio,now)
         self.radio.corner_bias_valid = lambda token,now:self.corner_controls.bias_valid(token,self.radio.latest,self.radio,now)
         self.radio.wheelspin_valid = lambda token, now, text: self.wheelspin.valid(
             token, self.radio.latest, now, self.radio, text)
-        self.control_recommendations = ControlRecommendations()
+        self.control_recommendations = ControlRecommendations(self.radio)
         self.setup_advisor = SetupAdvisor()
         self.setup_audio_ready = lambda text:False
+        self.brief_audio_ready = lambda role, parts: False
         self.race_result = RaceResultTracker()
         self._corner_failure = False
         self._control_lap = None
@@ -234,6 +249,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
+        self.pit_knowledge.enable_background()
         if self.speech_window_cache is None:
             self.speech_window_cache = SpeechWindowCache()
         self.timing_log.resume()
@@ -243,20 +259,37 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.thread.start()
 
     def stop(self):
-        self.stop_event.set()
-        if self.thread:
-            self.thread.join(timeout=3)
-        if self.speech_window_cache is not None:
-            # Shutdown only: allow up to 3 more seconds after the reader join
-            # for pending writes; stuck OS I/O remains best effort. No reader I/O.
-            self.speech_window_cache.close(wait=True)
-            self.speech_window_cache = None
-        self.traffic_log.close()
-        self.driving_learning.close()
-        self.formation_archive.close()
-        with self.lock:
-            self._flush_timing()
-        self.timing_log.close()
+        primary = None
+        try:
+            self.stop_event.set()
+            if self.thread:
+                self.thread.join(timeout=3)
+            if self.speech_window_cache is not None:
+                # Shutdown only: allow up to 3 more seconds after the reader join
+                # for pending writes; stuck OS I/O remains best effort. No reader I/O.
+                self.speech_window_cache.close(wait=True)
+                self.speech_window_cache = None
+            self.traffic_log.close()
+            self.driving_learning.close()
+            self.formation_archive.close()
+            with self.lock:
+                self._flush_timing()
+            self.timing_log.close()
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            # The runtime retries other stores on failure, but does not own this writer.
+            try:
+                knowledge = getattr(self, 'pit_knowledge', None)
+                if knowledge is not None and not knowledge.flush():
+                    if knowledge.writer_alive():
+                        raise TimeoutError('Pit knowledge writer still running at shutdown')
+                    logger.warning('Pit knowledge save incomplete at shutdown')
+            except BaseException as secondary:
+                if primary is None:
+                    raise
+                primary.add_note(f'Pit knowledge cleanup: {secondary!r}')
 
     def _flush_timing(self):
         try:
@@ -277,17 +310,27 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         traffic_ready = self.traffic_log.flush_wait()
         return timing_ready and traffic_ready
 
-    def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None):
+    def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None, playback=None):
         with self.lock:
+            now = self.clock()
+            # Playback receipts survive ACK and opportunity expiry. Prefixes and
+            # RaceRadio.delivery's return value are not ownership evidence.
+            receipt = self.radio._deliveries.get(identifier)
+            if (self.run_id and self.run_id == self.radio.run_id
+                    and receipt and receipt['run_id'] == self.run_id
+                    and receipt.get('control_delivery') and status != 'observed'):
+                self.control_recommendations.delivery(identifier, status, now)
             self.driving_learning.delivery(identifier, status, dropped_parts)
             self.wheelspin.delivery(identifier, status)
             self.wet_abs.delivery(identifier,status)
             self.corner_controls.bias_delivery(identifier,status)
-            receipt = self.radio.delivery(identifier, status, dropped_parts=dropped_parts, session_time=session_time)
+            receipt = self.radio.delivery(identifier, status, dropped_parts=dropped_parts, session_time=session_time,
+                                         playback=playback, now=now)
             if receipt and 'plan_token' in receipt:
-                self.race_plan.delivered(receipt['key'],receipt['plan_token'],self.clock())
+                self.race_plan.delivered(receipt['key'],receipt['plan_token'],now)
             if receipt and receipt.get('brief'):
                 commit = dict(receipt['brief'])
+                commit['at'] = now
                 average = commit.pop('stint_average', None)
                 self._briefed.update(commit)
                 if average is not None and self._stint.get('average') == average:
@@ -295,6 +338,20 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def ingest(self, identity, sample, race=None):
         """Also used by isolated tests. Never accepts telemetry through an HTTP endpoint."""
+        raw_rpm = sample.get('rpm')
+        raw_clutch = sample.get('clutch')
+        raw_abs_active = sample.get('abs_active')
+        raw_tc_active = sample.get('tc_active')
+        has_lmu_ts = 'lmu_telemetry_sample_time' in sample
+        raw_lmu_ts = sample.get('lmu_telemetry_sample_time')
+        raw_tel_updated = sample.get('lmu_telemetry_updated')
+        raw_session_tick = sample.get('session_tick')
+        adapter_quality = {
+            'rpm': sample.get('lmu_rpm_quality'),
+            'clutch': sample.get('lmu_clutch_quality'),
+            'abs_active': sample.get('lmu_abs_active_quality'),
+            'tc_active': sample.get('lmu_tc_active_quality'),
+        }
         sample = {key: (None if isinstance(value, float) and not math.isfinite(value) else value) for key, value in sample.items()}
         session_time = number(sample.get('session_time'))
         if session_time is None:
@@ -325,6 +382,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.driving_learning.reset()
                 self.controls.reset()
                 self.corner_controls.reset()
+                self.tc_exit.reset()
                 self.wheelspin = RaceWheelspin()
                 self.wet_abs = WetAbsReminder()
                 self.control_recommendations.reset()
@@ -345,8 +403,17 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self._brief_attempts = {}
                 self.run_id = str(uuid.uuid4())
                 self.identity = identity
+                self.input_channel_tracker.reset(run_id=self.run_id, game=self.game)
                 self.spotter.configure_track(identity)
             self.last_clock = session_time
+            sample.update(self.input_channel_tracker.observe(
+                run_id=self.run_id, game=self.game, session_time=session_time,
+                raw_rpm=raw_rpm, raw_clutch=raw_clutch,
+                raw_abs_active=raw_abs_active, raw_tc_active=raw_tc_active,
+                telemetry_sample_time=raw_lmu_ts, telemetry_sample_time_present=has_lmu_ts,
+                telemetry_updated=raw_tel_updated, session_tick=raw_session_tick,
+                adapter_quality=adapter_quality if self.game == 'lmu' else None,
+            ))
             if isinstance(sample.get('slip_observation'), dict):
                 observation = dict(sample['slip_observation'], session_epoch=self.run_id)
                 previous = self.samples[-1] if self.samples else None
@@ -358,6 +425,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 # tick. Preserve lifecycle evidence without replaying fuel,
                 # audio, question, timing or other telemetry consumers.
                 if self.game == 'lmu':
+                    self.radio.revoke_lmu_scoring(sample, race, now)
                     self._observe_slip(identity,sample,now)
                 return
             cache = self.speech_window_cache
@@ -366,7 +434,9 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.speech_windows.ingest(sample)
             if cache is not None:
                 cache.observe(self.speech_windows)
-            sample = {**sample, **self.speech_windows.view(sample), 'speech_hold_s': self.speech_hold_s}
+            sample = {**sample, **self.speech_windows.view(sample),
+                      'lap_workload_in_s': self.speech_windows.lap_budget(sample),
+                      'lap_preparation_ready': self.speech_windows.lap_ready(sample, preparation=True), 'speech_hold_s': self.speech_hold_s}
             if race is not None:
                 self.pit_wall.ingest(race, self.run_id, session_time)
                 try:
@@ -624,8 +694,21 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             previous['at'] = sample['session_time']
 
     def status(self, after=0):
-        context = self.context(include_recent=False)
         with self.lock:
+            context = self.context(include_recent=False)
+            snapshot = context.get('snapshot') if isinstance(context.get('snapshot'), dict) else None
+            snapshot_run = snapshot.get('run_id') if snapshot is not None else None
+            context_game = context.get('game')
+            input_diag = self.input_channel_tracker.snapshot()
+            input_channels = (
+                {'available': True, **input_diag}
+                if (context.get('connected') is True and self.state == 'CONNECTED'
+                    and self.run_id is not None and snapshot_run is not None
+                    and snapshot_run == self.run_id and input_diag['run_id'] == snapshot_run
+                    and context_game is not None and self.game == context_game
+                    and input_diag['game'] == context_game)
+                else idle_input_channels_view()
+            )
             return {**{k: v for k, v in context.items() if k != 'recent'},
                     'state': self.state if context['connected'] else ('STALE' if self.state == 'CONNECTED' else self.state),
                     'message': self.message if context['connected'] else f'{GAME_NAMES.get(self.game, "iRacing")} 실시간 데이터 대기 · 저장된 주행 분석은 계속 사용할 수 있습니다.' if self.state == 'CONNECTED' else self.message,
@@ -634,6 +717,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     'buffer_seconds': self.BUFFER_SECONDS, 'sample_rate_target_hz': self.SAMPLE_RATE_HZ,
                     'slip_safety': {**self.slip_safety.status(),
                                     'available':self.slip_shadow_enabled and context['connected']},
+                    'input_channels': input_channels,
                     'drive_lifecycle': self.drive_lifecycle.view()}
 
     def hotkey_state(self, after=0):
@@ -659,8 +743,14 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.hotkey_events.append({'serial': self.hotkey_serial, 'down': pressed,
                                            'at': self.clock(), 'context': self.context() if pressed else None})
 
+    def input_channel_diagnostics(self):
+        """Read-only bounded M7 input validation and source-clock diagnostics."""
+        with self.lock:
+            return self.input_channel_tracker.snapshot()
+
     def _reset_live(self, reason):
         with self.lock:
+            self.input_channel_tracker.reset()
             self.slip_safety.reset(reason)
             self.driving_learning.slip_live.reset()
             self.driving_learning.slip_lmu.reset()
@@ -680,6 +770,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.overlay_laps.reset()
             self.control_recommendations.cancel()
             self.corner_controls.reset()
+            self.tc_exit.reset()
             self.wheelspin.reset_stint()
             self.wet_abs = WetAbsReminder()
             self.controls.reset()
@@ -754,6 +845,11 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             # Least tread left on any part of any tyre; the sim only refreshes it in the pit stall.
             sample['tyre_tread_min'] = min(sdk[name] for name in TREAD_CHANNELS) if names.issuperset(TREAD_CHANNELS) else None
             self.game = getattr(sdk, 'game', 'iracing')
+            if self.game != 'lmu':
+                sample['tc_active'] = None
+                for key in ('lmu_rpm_quality', 'lmu_clutch_quality',
+                            'lmu_abs_active_quality', 'lmu_tc_active_quality'):
+                    sample[key] = None
             if self.slip_shadow_enabled:
                 from slip_live import frozen_observation
                 try:
@@ -795,6 +891,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     self._race_read_at=self.clock()
                 self.control_recommendations.cancel()
                 self.corner_controls.reset()
+                self.tc_exit.reset()
                 self.wheelspin.reset_stint()
                 self.wet_abs = WetAbsReminder()
                 self.controls.reset()

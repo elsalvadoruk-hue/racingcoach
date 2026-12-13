@@ -24,7 +24,7 @@ class MissingCustomAudio(ValueError):pass
 class CustomVoicePacks:
     def __init__(self,root,builtin_root=None):
         self.root=Path(root);self.builtin_root=Path(builtin_root) if builtin_root is not None else None
-        self.lock=threading.RLock();self.selections={};self.loaded={};self.installation=InstallProgress()
+        self.lock=threading.RLock();self.selections={};self.loaded={};self.installation=InstallProgress();self.generation=0
         from reviewed_radio import ReviewedRadio
         self.reviewed=ReviewedRadio((self.builtin_root or self.root).parent/'reviewed_radio')
     def _reviewed_voice(self,role):
@@ -139,6 +139,7 @@ class CustomVoicePacks:
             for role,key in selections.items():
                 if not any(r['role']==role for r in loaded[key][0]['entries']):raise ValueError('이 팩에는 선택한 역할의 음성이 없습니다.')
             self.loaded,self.selections=loaded,dict(selections)
+            self.generation+=1
     # Every audio file of a pack is hashed when it is selected (seconds for thousands of
     # files, longer on a cold disk). After a pack passes once, its manifest hash and the
     # size and modification time of each file are kept; while those stay the same the
@@ -190,6 +191,11 @@ class CustomVoicePacks:
             if voice and self.reviewed.has(role,voice,text):return True
             key,row=self._row(role,text)
             return bool(row and (self._folder(key)/row['audio']).is_file())
+    def has_binding(self,role,text):
+        """Manifest selection, independently of whether its file still exists."""
+        with self.lock:
+            voice=self._reviewed_voice(role)
+            return bool(voice and self.reviewed.has(role,voice,text) or self._row(role,text)[1])
     def audio(self,role,text,*,exact=False):
         with self.lock:
             voice=self._reviewed_voice(role)
@@ -198,6 +204,25 @@ class CustomVoicePacks:
             if not row:raise MissingCustomAudio('커스텀팩에 없는 문장입니다. 이 안내는 생략합니다.')
             data=(self._folder(key)/row['audio']).read_bytes();check_audio(row,data)
             return 'data:'+audio_mime(row)+';base64,'+base64.b64encode(data).decode('ascii')
+    def rendition(self,role,text):
+        """Retain the chosen bytes, wording and immutable selection provenance."""
+        with self.lock:
+            key=self.selections.get(role)
+            voice=self._reviewed_voice(role)
+            if voice and self.reviewed.has(role,voice,text):
+                result=self.reviewed.rendition(role,voice,text)
+                return {**result,'pack':key,'selection_generation':self.generation}
+            key,row=self._row(role,text)
+            if not row:raise MissingCustomAudio('커스텀팩에 없는 문장입니다. 이 안내는 생략합니다.')
+            path=self._folder(key)/safe_name(row['audio'])
+            if path.is_symlink() or not path.resolve().is_relative_to(self._folder(key).resolve()):
+                raise ValueError('선택한 팩 밖의 음성은 사용할 수 없습니다.')
+            data=path.read_bytes();check_audio(row,data);decode_audio(row,data)
+            return {'audio_base64':'data:'+audio_mime(row)+';base64,'+base64.b64encode(data).decode('ascii'),
+                    'spoken_text':row['spoken'],'source':'selected_sentence','path':path,'sha256':row['sha256'],
+                    'source_text':text,'role':role,'voice':voice,'pack':key,'style':radio_style(self.loaded[key][0]),
+                    'clip_id':row.get('id'),'clip_revision':row.get('revision',row.get('clipRevision')),
+                    'selection_generation':self.generation}
     def preview(self,key,role=None):
         with self.lock:
             folder=self._folder(key);m=self._manifest(key)
@@ -216,12 +241,19 @@ class CustomVoicePacks:
                 digest=hashlib.sha256(json.dumps([voice or default.voice(),__import__('radio_audio').spoken_form(text)],ensure_ascii=False).encode()).hexdigest()
                 try:data=(default.directory/(digest+'.mp3')).read_bytes()
                 except OSError:return None
-                if len(data)>=100:return {'text':text,'audio_base64':base64.b64encode(data).decode('ascii')}
+                if len(data)>=100:return {'text':text,'spoken':text,'spoken_text':text,'source_text':text,
+                    'source':'prepared_default','role':'spotter','voice':voice or default.voice(),
+                    'selection_generation':self.generation,'sha256':hashlib.sha256(data).hexdigest(),
+                    'audio_base64':base64.b64encode(data).decode('ascii')}
+            def selected_choice(text):
+                result=self.rendition('spotter',text)
+                return {**result,'path':str(result['path']),'text':text,'spoken':result['spoken_text']}
             for key,texts in VARIANTS.items():
                 voice=self._reviewed_voice('spotter')
                 # The approved blue wording supersedes older group-level takes.
                 choices=self.reviewed.choices('spotter',voice,key) if voice and key != 'blue' else []
-                if not choices:choices=[{'text':t,'audio_base64':self.audio('spotter',t)} for t in texts if self.has('spotter',t)]
+                choices=[{**choice,'pack':self.selections.get('spotter'),'selection_generation':self.generation} for choice in choices]
+                if not choices:choices=[selected_choice(t) for t in texts if self.has_binding('spotter',t)]
                 if not choices and default:
                     for text in texts:
                         selected_voice = BUILTIN_PACKS.get(self.selections.get('spotter')) if key == 'blue' else None
@@ -236,7 +268,7 @@ class CustomVoicePacks:
                 neutral = repair[0] if repair[0]['text']==VARIANTS['repair'][1] else prepared_default(VARIANTS['repair'][1])
                 repair.append(neutral or clips['mandatory_repair']['variants'][0])
             for key,text in OPTIONAL_CLIPS.items():
-                choice=({'text':text,'audio_base64':self.audio('spotter',text)} if self.has('spotter',text)
+                choice=(selected_choice(text) if self.has_binding('spotter',text)
                         else prepared_default(text))
                 if choice:
                     clips[key]={**choice,'variants':[choice]}

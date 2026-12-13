@@ -1,7 +1,11 @@
 """Durability, chronological updates, identity isolation and real offline reading."""
 from datetime import datetime, timezone
+import hashlib
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
+import struct
 import tempfile
 import threading
 import unittest
@@ -11,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import numpy as np
 
-from personal_bests import PersonalBestStore, digest, recording_records, scope_for
+from personal_bests import PersonalBestStore, classification_for, digest, recording_records, scope_for
 from personal_best_library import PersonalBestLibrary, register_routes
 
 
@@ -96,6 +100,212 @@ class PersonalBestTests(unittest.TestCase):
         item.session_info = {'DriverInfo': {'DriverCarIdx':0, 'Drivers':[
             {'CarIdx':0, 'CarClassID':4011, 'CarClassShortName':'IMSA23'}]}}
         self.assertIsNone(recording_records(item, 'a'*64)['classification'])
+
+    def temerario(self):
+        item = self.telemetry()
+        item.metadata.update(car_path='lamborghinitemerariogt3', car_name='Lamborghini Temerario GT3',
+                             track_name='Monza')
+        item.channels['SessionTime'] = np.array([100., 154.6655, 209.331, 263.2865, 317.242])
+        item.laps = [SimpleNamespace(valid=True, complete=True, lap_time_s=seconds,
+                                     start_idx=start, end_idx=end, lap_number=number)
+                     for number, (seconds, start, end) in enumerate(((109.331, 0, 2), (107.911, 2, 4)), 1)]
+        return item
+
+    def stored_laps(self):
+        with self.store.connection() as db:
+            return [tuple(row) for row in db.execute('SELECT * FROM laps ORDER BY event_id')]
+
+    def test_temerario_exact_path_has_stable_gt3_class_across_event_ids(self):
+        item = self.temerario()
+        for path in ('lamborghinitemerariogt3', '/LAMBORGHINITEMERARIOGT3/', '\\lamborghinitemerariogt3\\'):
+            item.metadata['car_path'] = path
+            for event_id in (2708, 4011, 4029, 4098):
+                with self.subTest(path=path, event_class_id=event_id):
+                    item.session_info = {'DriverInfo': {'DriverCarIdx': 0, 'Drivers': [
+                        {'CarIdx': 0, 'CarClassID': event_id, 'CarClassShortName': 'IMSA23'}]}}
+                    self.assertEqual(classification_for(item, 'iracing'),
+                                     dict(key='iracing:class:gt3', name='GT3'))
+
+    def test_temerario_names_similar_paths_and_foreign_game_do_not_supply_class(self):
+        item = self.temerario()
+        item.metadata['car_class'] = 'GT3'
+        item.session_info = {'DriverInfo': {'DriverCarIdx': 0, 'Drivers': [
+            {'CarIdx': 0, 'CarClassID': 4011, 'CarClassShortName': 'IMSA23'}]}}
+        for path in ('', 'lamborghinitemerario', 'lamborghinitemerariogt3evo',
+                     'other/lamborghinitemerariogt3', 'unknown-gt3'):
+            with self.subTest(path=path):
+                item.metadata['car_path'] = path
+                self.assertIsNone(classification_for(item, 'iracing'))
+        item.metadata.update(game='lmu', car_path='lamborghinitemerariogt3', car_class=None)
+        self.assertIsNone(recording_records(item, 'a' * 64)['classification'])
+        item.metadata['car_class'] = 'LMP2'
+        self.assertEqual(classification_for(item, 'lmu'), dict(key='lmu:name:lmp2', name='LMP2'))
+
+    def test_temerario_class_does_not_grant_unverified_model_settings(self):
+        from race_braking import BIAS_STEP, DRY_ABS, bias_ticks
+        from race_wheelspin import MAPS
+        from setup_capabilities import GT3, profile_for
+        from slip_vehicle_geometry import WHEELBASE_M, geometry
+        car = 'lamborghinitemerariogt3'
+        self.assertEqual(classification_for(self.temerario(), 'iracing')['name'], 'GT3')
+        self.assertNotIn(car, GT3)
+        self.assertEqual(profile_for(dict(game='iracing', car_path=car)), {})
+        # Tire-dependent TC and wet ABS support grant no pit, BB or geometry privilege.
+        self.assertEqual(DRY_ABS[car], range(2, 8))
+        from temerario_controls import tc_positions
+        self.assertEqual(tc_positions(0), range(2, 8))
+        self.assertEqual(tc_positions(1), range(8, 13))
+        for mapping in (MAPS, BIAS_STEP, WHEELBASE_M):
+            self.assertNotIn(car, mapping)
+        self.assertIsNone(bias_ticks(car, 50.))
+        unknown_geometry = geometry(car, '')
+        self.assertIsNone(unknown_geometry['wheelbase_m'])
+        self.assertIsNone(unknown_geometry['rear_offset_m'])
+        self.assertFalse(unknown_geometry['coaching_eligible'])
+        self.assertIn('GEOMETRY_UNKNOWN', unknown_geometry['reason_codes'])
+
+    def test_temerario_new_recording_compares_only_same_class_course_and_keeps_own_laps(self):
+        payload = recording_records(self.temerario(), 'a' * 64)
+        self.assertEqual(self.store.remember(payload), 2)
+        cls = dict(key='iracing:class:gt3', name='GT3')
+        scope = payload['scope']
+        other = {**scope, 'car': 'bmwm4gt3'}
+        self.store.remember(source([(None, 106000)], scope=other, car_name='BMW M4 GT3', classification=cls))
+        for change, classification in [({'game': 'lmu'}, dict(key='lmu:name:gt3', name='GT3')),
+                                       ({'track': 'other'}, cls), ({'layout': 'short'}, cls),
+                                       ({'car': 'gtp'}, dict(key='iracing:class:gtp', name='GTP')),
+                                       ({'car': 'unknown'}, None)]:
+            self.store.remember(source([(None, 80000)], scope={**other, **change}, classification=classification))
+        view = self.view(scope)
+        self.assertEqual(view['course_class'], 'GT3')
+        self.assertEqual(view['course_best']['car_name'], 'BMW M4 GT3')
+        self.assertEqual(view['course_best']['scope_id'], digest(other))
+        self.assertEqual(view['lap_count'], 2)
+        self.assertEqual(view['best']['lap_time_ms'], 107911)
+        self.assertEqual(sorted(row[5] for row in self.stored_laps() if row[1] == digest(scope)), [107911, 109331])
+        self.assertIsNone(self.store.view(digest(scope), 'lmu')['best'])
+
+    def test_temerario_reimport_enriches_unknown_class_without_changing_lap_rows(self):
+        payload = recording_records(self.temerario(), 'a' * 64)
+        self.store.remember({**payload, 'classification': None})
+        before = self.stored_laps()
+        self.assertEqual(self.view()['course_best_scope'], 'SAME_CAR')
+        self.assertEqual(self.store.remember(payload), 0)
+        self.assertEqual(self.stored_laps(), before)
+        self.assertEqual(self.view()['course_class'], 'GT3')
+        self.assertEqual(self.view()['lap_count'], 2)
+
+    def test_temerario_v2_checkpoint_rechecks_once_and_retains_all_existing_lap_rows(self):
+        path = self.folder / 'drive.ibt'
+        path.write_bytes(b'fake telemetry')
+        item = self.temerario()
+        item.path = path
+        source_id = hashlib.sha256(path.read_bytes()).hexdigest()
+        payload = recording_records(item, source_id)
+        key = digest(os.path.normcase(str(path.resolve())))
+        self.store.remember({**payload, 'classification': None},
+                            ('iracing', key, path.stat().st_size, path.stat().st_mtime_ns))
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE files SET version='personal-bests-v2-class'")
+        self.store.remember(source([(None, 106000)], scope={**SCOPE, 'car': 'bmwm4gt3'},
+                                   car_name='BMW M4 GT3', classification=dict(key='iracing:class:gt3', name='GT3')))
+        before = self.stored_laps()
+        summarize = unittest.mock.Mock(side_effect=lambda path, source_id, stopped: recording_records(item, source_id))
+        service = PersonalBestLibrary(allowed_paths=lambda game: [path],
+                                      store_factory=lambda: self.store, summarize=summarize)
+        for run in range(2):
+            service.start('iracing'); service.thread.join(5)
+            self.assertEqual(service.status('iracing')['status'], 'COMPLETE')
+            self.assertEqual(service.status('iracing')['added'], 0)
+        self.assertEqual(summarize.call_count, 1)
+        self.assertEqual(self.stored_laps(), before)
+        self.assertEqual(self.view()['course_class'], 'GT3')
+        self.assertEqual(self.view()['course_best']['car_name'], 'BMW M4 GT3')
+        self.assertEqual(self.view()['lap_count'], 2)
+        self.assertEqual(self.store.checkpoints('iracing')[key], (path.stat().st_size, path.stat().st_mtime_ns))
+
+    def test_temerario_deleted_unknown_and_legacy_records_survive_recheck_without_inference(self):
+        item = self.temerario()
+        item.path.write_bytes(b'fake telemetry')
+        payload = recording_records(item, 'a' * 64)
+        self.store.remember({**payload, 'classification': None},
+                            ('iracing', digest(os.path.normcase(str(item.path.resolve()))),
+                             item.path.stat().st_size, item.path.stat().st_mtime_ns))
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE files SET version='personal-bests-v2-class'")
+        item.path.unlink()
+        self.store.remember(source([(None, 80000)], scope={**SCOPE, 'car': 'bmwm4gt3'},
+                                   classification=dict(key='iracing:class:gt3', name='GT3')))
+        before = self.stored_laps()
+        summarize = unittest.mock.Mock()
+        service = PersonalBestLibrary(allowed_paths=lambda game: [],
+                                      store_factory=lambda: self.store, summarize=summarize)
+        service.start('iracing'); service.thread.join(5)
+        self.assertEqual(service.status('iracing')['status'], 'COMPLETE')
+        summarize.assert_not_called()
+        self.assertEqual(self.stored_laps(), before)
+        view = PersonalBestStore(self.store.path).view(digest(SCOPE), 'iracing')
+        self.assertEqual(view['course_best_scope'], 'SAME_CAR')
+        self.assertIsNone(view['course_class'])
+        self.assertEqual(view['best']['lap_time_ms'], 107911)
+        self.assertEqual(view['lap_count'], 2)
+
+    def test_temerario_conflicting_class_is_preserved_after_reimport_and_restart(self):
+        payload = recording_records(self.temerario(), 'a' * 64)
+        self.store.remember({**payload, 'classification': dict(key='iracing:class:gtp', name='GTP')})
+        before = self.stored_laps()
+        self.assertEqual(self.store.remember(payload), 0)
+        self.assertEqual(self.stored_laps(), before)
+        view = PersonalBestStore(self.store.path).view(digest(SCOPE), 'iracing')
+        self.assertTrue(view['labels'].get('class_conflict'))
+        self.assertEqual(view['course_best_scope'], 'SAME_CAR')
+        self.assertIsNone(view['course_class'])
+        self.store.remember(payload)
+        self.assertTrue(self.view()['labels'].get('class_conflict'))
+
+    def test_temerario_failed_v2_recheck_retains_unknown_records_for_later_retry(self):
+        item = self.temerario()
+        item.path.write_bytes(b'fake telemetry')
+        payload = recording_records(item, 'a' * 64)
+        key = digest(os.path.normcase(str(item.path.resolve())))
+        self.store.remember({**payload, 'classification': None},
+                            ('iracing', key, item.path.stat().st_size, item.path.stat().st_mtime_ns))
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE files SET version='personal-bests-v2-class'")
+        before = self.stored_laps()
+        summarize = unittest.mock.Mock(side_effect=ValueError('Fake corrupt source'))
+        service = PersonalBestLibrary(allowed_paths=lambda game: [item.path],
+                                      store_factory=lambda: self.store, summarize=summarize)
+        service.start('iracing'); service.thread.join(5)
+        self.assertEqual(service.status('iracing')['failed'], 1)
+        self.assertEqual(summarize.call_count, 1)
+        self.assertEqual(self.stored_laps(), before)
+        self.assertEqual(self.view()['course_best_scope'], 'SAME_CAR')
+        self.assertNotIn(key, self.store.checkpoints('iracing'))
+
+    def test_temerario_actual_synthetic_ibt_child_supplies_exact_class_and_keeps_source(self):
+        from test_driver_history_worker import synthetic_ibt
+        from driver_history_worker import personal_bests_in_process
+        path = self.folder / 'temerario.ibt'
+        synthetic_ibt(path)
+        raw = bytearray(path.read_bytes())
+        size, offset = struct.unpack_from('<2i', raw, 16)
+        info = json.loads(raw[offset:offset + size])
+        info['DriverInfo']['Drivers'][0].update(CarPath='lamborghinitemerariogt3',
+                                               CarClassID=4011, CarClassShortName='IMSA23')
+        session = json.dumps(info).encode()
+        struct.pack_into('<i', raw, 16, len(session))
+        struct.pack_into('<i', raw, 40, struct.unpack_from('<i', raw, 40)[0] + len(session) - size)
+        path.write_bytes(raw[:offset] + session + raw[offset + size:])
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        payload = personal_bests_in_process(path, hashlib.sha256(before[0]).hexdigest(), lambda: False)
+        self.assertEqual(payload['classification'], dict(key='iracing:class:gt3', name='GT3'))
+        self.assertEqual(payload['scope'], SCOPE)
+        self.assertTrue(payload['laps'])
+        self.store.remember(payload)
+        self.assertEqual(self.view()['course_class'], 'GT3')
+        self.assertEqual(self.view()['lap_count'], len(payload['laps']))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_reimport_enriches_class_without_changing_scope_or_duplicating_laps(self):
         original = source([(None, 100000)], car_name='Own')

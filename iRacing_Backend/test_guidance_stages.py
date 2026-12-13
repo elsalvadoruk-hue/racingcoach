@@ -20,7 +20,7 @@ from overlay_presentation import CoachingPresentation
 
 
 def race(at=0):
-    return {'session_type': 'Race', 'player_idx': 0, 'cars': [
+    return {'session_type': 'Race', 'player_idx': 0, 'sample_time': at, 'cars': [
         {'idx': i, 'class_id': 1, 'lap_completed': 0, 'distance_pct': .1 + i * .01 + at * .01,
          'on_pit_road': False, 'track_surface': 3, 'last_lap_s': -1, 'class_est_lap_s': 100}
         for i in range(2)]}

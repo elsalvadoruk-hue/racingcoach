@@ -194,7 +194,8 @@ def default_floor(game, car):
     Other cars and LMU have no default."""
     from .vehicle_dash import canonical_car
     car = canonical_car(car) if game == 'iracing' else None
-    return GT3_MIN_COLD_KPA if car and car != 'porsche9922cup' else None
+    # Registering a display is not evidence of a new car's setup minimum.
+    return GT3_MIN_COLD_KPA if car and car not in ('porsche9922cup','lamborghinitemerariogt3') else None
 
 
 def floors(targets, lowest, default=None):
@@ -269,8 +270,8 @@ def recommendation(path, *, game, car, track, targets, fixed_setup, track_temp, 
         return {**base, 'status': 'withheld', 'reason': 'no_target_range', 'learned_window_kpa': learned}
     points = evidence(path, game, car, track)
     if kind == 'next_pit':
-        current = current_set(path, game, car, track, installed, installed_sources)
-        for w, *point in stint_points(current) if current else []:
+        matched_set = current_set(path, game, car, track, installed, installed_sources)
+        for w, *point in stint_points(matched_set) if matched_set else []:
             # The tires on the car now are the closest evidence for this session.
             points[w].insert(0, tuple(point))
     lowest = merge_lowest(lowest_used(path, game, car), file_lowest)

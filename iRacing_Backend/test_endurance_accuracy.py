@@ -34,6 +34,128 @@ def race(**values):
 
 
 class EnduranceFuelTests(unittest.TestCase):
+    def fuel_plan(self, wall, at, litres=66, **values):
+        v = view(fuel_laps=2.3, fuel_next_stop_l=litres, own_stops=0)
+        v.update(values)
+        s = sample(session_time=at, distance_pct=.1)
+        return next(r for r in wall.candidates(v, s, {}) if r['key'] == 'pit_fuel_plan'), s
+
+    def select_plan(self, wall, at, litres=66, **values):
+        plan, s = self.fuel_plan(wall, at, litres, **values)
+        return wall.select([plan], s, 'all', cached_audio=True)
+
+    def test_nurburgring_completed_66_67_trace_only_delivers_first_plan(self):
+        wall, delivered = RaceEngineer(), []
+        for at, litres in [(0, 66), (100, 67), (157, 66), (190, 67), (214, 66)]:
+            report = self.select_plan(wall, at, litres)
+            if report:
+                delivered.append((at, int(report['token'])))
+                wall.delivered(report, at)
+        self.assertEqual(delivered, [(0, 66)])
+
+    def test_one_litre_hysteresis_has_no_expiry_or_suppression_drift(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        baseline = deepcopy(wall.reported)
+        for at, litres in [(100, 65), (180, 67), (900, 66), (3600, 67)]:
+            self.assertIsNone(self.select_plan(wall, at, litres))
+            self.assertEqual(wall.reported, baseline)
+        self.assertIsNotNone(self.select_plan(wall, 3601, 68))
+
+    def test_two_litre_changes_wait_for_floor_in_both_directions(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        self.assertIsNone(self.select_plan(wall, 179.999, 68))
+        changed = self.select_plan(wall, 180, 68)
+        self.assertIsNotNone(changed)
+        wall.delivered(changed, 180)
+        self.assertIsNone(self.select_plan(wall, 214, 66))
+        self.assertIsNone(self.select_plan(wall, 359.999, 66))
+        self.assertIsNotNone(self.select_plan(wall, 360, 66))
+
+    def test_only_delivery_advances_the_plan_baseline(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        before = deepcopy(wall.reported)
+        self.assertIsNotNone(self.select_plan(wall, 180, 68))
+        self.assertIsNotNone(self.select_plan(wall, 181, 68))
+        self.assertEqual(wall.reported, before)
+        self.assertIsNone(self.select_plan(wall, 200, 67))
+
+    def test_full_partial_transition_with_same_litres_is_a_new_instruction(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        full = self.select_plan(wall, 20, fuel_next_stop_full=True, tank_capacity_l=66)
+        self.assertIsNotNone(full)
+        self.assertIn('가득', full['spoken_text'])
+        wall.delivered(full, 20)
+        self.assertIsNone(self.select_plan(wall, 40, fuel_next_stop_full=True, tank_capacity_l=66))
+        self.assertIsNotNone(self.select_plan(wall, 40))
+
+    def test_missing_stop_count_does_not_rearm_unchanged_plan(self):
+        for old, current in [(0, None), (None, 0), (1, 0)]:
+            with self.subTest(old=old, current=current):
+                wall = RaceEngineer()
+                wall.delivered(self.select_plan(wall, 0, own_stops=old), 0)
+                self.assertIsNone(self.select_plan(wall, 21, own_stops=current))
+
+    def test_known_new_stop_allows_same_quantity_without_old_cooldown(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        self.assertIsNotNone(self.select_plan(wall, 20, own_stops=1))
+
+    def test_observed_pit_entry_resets_plan_even_when_stop_count_unknown(self):
+        wall = RaceEngineer()
+        for at, in_pit in [(0, False), (1, True), (2, False)]:
+            data = race(sample_time=at, scoring_sample_time=at, position_source='OBSERVED', position_age_s=0.)
+            data['cars'][1]['on_pit_road'] = in_pit
+            wall.ingest(data, 'r', at)
+            if at == 0:
+                wall.delivered(self.select_plan(wall, 0, own_stops=None), 0)
+        self.assertIsNone(wall.stints[1]['stops'])
+        self.assertIsNotNone(self.select_plan(wall, 20, own_stops=None))
+
+    def test_urgent_approach_keeps_latest_one_litre_increase(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        for at, pct in [(20, .1), (40, .8)]:
+            s = sample(session_time=at, distance_pct=pct)
+            reports = wall.candidates(view(fuel_laps=.9, fuel_next_stop_l=67, own_stops=0), s, {})
+            report = wall.select(reports, s, 'all', cached_audio=True)
+            self.assertEqual(report['key'], 'fuel_critical')
+            self.assertIn('67리터', report['spoken_text'])
+            wall.delivered(report, at)
+        self.assertEqual(wall.reported['pit_fuel_plan']['token'], '67')
+        self.assertIsNone(self.select_plan(wall, 940, 66))
+
+    def test_omitted_or_disabled_numeric_part_does_not_consume_plan(self):
+        from voice_alerts import reports_enabled
+        for omitted in (True, False):
+            wall = RaceEngineer()
+            wall.delivered(self.select_plan(wall, 0), 0)
+            before = deepcopy(wall.reported['pit_fuel_plan'])
+            reports = wall.candidates(view(fuel_next_stop_l=68, own_stops=0), sample(session_time=20), {})
+            if omitted:
+                report = next(r for r in reports if r['key'] == 'fuel_critical')
+                report['fuel_audio_omitted'] = True
+            else:
+                report = next(r for r in reports_enabled(reports, {'fuel_plan': False}) if r['key'] == 'fuel_critical')
+            wall.delivered(report, 20)
+            self.assertEqual(wall.reported['pit_fuel_plan'], before)
+
+    def test_fuel_plan_suppression_does_not_block_unrelated_or_critical_reports(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        plan, s = self.fuel_plan(wall, 20, 67)
+        other = dict(plan, key='warning_detail', token='warning', priority=3)
+        self.assertIs(wall.select([plan, other], s, 'all', cached_audio=True), other)
+
+    def test_session_reset_releases_old_plan(self):
+        wall = RaceEngineer()
+        wall.delivered(self.select_plan(wall, 0), 0)
+        wall.reset()
+        self.assertIsNotNone(self.select_plan(wall, 0))
+
     def test_refuel_uses_the_configured_reserve_without_an_automatic_extra_lap(self):
         wall = RaceEngineer()
         def target(lap, pct, base, longer=None, stops=0):
@@ -226,6 +348,40 @@ class EndurancePresentationTests(unittest.TestCase):
 
 
 class EnduranceAudioTests(unittest.TestCase):
+    def test_actual_report_prepare_recheck_ack_suppresses_trace_but_keeps_urgent_number(self):
+        import asyncio
+        import base64
+        from test_race_engineer import PitWallIntegrationTests
+        from voice_alerts import IDS
+        from voice_coach import ReportRequest
+        fixture = PitWallIntegrationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.coach.fixed_audio.cached = MagicMock(return_value=True)
+        fixture.coach.fixed_audio.read_prepared = MagicMock(return_value=base64.b64encode(b'ID3' + b'x'*500).decode())
+        alerts = dict.fromkeys(IDS['pitwall'], False)
+        alerts.update(fuel_plan=True, fuel_critical=True)
+        request = ReportRequest(alerts=alerts)
+        heard = []
+        for at, litres in [(0, 66), (100, 67), (157, 66), (190, 67), (214, 66), (240, 67)]:
+            urgent = at == 240
+            fixture.sample.update(session_time=at, distance_pct=.8 if urgent else .1,
+                                  game='iracing', session_state=4)
+            fixture.race.update(sample_time=at, scoring_sample_time=at, game='iracing',
+                                position_source='OBSERVED', position_age_s=0.)
+            fixture.live.ingest(fixture.live.identity, fixture.sample, fixture.race)
+            current_view = view(fuel_laps=.9 if urgent else 2.3, fuel_next_stop_l=litres, own_stops=0)
+            fixture.live.race_view = lambda **options: current_view
+            result = asyncio.run(fixture.coach.report(request))['report']
+            if result:
+                heard.append((at, result['note']['context']['report_key']))
+                self.assertIn(f'{litres}리터', result['spoken_text'])
+                self.assertTrue(result['audio_base64'])
+                self.assertTrue(fixture.coach.acknowledge_report(result['note']['id'], audio_completed=True)['accepted'])
+        self.assertEqual(heard, [(0, 'pit_fuel_plan'), (240, 'fuel_critical')])
+        self.assertEqual(fixture.live.pit_wall.reported['pit_fuel_plan']['token'], '67')
+        fixture.speech.synthesize.assert_not_called()
+
     def test_prepared_fuel_plan_does_not_switch_from_an_incomplete_selected_pack(self):
         from voice_coach import VoiceCoach
         coach=VoiceCoach.__new__(VoiceCoach)
@@ -245,10 +401,13 @@ class EnduranceAudioTests(unittest.TestCase):
         fixture=PitWallIntegrationTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        plans=RaceEngineer().candidates(view(),sample(),{})
+        plans=fixture.live.pit_wall.candidates(view(),sample(),{})
         plan=next(r for r in plans if r['key']=='pit_fuel_plan')
+        # Use the other live decision without its multipart fuel audio.
+        warning_seed=next(r for r in plans if r['key']=='fuel_critical')
         other=dict(key='warning_detail',engineer='race',text='차량 경고가 계속됩니다.',
                    speech_text='차량 경고가 계속됩니다.',spoken_text='차량 경고가 계속됩니다.',
+                   decision_id=warning_seed['decision_id'],decision_owner=warning_seed['decision_owner'],
                    prepared_only=True,priority=3,token='warning',cooldown=180)
         fixture.live.pit_wall.candidates=lambda *args:[plan,other]
         fixture.coach.fixed_audio.cached=MagicMock(side_effect=lambda role,text:'리터' not in text)
@@ -279,7 +438,7 @@ class EnduranceAudioTests(unittest.TestCase):
         self.assertNotIn('pit_fuel_plan',fixture.live.pit_wall.reported)
         fixture.speech.synthesize.assert_not_called()
 
-    def test_long_lap_uses_existing_update_clip_without_inventing_a_numeric_time(self):
+    def test_long_lap_missing_number_cannot_use_an_update_clip(self):
         from voice_coach import VoiceCoach
         from radio_audio import texts
         coach = VoiceCoach.__new__(VoiceCoach)
@@ -288,10 +447,9 @@ class EnduranceAudioTests(unittest.TestCase):
         original = dict(key='lap_time',engineer='spotter',text='직전 랩 11분 25초입니다.',
                         speech_text='이번 랩 11분 25초 0입니다.',speech_parts=['이번 랩 11분 25초 0입니다.'],immediate=True)
         fallback = coach.prepared_lap_fallback(original)
-        self.assertEqual(fallback['spoken_text'],texts('lap_time')[0])
-        self.assertEqual(fallback['text'],original['text'])
-        self.assertTrue(fallback['numeric_audio_missing'])
-        self.assertNotIn('speech_parts',fallback)
+        self.assertIsNone(fallback)
+        self.assertEqual(original['text'],'직전 랩 11분 25초입니다.')
+        self.assertEqual(original['speech_parts'],['이번 랩 11분 25초 0입니다.'])
         coach.fixed_audio.phrase.assert_not_called()
 
     def test_lap_fallback_does_not_switch_voice_or_generate_when_cache_is_missing(self):
@@ -303,7 +461,7 @@ class EnduranceAudioTests(unittest.TestCase):
         self.assertIsNone(coach.prepared_lap_fallback({'key':'position','engineer':'spotter'}))
         coach.fixed_audio.phrase.assert_not_called()
 
-    def test_actual_render_route_uses_only_the_prepared_fallback(self):
+    def test_actual_render_route_missing_number_keeps_screen_value_and_suppresses_fallback(self):
         import base64
         from fastapi.testclient import TestClient
         from test_race_radio import RadioRouteTests
@@ -318,11 +476,9 @@ class EnduranceAudioTests(unittest.TestCase):
             speech_text='이번 랩 11분 25초 0입니다.',speech_parts=['이번 랩 11분 25초 0입니다.'])
         with TestClient(fixture.app) as client:
             response=client.post('/api/live-coach/spotter/radio/'+event['id']+'/render').json()
-        self.assertTrue(response['audio_base64'])
-        self.assertEqual(response['event']['spoken_text'],texts('lap_time')[0])
-        self.assertEqual(response['event']['text'],'직전 랩 11분 25초입니다.')
-        self.assertTrue(response['event']['numeric_audio_missing'])
-        cache.read_prepared.assert_called_once_with('spotter',texts('lap_time')[0])
+        self.assertEqual(response, {'event': None, 'missing_prepared_audio': True})
+        self.assertEqual(fixture.live.radio.get(event['id'],fixture.now[0])['text'],'직전 랩 11분 25초입니다.')
+        cache.read_prepared.assert_not_called()
         fixture.speech.synthesize.assert_not_called()
 
     def test_lap_fallback_respects_a_selected_pack_without_the_update_clip(self):

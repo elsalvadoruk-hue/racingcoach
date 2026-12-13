@@ -18,9 +18,17 @@ export async function buttonRequest(apiBase, path = '', body, signal) {
   return data;
 }
 
-export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, recordDelivery) {
+export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, recordDelivery, ownership) {
   const latest = useRef(null);
-  latest.current = { audio, status, phase, onError, recordDelivery };
+  // A render-observed change consumes ownership permanently, including ABA.
+  // The caller supplies the existing confirmed voice selection, never a guess
+  // made from a response that happened to arrive after the selection changed.
+  const identity = JSON.stringify([apiBase, enabled, !audio.standby, status?.connected, status?.snapshot?.run_id,
+    phase, !!audio.applied?.muted, audio.applied?.volume === 0,
+    ownership?.game, ownership?.selectionReady, ownership?.selectionGeneration, ownership?.selectionIdentity]);
+  const lifetime = useRef({ identity, generation: 0 });
+  if (lifetime.current.identity !== identity) lifetime.current = { identity, generation: lifetime.current.generation + 1 };
+  latest.current = { audio, status, phase, onError, recordDelivery, ownership, generation: lifetime.current.generation };
   const owner = !audio.standby;
   useEffect(() => {
     if (!enabled || !owner) return undefined;
@@ -29,15 +37,28 @@ export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, 
       pending?.abort();
       const controller = new AbortController();
       pending = controller;
+      const issued = latest.current;
+      const generation = issued.generation;
+      const selection = issued.ownership;
+      const knownRun = typeof event.run === 'string' && event.run.length > 0 && issued.status?.snapshot?.run_id === event.run;
+      const confirmed = selection?.selectionReady === true && ['iracing', 'lmu'].includes(selection.game)
+        && Number.isFinite(selection.selectionGeneration) && typeof selection.selectionIdentity === 'string' && selection.selectionIdentity.length > 0
+        && (!event.game || event.game === selection.game);
       const until = Date.now() + 5000;
       const delivery = { event_id: 'button:' + event.ticket, run_id: event.run, key: 'radio_button', engineer: 'coach' };
-      let reported = false;
+      let reported = false, terminal = false;
       const report = (state, reason = '') => {
+        if (terminal) return;
+        terminal = ['completed', 'failed', 'cancelled', 'expired', 'muted', 'not_played', 'interrupted'].includes(state);
         reported = true;
-        latest.current.recordDelivery(delivery, state, reason);
+        issued.recordDelivery({ ...delivery }, state, reason);
       };
       const valid = () => !closed && !controller.signal.aborted && latest.current.phase === 'idle'
+        && latest.current.generation === generation && knownRun
+        && latest.current.status?.snapshot?.run_id === event.run
         && latest.current.status?.connected !== false && !latest.current.audio.standby;
+      const playable = () => valid() && confirmed && latest.current.status?.connected === true
+        && !latest.current.audio.applied?.muted && latest.current.audio.applied?.volume !== 0;
       try {
         while (valid() && latest.current.audio.isPriorityBlocked?.() && Date.now() < until) {
           await new Promise(resolve => setTimeout(resolve, 75));
@@ -51,8 +72,7 @@ export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, 
         delivery.button_request = result.button_request;
         delivery.dropped_parts = result.missing.length;
         const deadline = Math.min(until, requested + result.remaining_ms);
-        const sameRun = () => valid() && (!latest.current.status?.snapshot?.run_id
-          || latest.current.status.snapshot.run_id === result.run);
+        const sameRun = () => valid() && result.run === event.run;
         if (!sameRun()) { report('cancelled', 'state_changed'); return; }
         if (Date.now() >= deadline) { report('expired', 'start_deadline'); return; }
         if (!result.parts.length) {
@@ -61,15 +81,16 @@ export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, 
           latest.current.onError(noData ? '이 질문에 답할 현재 주행 정보가 부족합니다.' : '지금 읽을 주행 정보나 준비된 음성이 없습니다.');
           return;
         }
+        if (!playable()) { report('cancelled', 'state_changed'); return; }
         delivery.text = result.spoken.join(' ').slice(0, 2000);
         const started = await latest.current.audio.play(result.parts, 'audio/mpeg', {
-          priority: 1, valid: sameRun, whilePlaying: sameRun, startDeadline: deadline, signal: controller.signal,
+          priority: 1, valid: () => sameRun() && playable(), whilePlaying: () => sameRun() && playable(), startDeadline: deadline, signal: controller.signal,
           onStatus: report, confirmAudible: true,
         });
         if (!started && !reported) report('cancelled', 'playback_declined');
       } catch (failure) {
-        if (failure.status === 410) { report('expired', 'request_no_longer_current'); return; }
         if (!valid()) { report('cancelled', 'state_changed'); return; }
+        if (failure.status === 410) { report('expired', 'request_no_longer_current'); return; }
         report('failed', 'button_request_failed');
         latest.current.onError(failure.message);
       }
@@ -77,6 +98,7 @@ export function useButtonRadio(apiBase, enabled, audio, status, phase, onError, 
     function connect() {
       socket = buttonSocket(apiBase);
       socket.onmessage = ({ data }) => {
+        if (closed) return;
         const event = JSON.parse(data);
         if (event.ticket) answer(event);
         else if (event.error) latest.current.onError(event.error);

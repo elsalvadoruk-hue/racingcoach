@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -23,6 +25,28 @@ ERRORS = {
     'ocr_unavailable': 'Windows OCR을 시작하지 못했습니다. Windows 언어의 OCR 기능을 확인한 뒤 다시 켜 주세요.',
     'process_exited': '타이어 오버레이가 종료되었습니다. 다시 켜기를 눌러 주세요.',
 }
+
+
+def _cleanup_all(actions, records=None):
+    """Attempt independent leaves, retaining the caller's primary exception."""
+    primary = sys.exception()
+    failures = []
+    for label, action in actions:
+        try:
+            action()
+        except BaseException as error:
+            error.add_note('Tire cleanup: ' + label)
+            failures.append(error)
+            if records is not None:
+                records.append({'resource': label, 'error_type': type(error).__name__, 'message': str(error)[:200]})
+                del records[:-32]
+    if failures:
+        if primary is not None:
+            for error in failures:
+                primary.add_note(f'Secondary tire cleanup failure: {type(error).__name__}: {error}')
+        else:
+            raise BaseExceptionGroup('Tire cleanup failures', failures)
+    return failures
 
 
 class TireOverlayController:
@@ -59,6 +83,17 @@ class TireOverlayController:
         self.ready, self.error, self.current = False, None, {}
         self.sequence, self.replies = 0, {}
         self.ocr, self.digit_reader = None, None
+        self.lifecycle = 0
+        self.closed = False
+        self._advice_context = self._advice_binding = None
+        self._last_source_t = self._source_received_at = None
+        self._source_scope = None
+        self._job_serial = 0
+        self._job_ticket = None
+        self._advice_workers = {}
+        self.reader_thread = None
+        self.shutdown_debt = []
+        self.cleanup_errors = []
 
     def _floors(self):
         if self.floors is None:
@@ -129,6 +164,7 @@ class TireOverlayController:
     def status(self):
         with self.operation_lock, self.condition:
             self._load()
+            self._sync_advice()
             running = self.process is not None and self.process.poll() is None
             car = self.current.get('car_path')
             targets = self._targets().get(car)
@@ -142,6 +178,9 @@ class TireOverlayController:
                     'ocr_language': self.ocr['language'] if self.ocr else None,
                     'digit_reader': self.digit_reader,
                     'advice': self.advice,
+                    'advice_owner': self._advice_binding,
+                    'shutdown_debt': list(self.shutdown_debt),
+                    'cleanup_errors': list(self.cleanup_errors),
                     'lmu_open_setup': self.lmu_open_setup if self.game == 'lmu' else None,
                     'lmu_record': self.lmu_record if self.game == 'lmu' else None,
                     'pressure_floor_files': self.floors.status() if self.floors is not None else None,
@@ -240,6 +279,8 @@ class TireOverlayController:
                 if self.process is process:
                     self.ready = False
                     self.current = {}
+                    self.snapshot = None
+                    self._invalidate_advice()
                     if self._wants_process(self.enabled, self.voice_enabled) and not self.error:
                         self.error = ERRORS['process_exited']
                     self.condition.notify_all()
@@ -247,6 +288,9 @@ class TireOverlayController:
     def _start(self):
         if sys.platform != 'win32':
             raise RuntimeError('타이어 OCR 오버레이는 Windows에서 사용할 수 있습니다.')
+        if self.closed:
+            self.closed = False
+            self.lifecycle += 1
         if self.process is not None:
             if self.process.poll() is None and self.ready:
                 return
@@ -273,7 +317,8 @@ class TireOverlayController:
             raise
         with self.condition:
             self.process = process
-            threading.Thread(target=self._read, args=(process,), name='tire-overlay-state', daemon=True).start()
+            self.reader_thread = threading.Thread(target=self._read, args=(process,), name='tire-overlay-state', daemon=True)
+            self.reader_thread.start()
             deadline = time.monotonic() + 12
             while not self.ready and not self.error and process.poll() is None:
                 remaining = deadline - time.monotonic()
@@ -310,25 +355,31 @@ class TireOverlayController:
 
     def _stop(self):
         with self.condition:
-            process, self.process = self.process, None
+            process = self.process
             self.ready, self.current, self.replies = False, {}, {}
             self.snapshot = None
-            self.advisor.reset()
+        def invalidate():
+            with self.condition:
+                self._invalidate_advice(reset_source=True)
+        actions = [('advice invalidation', invalidate), ('advisor reset', self.advisor.reset)]
         if process is not None:
-            try:
-                if process.stdin:
-                    process.stdin.close()  # EOF closes only this owned native window.
-                process.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
-            finally:
-                if process.stdout:
-                    process.stdout.close()
+            def reap():
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            process.terminate()
+                            process.wait(timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            process.kill()
+                            process.wait(timeout=2)
+                if process.poll() is not None:
+                    self.process = None
+            actions.extend([('child stdin', lambda: process.stdin.close() if process.stdin else None),
+                            ('child wait/terminate/kill', reap),
+                            ('child stdout', lambda: process.stdout.close() if process.stdout else None)])
+        _cleanup_all(actions, self.cleanup_errors)
 
     def _wants_process(self, enabled, voice):
         """The measurement process runs for the window, the voice, or LMU record-only history."""
@@ -399,11 +450,32 @@ class TireOverlayController:
 
     def close(self):
         with self.operation_lock:
-            self._stop()  # Preserve the user's enabled setting for the next app start.
-            if self.history is not None:
-                self.history.close()
-                self.history = None
-            self.advisor.performance.close()
+            self.closed = True
+            def invalidate():
+                with self.condition:
+                    self._invalidate_advice()
+            def history_close():
+                if self.history is not None:
+                    result = self.history.close()
+                    if not isinstance(result, dict) or not result.get('shutdown_debt'):
+                        self.history = None
+            def join_workers():
+                workers = [self.reader_thread, *self._advice_workers.values()]
+                deadline = time.monotonic() + 2
+                for worker in workers:
+                    if worker is not None and worker is not threading.current_thread() and worker.ident is not None:
+                        worker.join(timeout=max(0., deadline-time.monotonic()))
+            try:
+                _cleanup_all([('retained advice', invalidate), ('controller stop', self._stop), ('history', history_close),
+                              ('performance', self.advisor.performance.close), ('workers', join_workers)], self.cleanup_errors)
+            finally:
+                self.shutdown_debt = ([{'resource': 'child'}] if self.process is not None else [])
+                for label, worker in [('reader', self.reader_thread), *[(f'advice:{k}', v) for k,v in self._advice_workers.items()]]:
+                    if worker is not None and worker.is_alive():
+                        self.shutdown_debt.append({'resource': label})
+                if self.history is not None:
+                    self.shutdown_debt.append({'resource': 'history'})
+            return {'closed': not self.shutdown_debt, 'shutdown_debt': list(self.shutdown_debt)}
 
     def _fixed_setup(self, s):
         """iRacing tells; LMU does not, so the driver states that the session uses open setups."""
@@ -420,24 +492,102 @@ class TireOverlayController:
             return 'next_pit'
         return None
 
+    def _invalidate_advice(self, *, reset_source=False):
+        """Caller holds condition; invalidate tickets and retained media together."""
+        self.lifecycle += 1
+        self.advice = self.advice_key = self._advice_binding = self._advice_context = None
+        self.advice_due = 0.
+        self.advice_busy = False
+        self._job_ticket = None
+        self.advisor.advice_event = None
+        if reset_source:
+            self._last_source_t = self._source_received_at = self._source_scope = None
+        self._send_advice(None)
+
+    def _dependency_key(self, s, kind):
+        # Source time and host receive time are not dependency identity. Advancing
+        # observations of the same setup must not starve an asynchronous job.
+        owner = (*s.identity, s.native_session_ref, self.run_link(s))
+        dependencies = dict(kind=kind, setup=s.cold_pressure_kpa, installed=s.installed_cold_kpa,
+            installed_source=s.installed_cold_source, installed_lap=s.installed_lap,
+            stop=(s.pit_snapshot or {}).get('stop'), fixed_setup=self._fixed_setup(s),
+            targets=self._targets().get(s.car),
+            forecast={k:v for k,v in (s.weather_forecast or {}).items() if k != 'source_time'},
+            forecast_owner=s.weather_owner, track_temp=s.track_temp_c, air_temp=s.air_temp_c)
+        digest = hashlib.sha256(json.dumps(dependencies, sort_keys=True, separators=(',', ':'),
+                                          allow_nan=False).encode()).hexdigest()
+        return owner, digest
+
+    def _sync_advice(self):
+        """Revoke before scheduling, publication, status, render and ACK."""
+        s, now = self.snapshot, time.monotonic()
+        kind = self._advice_kind(s)
+        valid = (not self.closed and s is not None and kind is not None and s.game == self.game
+                 and bool(s.session_key) and type(s.t) in (int, float) and math.isfinite(s.t)
+                 and type(s.observed_at) in (int, float) and math.isfinite(s.observed_at)
+                 and 0 <= now-s.observed_at < 2.5)
+        key = self._dependency_key(s, kind) if valid else None
+        owner_changed = valid and key[0] != self._source_scope
+        rewind_or_gap = (valid and not owner_changed and self._last_source_t is not None
+                         and (s.t < self._last_source_t or s.t-self._last_source_t > 2.5))
+        if valid and (owner_changed or s.t != self._last_source_t):
+            self._source_scope = key[0]
+            self._last_source_t, self._source_received_at = s.t, now
+        if valid and self._source_received_at is not None and not 0 <= now-self._source_received_at < 2.5:
+            key = None
+        if key != self._advice_context or rewind_or_gap:
+            self._invalidate_advice()
+            self._advice_context = key
+        return key
+
+    def _begin_advice(self, s, kind):
+        key = self._sync_advice()
+        if key is None or key != self._dependency_key(s, kind):
+            return None
+        self._job_serial += 1
+        ticket = (self.lifecycle, self._job_serial, key)
+        self._job_ticket = ticket
+        self.advice_busy = True
+        return ticket
+
     def _schedule_advice(self):
         """Called with the condition held; the database work runs on its own thread."""
         s = self.snapshot
+        current_key = self._sync_advice()
         kind = self._advice_kind(s)
-        if kind is None:
+        if kind is None or current_key is None:
             return
-        key = (kind, s.car, s.track, s.session_key, tuple(sorted(s.installed_cold_kpa.items())),
-               (s.pit_snapshot or {}).get('stop'))
+        key = current_key
         now = time.monotonic()
+        if self.advice is not None and self._advice_binding == (self.lifecycle, key):
+            self._send_advice(self.advice if kind == 'garage' and self.advice.get('status') == 'ready' else None)
         if self.advice_busy or key == self.advice_key and now < self.advice_due:
             return
-        self.advice_busy, self.advice_key, self.advice_due = True, key, now + ADVICE_INTERVAL_S
-        threading.Thread(target=self._compute_advice, args=(s, kind), name='tire-advice', daemon=True).start()
+        if sum(w.is_alive() for w in self._advice_workers.values()) >= 2:
+            return
+        ticket = self._begin_advice(s, kind)
+        if ticket is None:
+            return
+        self.advice_key, self.advice_due = key, now + ADVICE_INTERVAL_S
+        worker = threading.Thread(target=self._compute_advice, args=(s, kind, ticket), name='tire-advice', daemon=True)
+        self._advice_workers[ticket[1]] = worker
+        try:
+            worker.start()
+        except BaseException:
+            self._advice_workers.pop(ticket[1], None)
+            if self._job_ticket == ticket:
+                self._job_ticket, self.advice_busy = None, False
+            raise
 
     def _expected_track(self, s, kind, laps):
         """Track temperature for the middle of the stint the advice is for, and how it was found."""
         from tire_reader.weather_panel import Forecast, expected_track, learned_offset
-        forecast = Forecast.from_view(s.weather_forecast) if s.weather_forecast else None
+        from tire_reader.sdk import finite
+        forecast_t = finite((s.weather_forecast or {}).get('source_time'))
+        source_t = finite(s.t)
+        forecast = (Forecast.from_view(s.weather_forecast) if s.weather_forecast and s.weather_owner
+                    and s.weather_forecast.get('owner') == s.weather_owner and forecast_t is not None
+                    and source_t is not None and 0 <= source_t-forecast_t < 2.5 else None)
         now = s.session_time_of_day_s
         if forecast is None or not forecast.entries or now is None:
             return s.track_temp_c, {'basis': 'current', 'track_now_c': s.track_temp_c}
@@ -450,7 +600,21 @@ class TireOverlayController:
         return value, {'basis': basis or 'current', 'minutes_ahead': round((at - now) / 60), 'air_c': forecast.air_at(at),
                        'track_c': value, 'track_now_c': s.track_temp_c, 'recent_misses_c': forecast.misses[-4:]}
 
-    def _compute_advice(self, s, kind):
+    def _compute_advice(self, s, kind, ticket=None):
+        with self.condition:
+            if ticket is None:
+                ticket = self._begin_advice(s, kind)
+            if ticket is None:
+                return
+        try:
+            self._calculate_advice(s, kind, ticket)
+        finally:
+            with self.condition:
+                self._advice_workers.pop(ticket[1], None)
+                if self._job_ticket == ticket:
+                    self._job_ticket, self.advice_busy = None, False
+
+    def _calculate_advice(self, s, kind, ticket):
         from tire_reader.pressure_advice import recommendation
         laps = None
         if kind == 'next_pit':
@@ -480,8 +644,15 @@ class TireOverlayController:
             result = {'kind': kind, 'status': 'withheld', 'reason': 'advice_error', 'error_type': type(error).__name__}
             forecast = None
         with self.condition:
-            self.advice_busy = False
+            key = self._sync_advice()
+            self._advice_workers.pop(ticket[1], None)
+            if ticket != self._job_ticket:
+                return
+            self._job_ticket, self.advice_busy = None, False
+            if self.closed or ticket[0] != self.lifecycle or ticket[2] != key:
+                return
             self.advice = {**result, 'car': s.car, 'fuel_laps': laps if isinstance(laps, (int, float)) else None}
+            self._advice_binding = (self.lifecycle, key)
             # Speak only when a pressure should actually move; "stay at the minimum" is screen-only.
             ready = result.get('status') == 'ready' and result.get('action') == 'change'
             if ready and self.voice_enabled and kind == 'garage':
@@ -504,7 +675,12 @@ class TireOverlayController:
         values = ({w: (f"{v['cold_kpa'] / 100:.2f}" if isinstance(v.get('cold_kpa'), (int, float)) else None)
                    for w, v in result['wheels'].items()} if result else None)
         try:
-            process.stdin.write(json.dumps({'id': 0, 'action': 'advice', 'values': values}) + '\n')
+            s = self.snapshot
+            advisory = ({'version': 1, 'owner': [*s.identity, s.native_session_ref],
+                         'source_t': s.t, 'lease_s': 2.5, 'lifecycle': self.lifecycle,
+                         'dependency': self._advice_context[1], 'values': values}
+                        if result and s is not None and self._advice_context is not None else None)
+            process.stdin.write(json.dumps({'id': 0, 'action': 'advice', 'advisory': advisory}) + '\n')
             process.stdin.flush()
         except (OSError, ValueError):
             pass
@@ -533,6 +709,7 @@ class TireOverlayController:
 
     def render_voice(self, identifier):
         with self.operation_lock, self.condition:
+            self._sync_advice()
             event = self.advisor.current(time.monotonic()) if self.voice_enabled else None
             if not event or event['id'] != identifier or self.audio is None:
                 return {'event': None}
@@ -542,6 +719,7 @@ class TireOverlayController:
         except (OSError, ValueError, KeyError):
             return {'event': None, 'missing_prepared_audio': True}
         with self.operation_lock, self.condition:
+            self._sync_advice()
             current = self.advisor.current(time.monotonic()) if self.voice_enabled else None
             if not current or current['id'] != identifier:
                 return {'event': None}
@@ -549,6 +727,7 @@ class TireOverlayController:
 
     def acknowledge_voice(self, identifier):
         with self.operation_lock, self.condition:
+            self._sync_advice()
             return {'accepted': self.advisor.ack(identifier, time.monotonic()) if self.voice_enabled else False}
 
     def update_targets(self, body):
@@ -595,8 +774,10 @@ class TireOverlays:
             controller.start()
 
     def close(self):
-        for controller in self.controllers.values():
-            controller.close()
+        self.cleanup_errors = getattr(self, 'cleanup_errors', [])
+        _cleanup_all([(game, controller.close) for game, controller in self.controllers.items()], self.cleanup_errors)
+        return {'closed': all(not getattr(c, 'shutdown_debt', []) for c in self.controllers.values()),
+                'shutdown_debt': {game: list(c.shutdown_debt) for game,c in self.controllers.items() if getattr(c, 'shutdown_debt', [])}}
 
 
 class TireSettings(BaseModel):

@@ -8,7 +8,7 @@ import time
 
 def is_foreground_analysis(method, path):
     if method == 'POST':
-        return (path in {'/api/analyze', '/api/lap-overlay', '/api/comparison-detail',
+        return (path in {'/api/analyze', '/api/lap-overlay', '/api/comparison-detail', '/api/experiments/compare',
                          '/api/lmu/telemetry/import', '/api/lmu/telemetry/replay',
                          '/api/lmu/telemetry/corner-consistency'}
                 or path.startswith(('/api/workspace/', '/api/lmu/workspace/'))

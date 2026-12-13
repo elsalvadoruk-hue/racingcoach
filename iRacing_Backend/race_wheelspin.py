@@ -5,6 +5,7 @@ from corner_controls import CornerControls, impaired
 from live_controls import finite, pedal_ratio
 from live_corners import call_seconds
 from radio_policy import quiet_window
+from temerario_controls import CAR as TEMERARIO, tc_positions, tc_conditions, rule_available, session_allowed
 
 
 # Ordered by increasing intervention. See the per-car manuals in 피트월-설정추천과-경기결과.md.
@@ -55,6 +56,14 @@ class RaceWheelspin:
         self.current = self.finished = self.last_t = self.quiet_since = None
         self.gear = self.map_value = self.map_since = self.gear_since = None
         self.incidents = self.dirty_lap = None
+        self.practice = False
+
+    @staticmethod
+    def _fresh_wheels(s):
+        speed = finite(s.get('speed_mps'))
+        wheels = [finite(s.get(k+'_wheel_speed')) for k in ('LF','RF','LR','RR')]
+        return (speed is not None and speed>15 and None not in wheels
+                and min(wheels)>=.55*speed and max(wheels)<=1.6*speed)
 
     def _sample_pass(self, active, s, clean, signature, gap):
         key = (active['id'], active['lap'])
@@ -106,25 +115,30 @@ class RaceWheelspin:
             diagnostics.mark('tc', row['key'], 'wheelspin_pass')
         if (key not in self.reported and row['spin'] and len(history)==3
                 and [x['key'][1] for x in history] == [lap-2,lap-1,lap]
-                and sum(x['spin'] for x in history)>=2
+                and sum(x['spin'] for x in history) >= (3 if self.practice else 2)
                 and all(x['stamp']==row['stamp'] and x['call']==row['call'] and abs(x['temp']-row['temp'])<=3 for x in history)):
             self.offers[key] = dict(row=row, until=now+45, entry=obs['entry_pct'], queued=False, next_check=now)
 
-    def ingest(self, identity, corners, s, context, radio, now, ready, occupied=False):
+    def ingest(self, identity, corners, s, context, radio, now, ready, occupied=False, *, practice=False):
         car = identity.get('car_path')
         race = (radio.run_id,car)
         if race != self.race:
             self.race = race
             self.observed.clear()
             self.sent_laps.clear()
-        eligible = (identity.get('game')=='iracing' and car in MAPS
-                    and str(radio.metadata.get('session_type') or '').lower()=='race'
+        eligible = (identity.get('game')=='iracing' and (car in MAPS or car == TEMERARIO)
+                    and session_allowed(radio.metadata, practice)
                     and s.get('on_track') is True and s.get('is_replay') is False and s.get('on_pit_road') is False)
-        scope = (radio.run_id, corners.revision, car, s.get('tire_compound')) if eligible else None
+        authority = (radio.metadata.get('car_rule_set'), radio.metadata.get('car_rule_set_known'))
+        scope = (radio.run_id, corners.revision, car, s.get('tire_compound'),
+                 radio.metadata.get('session_type'), practice, authority) if eligible else None
         if scope != self.scope:
             self.reset_stint()
             self.scope = scope
+        self.practice = practice
         if not eligible:
+            if car == TEMERARIO and not session_allowed(radio.metadata,practice):
+                radio.control_trials.withhold('tc', ('session',radio.metadata.get('session_type')), 'session_excluded')
             return
         t, lap = s['session_time'], s.get('lap_number')
         gap = self.last_t is None or not 0 < t-self.last_t <= .2
@@ -147,8 +161,21 @@ class RaceWheelspin:
                  and not int(s['session_flags']) & 0xC119 and not impaired(s)
                  and speed is not None and speed>15 and compound is not None and compound>=0
                  and wet is not None and wet>0 and temp is not None and level is not None and level>=0 and level.is_integer())
-        positions = MAPS[car]
-        adjustable = s.get('setup_fixed') is False and radio.control_available('tc')
+        positions = tc_positions(compound) if car == TEMERARIO else MAPS[car]
+        adjustable = (s.get('setup_fixed') is False and radio.control_available('tc')
+                      and (car != TEMERARIO and not practice or rule_available(radio.metadata,'tc'))
+                      and (car != TEMERARIO or tc_conditions(s,radio.metadata)))
+        if car == TEMERARIO:
+            opportunity = ((corners.active or {}).get('id'), lap)
+            if not self._fresh_wheels(s):
+                radio.control_trials.withhold('tc', opportunity, 'channels_missing')
+            if not rule_available(radio.metadata,'tc'):
+                reason = ('rule_forbidden' if str(radio.metadata.get('car_rule_set')).strip().upper()
+                          in ('NOTC','NOABSTC') else 'rule_unconfirmed')
+                radio.control_trials.withhold('tc', opportunity, reason)
+            if level not in positions:
+                radio.control_trials.withhold('tc', opportunity, 'map_unconfirmed')
+            clean = clean and self._fresh_wheels(s)
         verified = level if clean and adjustable and level in positions else None
         if gap or verified != self.map_value:
             self.map_value, self.map_since = verified, t
@@ -203,7 +230,11 @@ class RaceWheelspin:
             crossed = lap>n
             has_next = crossed or not (int(s['session_flags']) & 2 or s.get('session_laps_remaining') in (0,1))
             target = int(verified) + positions.step if verified is not None and has_next else None
-            if target not in TRIAL_LEVELS or target not in positions:
+            if practice:
+                # Practice audio reports the repeated observation only. Numeric
+                # comparisons belong to the separate matched corner cards.
+                target = None
+            elif target not in TRIAL_LEVELS or target not in positions:
                 log.mark('tc', opportunity, 'map_unavailable')
                 target = None
             elif target not in self.observed[compound]:
@@ -247,6 +278,31 @@ class RaceWheelspin:
     def valid(self,token,s,now,radio,text):
         key,n,spoken_lap,target = token
         offer = self.offers.get(key)
+        car = self.race[1] if self.race else None
+        if (self.practice and target is not None) or not session_allowed(radio.metadata,self.practice):
+            return False
+        if car == TEMERARIO:
+            if (self.last_t != s.get('session_time') or not self._fresh_wheels(s)
+                    or s.get('on_track') is not True or s.get('is_replay') is not False
+                    or s.get('on_pit_road') is not False or s.get('session_state') != 4
+                    or s.get('track_surface') != 3 or s.get('session_flags') is None
+                    or int(s['session_flags']) & 0xC119 or impaired(s)
+                    or not self.scope or self.scope[-1] !=
+                    (radio.metadata.get('car_rule_set'),radio.metadata.get('car_rule_set_known'))
+                    or offer is None or offer['row']['stamp'] !=
+                    (finite(s.get('tc_setting')), finite(s.get('tire_compound')),
+                     finite(s.get('track_wetness')), CornerControls._mechanical(s))):
+                return False
+            if target is not None:
+                positions = tc_positions(s.get('tire_compound'))
+                current = finite(s.get('tc_setting'))
+                if (not rule_available(radio.metadata,'tc') or not tc_conditions(s,radio.metadata)
+                        or current not in positions
+                        or target != current+1 or target not in positions
+                        or target not in self.observed[s.get('tire_compound')]):
+                    return False
+        elif target is not None and self.practice and not rule_available(radio.metadata,'tc'):
+            return False
         return (offer is not None and offer['row']['key'][1]==n and now<offer['until']
                 and (target is None or s.get('setup_fixed') is False and s.get('lap_number')==spoken_lap
                      and radio.control_available('tc')

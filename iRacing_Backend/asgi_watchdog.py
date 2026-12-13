@@ -33,6 +33,10 @@ class AsgiWatchdog:
         logger.warning('Realtime server diagnostic %s', json.dumps(event, ensure_ascii=True))
 
     async def start(self):
+        if self.stop.is_set():
+            raise RuntimeError('Watchdog is closed')
+        if self.task is not None:
+            return
         self.owner = threading.get_ident()
         self.pulse = time.monotonic()
         self.task = asyncio.create_task(self._heartbeat(), name='asgi-heartbeat')
@@ -91,9 +95,21 @@ class AsgiWatchdog:
 
     async def close(self):
         self.stop.set()
-        if self.task is not None:
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
-        if self.thread is not None:
-            await asyncio.to_thread(self.thread.join, 1.)
+        errors = []
+        try:
+            if self.task is not None:
+                self.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.task
+        except BaseException as error:
+            errors.append(error)
+        try:
+            if self.thread is not None and self.thread.ident is not None:
+                await asyncio.to_thread(self.thread.join, 1.)
+        except BaseException as error:
+            errors.append(error)
+        debt = ['asgi_watchdog'] if self.thread is not None and self.thread.is_alive() else []
+        self.shutdown_debt = debt
+        if errors:
+            raise BaseExceptionGroup('Watchdog cleanup failed', errors)
+        return {'closed': not debt, 'shutdown_debt': debt}

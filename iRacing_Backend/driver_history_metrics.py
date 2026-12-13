@@ -10,9 +10,10 @@ import numpy as np
 
 from driver_history_incidents import incident_metrics, merge_incidents, unavailable_incidents
 from driver_style import CALCULATION_VERSION as INPUT_VERSION
+from analysis_support import OBSERVATION_CONTRACT_VERSION
 
 
-CALCULATION_VERSION = 'observed-metrics-v4'
+CALCULATION_VERSION = 'observed-metrics-v5'
 
 
 def _mapping(value):
@@ -62,6 +63,7 @@ def display_labels(metadata):
 
 def unavailable_metrics(reason='METRICS_UNAVAILABLE'):
     return dict(schema_version=1, calculation_version=CALCULATION_VERSION, input_version=INPUT_VERSION,
+                observation_contract_version=OBSERVATION_CONTRACT_VERSION,
                 driving=dict(status='UNAVAILABLE', time_s=None, distance_m=None,
                 intervals=[], reason_codes=[reason], replay_status='UNKNOWN'), laps=[],
                 lap_quality=dict(status='UNAVAILABLE',authority='ANALYSIS_POLICY',official_validity='UNKNOWN',
@@ -233,6 +235,7 @@ def build_observation_metrics(telemetry, observation, *, start_idx=0, end_idx=No
     game = observation.get('game')
     replay_evidence = _replay_evidence(channels, count)
     result = dict(schema_version=1, calculation_version=CALCULATION_VERSION, input_version=INPUT_VERSION,
+                  observation_contract_version=OBSERVATION_CONTRACT_VERSION,
                   driving=_driving(telemetry, times, left, right, offset, game, replay_evidence), laps=[],
                   lap_quality=dict(status='UNAVAILABLE',authority='ANALYSIS_POLICY',official_validity='UNKNOWN',
                                    completed_laps=[],reason_codes=['NO_COMPLETED_LAP_OBSERVATIONS']))
@@ -281,7 +284,7 @@ def build_observation_metrics(telemetry, observation, *, start_idx=0, end_idx=No
             validity=verdict if verdict in {'VALID','INVALID'} else 'UNKNOWN'
             if not continuous or lmu_blocked or 'SESSION_STATE_UNAVAILABLE' in quality_reasons or not np.all(quality_eligible):
                 validity='UNKNOWN'
-            result['lap_quality']['completed_laps'].append(dict(lap_number=number,
+            result['lap_quality']['completed_laps'].append(dict(lap_number=number, sample_range=[start,end],
                 start_s=round(first+offset,6),end_s=round(last+offset,6),analysis_validity=validity,
                 replay_status=quality_replay,reason_codes=sorted(quality_reasons)))
         lap_time = _number(getattr(lap, 'lap_time_s', None))
@@ -315,7 +318,7 @@ def build_observation_metrics(telemetry, observation, *, start_idx=0, end_idx=No
         from driver_style import measure_inputs
         inputs = measure_inputs(telemetry, start, end, measurable=measurable,
                                 replay_status=replay_status, game=game)
-        result['laps'].append(dict(lap_number=number, start_s=round(first + offset, 6),
+        result['laps'].append(dict(lap_number=number, sample_range=[start,end], start_s=round(first + offset, 6),
             end_s=round(last + offset, 6), lap_time_s=lap_time, measurable=measurable,
             conditions=_conditions(condition_arrays, start, end, setup_hash, game),
             replay_status=replay_status, reason_codes=sorted(blockers | replay_reasons),
@@ -339,7 +342,8 @@ def merge_observation_metrics(before, after):
         reasons.add('REPLAY_STATE_UNAVAILABLE')
     status = ('UNAVAILABLE' if not measured else 'OBSERVED'
               if all(item['status'] == 'OBSERVED' for item in driving) and not reasons else 'PARTIAL')
-    output = dict(schema_version=1, calculation_version=CALCULATION_VERSION, driving=dict(status=status,
+    output = dict(schema_version=1, calculation_version=CALCULATION_VERSION,
+        observation_contract_version=OBSERVATION_CONTRACT_VERSION, driving=dict(status=status,
         time_s=sum(item['time_s'] for item in measured) if measured else None,
         distance_m=sum(item['distance_m'] for item in measured) if measured else None,
         intervals=[list(window) for item in driving for window in item['intervals']],

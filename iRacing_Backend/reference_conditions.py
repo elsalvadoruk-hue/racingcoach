@@ -8,6 +8,46 @@ from telemetry_types import ParsedTelemetry, LapSegment
 from analysis_numeric import round_or_none
 
 
+WEATHER_SEMANTIC_VERSION = 'observed-weather-v2'
+
+
+def observed_weather(conditions):
+    """Wet/dry/unknown, retaining legacy source provenance and positive observations."""
+    def finite(key):
+        try:
+            value = float(conditions.get(key))
+            return value if math.isfinite(value) else None
+        except (TypeError, ValueError):
+            return None
+    surface = finite('track_wetness_pct')
+    code = finite('track_wetness_code')
+    minimum = finite('minimum_path_wetness_pct')
+    rain = finite('precipitation_pct')
+    declared = conditions.get('weather_declared_wet')
+    if declared is True or (surface is not None and surface > 1) or (code is not None and code >= 3) or (rain is not None and rain > .1) or (minimum is not None and minimum > 1):
+        return True
+    if surface is not None or code in (1,2):
+        return False
+    if declared is False:
+        provenance = ' '.join(str(conditions.get(key) or '') for key in ('source','source_type','source_url')).casefold()
+        legacy_generated = ('garage61' in provenance or 'garage 61' in provenance or conditions.get('metadata_enriched'))
+        explicit = conditions.get('weather_observation_source') in ('EXPLICIT_DECLARATION','SDK_CHANNEL')
+        if explicit or not legacy_generated:
+            return False
+    return None
+
+
+def normalized_game(metadata):
+    raw = str(metadata.get('game') or metadata.get('simulator') or '').casefold().strip()
+    aliases = {'iracing':'iracing','i-racing':'iracing','lmu':'lmu','le mans ultimate':'lmu','lemansultimate':'lmu'}
+    if raw:
+        return aliases.get(raw)  # An explicit unknown label is not overridden by source hints.
+    provenance = ' '.join(str(metadata.get(key) or '') for key in ('source','source_type','source_url')).casefold()
+    if any(value in provenance for value in ('garage61','garage 61','iracing_sdk','iracing_ibt')):
+        return 'iracing'
+    return None
+
+
 def _finite_channel_median(
     telemetry: ParsedTelemetry,
     name: str,
@@ -165,10 +205,8 @@ def reference_condition_similarity(reference: dict[str, Any], current: dict[str,
         elif score <= 0.25:
             reasons.append(f"{label} 차이 큼")
 
-    ref_wet = reference.get("track_wetness_pct")
-    if ref_wet is None:
-        ref_wet = reference.get("weather_declared_wet")
-    current_wet = current.get("weather_declared_wet")
+    ref_wet = observed_weather(reference)
+    current_wet = observed_weather(current)
     wet_score: Optional[float] = None
     if isinstance(ref_wet, bool) and current_wet is not None:
         wet_score = 1.0 if bool(ref_wet) == bool(current_wet) else 0.0
@@ -329,6 +367,12 @@ def external_reference_compatibility(reference: dict[str, Any], telemetry_metada
     `BMW M4 GT3` or layout aliases. Legacy browser CSVs without IDs continue to
     use the conservative name/config matcher.
     """
+
+    reference_game, target_game = normalized_game(reference), normalized_game(telemetry_metadata)
+    if reference_game is None or target_game is None:
+        return {'compatible': False, 'method': 'GAME', 'reason': 'SIMULATOR_UNKNOWN'}
+    if reference_game != target_game:
+        return {'compatible': False, 'method': 'GAME', 'reason': 'SIMULATOR_MISMATCH'}
 
     ref_car_id = _identity_id(reference.get("car_platform_id"))
     cur_car_id = _identity_id(telemetry_metadata.get("car_platform_id"))

@@ -34,6 +34,17 @@ export function radioSpeechBudget(event, prepared, playback, rateOverride) {
     // Keep a small transition reserve plus the existing half-second margin.
     return measured.duration / rate + .05 * (measured.parts - 1) + .5;
   }
+  if (event.key === 'straight_brief') return undefined;
   const estimates = [event.speech_required_s, prepared?.speechRequiredS].filter(Number.isFinite);
   return estimates.length ? Math.max(...estimates) : undefined;
+}
+
+export function straightSpeechFits(sample, required, receivedAgeS = 0) {
+  const sourceAge = sample?.source_age_s;
+  const age = sourceAge + receivedAgeS;
+  const windows = [sample?.workload_in_s];
+  if (sample && Object.hasOwn(sample, 'corner_in_s')) windows.push(sample.corner_in_s);
+  return Number.isFinite(required) && required > 0 && Number.isFinite(sourceAge) && sourceAge >= 0
+    && Number.isFinite(receivedAgeS) && receivedAgeS >= 0 && age < .5
+    && windows.every(Number.isFinite) && Math.min(...windows) - age >= required;
 }

@@ -44,10 +44,18 @@ class RaceBrakingTests(unittest.TestCase):
         self.assertEqual(self.live.radio.control_trials.counts['abs']['evidence'], 1)
         self.assertEqual(self.live.radio.control_trials.counts['abs']['queued'], 1)
         self.live.radio_delivery(event['id'],'started')
+        started=self.t
+        counts=self.live.radio.control_trials.counts['abs']
         self.assertIsNone(self.pit(.05,abs_setting=7))
         self.assertIsNone(self.live.radio.get(event['id'],self.t))
         self.assertIsNone(self.pit(29.95))
-        second=self.pit(.15)
+        self.assertEqual(counts['evidence'], 1)                 # the new dry episode is not yet 30 s old
+        # Its 30-second evidence is then held by the shared same-control 600 s cooldown.
+        self.assertIsNone(self.pit(.15))
+        self.assertEqual((counts['evidence'], counts.get('occupied')), (2, 1))
+        self.assertEqual(self.live.control_recommendations.sent['abs'],started)
+        self.assertIsNone(self.pit(started+599.9-self.t))
+        second=self.pit(.3)
         self.assertNotEqual(second['id'],event['id'])
         self.live.radio_delivery(second['id'],'started')
         self.pit(4.)

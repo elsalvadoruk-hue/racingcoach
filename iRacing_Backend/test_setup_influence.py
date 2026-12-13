@@ -175,14 +175,17 @@ class SetupInfluenceTests(unittest.TestCase):
         external = {'status': 'READY', 'aggregate': {'target_time_s': 100.2, 'reference_time_s': 100.,
                                                   'gap_to_reference_s': .2},
                     'corners': data['corners'], 'performance_diagnostics': {'setup_influence': notice}}
-        target = SimpleNamespace(valid=True)
+        from test_corner_comparison import telemetry
+        recording = telemetry(count=len(data['target_grid']['distance_pct']))
+        recording.metadata['game'] = 'iracing'
+        target = recording.laps[0]
         analyzer = SimpleNamespace(_select_laps=lambda *args: (target, None, None),
                                    _lap_grid=lambda *args: data['target_grid'],
                                    _external_reference_analysis=lambda *args: external)
         services = SimpleNamespace(get_telemetry_analyzer=lambda: lambda telemetry: analyzer,
                                    get_ibt_reader=lambda: None, comparison_detail_payload=lambda *args: {})
         with patch('workspace_routes.comparison_controls', return_value={}):
-            result = workspace_comparison(services, None, {'target_lap': 1, 'reference_mode': 'SINGLE',
+            result = workspace_comparison(services, recording, {'target_lap': 1, 'reference_mode': 'SINGLE',
                                                          'external_reference_files': ['synthetic.csv']})
         self.assertEqual(result['setupInfluence'], notice)
         self.assertEqual(result['delta'], .2)

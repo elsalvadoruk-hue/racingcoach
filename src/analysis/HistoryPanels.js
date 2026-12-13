@@ -4,13 +4,15 @@ import { CheckCircle2, Database } from "lucide-react";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "../components/ui/empty";
 import React from "react";
 import { EmptyState, ErrorMessage, MetricMini } from './WorkspaceUi';
-import { CLASSIFICATION_LABELS, ISSUE_LABELS, SPEED_LABELS, formatBytes, formatLapSeconds, formatNumber, formatSigned, sessionModeLabel } from './analysisShared';
+import { CLASSIFICATION_LABELS, ISSUE_LABELS, SPEED_LABELS, formatBytes, formatLapSeconds, formatNumber, formatSigned, sessionModeLabel, OBSERVATION_CONTRACT, observedSupport } from './analysisShared';
 
 export function LongTermMemoryPanel({ memoryStatus, sessions = [], currentMemory }) {
   const enabled = Boolean(memoryStatus?.enabled);
   const counts = memoryStatus?.counts || {};
   const similar = currentMemory?.similar_sessions || [];
   const outLapAggregate = currentMemory?.current_out_lap?.aggregate || {};
+  const warmupValue = metric => outLapAggregate.observation_contract_version === OBSERVATION_CONTRACT
+    && observedSupport(outLapAggregate.support?.[metric]) && Number.isFinite(outLapAggregate[metric]) ? outLapAggregate[metric] : null;
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -33,10 +35,10 @@ export function LongTermMemoryPanel({ memoryStatus, sessions = [], currentMemory
             <span className="text-sm font-mono text-muted-foreground">로컬 요약 · 토큰 미사용</span>
           </div>
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-            <MetricMini label="Brake events" value={formatNumber(outLapAggregate.brake_events_median, 1)} />
-            <MetricMini label="Steering work" value={formatNumber(outLapAggregate.steering_work_deg_median, 0, '°')} />
-            <MetricMini label="Surface temp Δ" value={formatSigned(outLapAggregate.surface_temp_delta_c_median, 2, ' °C')} />
-            <MetricMini label="Pressure Δ" value={formatSigned(outLapAggregate.pressure_delta_kpa_median, 2, ' kPa')} />
+            <MetricMini label="Brake events" value={formatNumber(warmupValue('brake_events_median'), 1)} />
+            <MetricMini label="Steering work" value={formatNumber(warmupValue('steering_work_deg_median'), 0, '°')} />
+            <MetricMini label="Surface temp Δ" value={formatSigned(warmupValue('surface_temp_delta_c_median'), 2, ' °C')} />
+            <MetricMini label="Pressure Δ" value={formatSigned(warmupValue('pressure_delta_kpa_median'), 2, ' kPa')} />
           </div>
         </div>
       )}

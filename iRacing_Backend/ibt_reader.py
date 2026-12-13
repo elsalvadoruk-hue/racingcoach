@@ -156,6 +156,14 @@ class IBTReader:
         if signature != initial_signature:
             raise TelemetryFileBusy(self.path)
 
+        # Only the successful actual IBT parse establishes missing simulator
+        # provenance. A filename or matching car/track identifiers cannot do so.
+        metadata.setdefault('game', 'iracing')
+        from analysis_support import OBSERVATION_CONTRACT_VERSION
+        metadata['observation_contract_version'] = OBSERVATION_CONTRACT_VERSION
+        metadata['source_provenance'] = {'parser': 'IBTReader', 'format': 'IRSDK_IBT',
+                                         'game': metadata['game'], 'signature': list(signature)}
+
         return ParsedTelemetry(
             path=self.path,
             signature=signature,

@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '../components/ui/button';
 import { NativeSelect, NativeSelectOption } from '../components/ui/native-select';
 import { Field, FieldGroup, FieldLabel } from '../components/ui/field';
 import { Badge } from '../components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
-import { data, labRequest, lapTime, analysisOptions, measurableLap } from './sessionData';
+import { data, labRequest, lapTime, analysisOptions, measurableLap, workspaceRequestIntent, sessionOwner } from './sessionData';
 import { fileLapLabel, fileChoiceLabel, fileBestLap, lapCounts, lapReason, lapStatus, isBestLap, lapIsComplete, sessionTypeLabel, sessionTypeTone } from './labPreferences';
 import ConnectionControls from './ConnectionControls';
 import { requestJson } from '../analysis/analysisClient';
@@ -14,7 +14,7 @@ import { useGarage61Collection } from './useGarage61Collection';
 import { isSelectableRecording } from '../lib/recordingFiles';
 import RecordingUnavailableDialog from '../components/RecordingUnavailableDialog';
 import Garage61WebImport from './Garage61WebImport';
-import {sourceLapChoices} from './sourceLapChoices';
+import { lapChoice, parseLapChoice, pickerLapChoice, comparisonSegment, selectionProvenance, selectorSupports, requireSelectorBasis } from '../analysis/analysisShared';
 
 // The server returns codes; the driver reads a sentence.
 const REFERENCE_REASONS = {
@@ -50,27 +50,40 @@ function CollectionStatus({ collection }) {
   </Alert>;
 }
 
+// Selection setters revoke pending callbacks synchronously, including A-B-A in one event.
+function usePickerValue(initial, epoch) {
+  const [value, setValue] = useState(initial), latest = useRef(value);
+  const set = useCallback(next => {
+    const result = typeof next === 'function' ? next(latest.current) : next;
+    if (JSON.stringify(result) !== JSON.stringify(latest.current)) epoch.current += 1;
+    latest.current = result; setValue(result);
+  }, [epoch]);
+  return [value, set];
+}
+
 export default function SourcePicker({ target, reference, external, onApply, analysisWorkspace }) {
+  const selectionEpoch = useRef(0);
+  const applyOperation = useRef(null);
   const lmu = analysisWorkspace?.game === 'lmu';
   const [files, setFiles] = useState([]);
-  const [file, setFile] = useState(data.filename || '');
+  const [file, setFile] = usePickerValue(data.filename || '', selectionEpoch);
   const [session, setSession] = useState(data);
-  const [own, setOwn] = useState(target);
-  const [base, setBase] = useState(reference);
-  const [referenceFile, setReferenceFile] = useState(data.reference_filename || data.filename || '');
+  const [own, setOwn] = usePickerValue(pickerLapChoice(target, data.laps, data.target_sample_range, selectionProvenance(data, 'target')), selectionEpoch);
+  const [base, setBase] = usePickerValue(pickerLapChoice(reference, data.reference_laps || data.laps, data.reference_sample_range, selectionProvenance(data, 'reference')), selectionEpoch);
+  const [referenceFile, setReferenceFile] = usePickerValue(data.reference_filename || data.filename || '', selectionEpoch);
   const [referenceLaps, setReferenceLaps] = useState(data.reference_laps || []);
   const [referenceBusy, setReferenceBusy] = useState(false);
   const [referenceError, setReferenceError] = useState('');
-  const [referenceSelection, setReferenceSelection] = useState(data.reference_selection || (data.personalReference ? 'AUTO' : 'MANUAL'));
+  const [referenceSelection, setReferenceSelection] = usePickerValue(data.reference_selection || (data.personalReference ? 'AUTO' : 'MANUAL'), selectionEpoch);
   const [personalReference, setPersonalReference] = useState(data.personalReference || null);
   const initialReferenceLookup = useRef(null);
   const loadedFile = useRef(data.filename || null);
   const referenceSource = useRef(data.reference_source);
   const [referenceNotice, setReferenceNotice] = useState('');
   const [personalBusy, setPersonalBusy] = useState(false);
-  const [mode, setMode] = useState(external.length ? 'GARAGE61' : 'LOCAL');
+  const [mode, setMode] = usePickerValue(external.length ? 'GARAGE61' : 'LOCAL', selectionEpoch);
   const [refs, setRefs] = useState([]);
-  const [selected, setSelected] = useState(external);
+  const [selected, setSelected] = usePickerValue(external, selectionEpoch);
   const [busy, setBusy] = useState(Boolean(data.filename));
   const [loadingStage, setLoadingStage] = useState('references');
   const { view: analysisProgress, begin: beginProgress, end: endProgress } = useAnalysisProgress();
@@ -86,6 +99,9 @@ export default function SourcePicker({ target, reference, external, onApply, ana
   const importTarget = useRef('reference');
   const importController = useRef(null);
   const mounted = useRef(true);
+  const contextKey = JSON.stringify([target, reference, external, analysisWorkspace?.game, analysisOptions(analysisWorkspace, file), files.find(row => row.name === file)?.file_signature]);
+  const previousContext = useRef(contextKey);
+  if (previousContext.current !== contextKey) { selectionEpoch.current += 1; previousContext.current = contextKey; }
   const lockedReferences = useRef(analysisWorkspace?.activeTrial);
   lockedReferences.current = analysisWorkspace?.activeTrial;
   const workspaceRef = useRef(analysisWorkspace);
@@ -102,8 +118,14 @@ export default function SourcePicker({ target, reference, external, onApply, ana
   });
   const pauseAutomaticSelection = analysisWorkspace?.pauseAutomaticSelection;
   useEffect(() => pauseAutomaticSelection?.(), [pauseAutomaticSelection]);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; selectionEpoch.current += 1; applyOperation.current?.controller.abort(); }; }, []);
   useEffect(() => () => importController.current?.abort(), [lmu]);
+  useEffect(() => {
+    const operation = applyOperation.current;
+    if (operation && !operation.current()) {
+      operation.controller.abort(); applyOperation.current = null; setBusy(false);
+    }
+  }, [contextKey, file, own, base, mode, selected, referenceFile, referenceSelection]);
   useEffect(() => {
     const controller = new AbortController();
     labRequest('files', {}, controller.signal).then(p => {
@@ -111,7 +133,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
       if (!data.filename) setFile(current => current || p.files?.find(isSelectableRecording)?.name || '');
     }).catch(e => { if (e.name !== 'AbortError') setError(e.message); });
     return () => controller.abort();
-  }, []);
+  }, [setFile]);
   useEffect(() => {
     if (!file) { setSession(null); setBusy(false); return; }
     let live = true;
@@ -148,7 +170,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
       // the status request parse it concurrently with the preview request.
       setSession(next);
       const pinned = trial?.reference_files || external;
-      try { references = await labRequest('references', { filename: file, target_lap: next.defaultTarget,
+      try { requireSelectorBasis(lmu ? 'lmu' : 'iracing', selectionProvenance(next, 'target')); references = await labRequest('references', { filename: file, target_lap: next.defaultTarget, target_sample_range: next.target_sample_range,
         ...(!lmu && pinned.length ? { external_reference_files: pinned } : {}) }, controller.signal); }
       catch (error) {
         if (controller.signal.aborted) return;
@@ -177,13 +199,13 @@ export default function SourcePicker({ target, reference, external, onApply, ana
       if (personal && (changedFile || missingExternal || data.reference_selection !== 'MANUAL') && !trial) {
         setReferenceSelection('AUTO');
         setReferenceFile(personal.filename || next.defaultReferenceFile || file);
-        setBase(String(personal.lap ?? personal.lap_number ?? next.defaultReference ?? ''));
+        setBase(personal.sample_range ? lapChoice({...personal, lap_number: personal.lap ?? personal.lap_number}) : String(personal.lap ?? personal.lap_number ?? next.defaultReference ?? ''));
       }
       const initialRecommendation = !external.length && !trial && !lmu && nextSelected.length
         && data.reference_selection !== 'MANUAL' && referenceSource.current !== 'LOCAL';
       if (changedFile || initialRecommendation) {
         if (changedFile) {
-          setOwn(next.defaultTarget == null ? '' : String(next.defaultTarget));
+          setOwn(pickerLapChoice(next.defaultTarget, next.laps, next.target_sample_range, selectionProvenance(next, 'target')));
           if (!personal) setBase(String(next.defaultReference ?? ''));
         }
         setSelected(nextSelected); setMode(nextSelected.length ? 'GARAGE61' : 'LOCAL');
@@ -203,13 +225,13 @@ export default function SourcePicker({ target, reference, external, onApply, ana
       }
     }).finally(() => { if (progressId) endProgress(progressId); if (live) setBusy(false); });
     return () => { live = false; controller.abort(); if (progressId) endProgress(progressId); };
-  }, [file, external, lmu, beginProgress, endProgress]);
+  }, [file, external, lmu, beginProgress, endProgress, setBase, setFile, setMode, setOwn, setReferenceFile, setReferenceSelection, setSelected]);
   useEffect(() => {
     if (lmu || busy || collectedFile?.filename !== file || refreshedCollection.current === collectedFile) return undefined;
     const controller = new AbortController();
     setRefreshingReferences(true);
     const pinned = lockedReferences.current?.reference_files || selectedRef.current;
-    labRequest('references', { filename: file, target_lap: Number(own),
+    labRequest('references', { filename: file, target_lap: parseLapChoice(own, session?.laps).number, target_sample_range: parseLapChoice(own, session?.laps).range,
       ...(pinned.length ? { external_reference_files: pinned } : {}) }, controller.signal).then(payload => {
       if (controller.signal.aborted) return;
       const noToken = payload.api_token_configured === false && !lockedReferences.current;
@@ -229,7 +251,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
     }).catch(error => { if (!controller.signal.aborted) setReferenceNotice(error.message); })
       .finally(() => { if (!controller.signal.aborted) setRefreshingReferences(false); });
     return () => { controller.abort(); setRefreshingReferences(false); };
-  }, [collectedFile, file, own, external, lmu, busy]);
+  }, [collectedFile, file, own, external, lmu, busy, session?.laps, setMode, setSelected]);
   useEffect(() => {
     if (!referenceFile || referenceFile === file) { setReferenceBusy(false); setReferenceError(''); return undefined; }
     const controller = new AbortController();
@@ -245,36 +267,39 @@ export default function SourcePicker({ target, reference, external, onApply, ana
         setReferenceLaps([]); setBase(''); setReferenceFile(''); setError(unavailableMessage); return;
       }
       setReferenceLaps(available);
-      setBase(current => available.some(l => String(l.lap_number) === current && measurableLap(l))
-        ? current : String(available.filter(measurableLap).at(-1)?.lap_number ?? ''));
+      setBase(current => available.some(l => lapChoice(l) === current && measurableLap(l))
+        ? current : lapChoice(available.filter(measurableLap).at(-1)));
     }).catch(e => { if (!controller.signal.aborted) setReferenceError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setReferenceBusy(false); });
     return () => controller.abort();
-  }, [file, referenceFile]);
+  }, [file, referenceFile, setBase, setReferenceFile]);
   useEffect(() => {
     if (referenceSelection !== 'AUTO' || !own || !session || session.filename !== file) return undefined;
+    if (!selectorSupports(lmu ? 'lmu' : 'iracing', parseLapChoice(own, session.laps).provenance)) return undefined;
     const initial = initialReferenceLookup.current;
-    if (initial?.session === session && initial.file === file && initial.lap === Number(own)) return undefined;
+    if (initial?.session === session && initial.file === file && initial.lap === parseLapChoice(own, session?.laps).number) return undefined;
     // Once the selection changes, returning to the initial lap needs a fresh
     // lookup rather than retaining the other lap's automatic reference.
     initialReferenceLookup.current = null;
     const controller = new AbortController();
     setPersonalBusy(true);
-    labRequest('references', { filename: file, target_lap: Number(own) }, controller.signal).then(next => {
+    labRequest('references', { filename: file, target_lap: parseLapChoice(own, session?.laps).number, target_sample_range: parseLapChoice(own, session?.laps).range }, controller.signal).then(next => {
       if (controller.signal.aborted || !next.personalReference) return;
       setPersonalReference(next.personalReference);
       setReferenceFile(next.personalReference.filename || file);
-      setBase(String(next.personalReference.lap ?? next.personalReference.lap_number ?? ''));
+      setBase(lapChoice({...next.personalReference, lap_number: next.personalReference.lap ?? next.personalReference.lap_number}));
     }).catch(error => { if (!controller.signal.aborted) setReferenceNotice(error.message); })
       .finally(() => { if (!controller.signal.aborted) setPersonalBusy(false); });
     return () => { controller.abort(); setPersonalBusy(false); };
-  }, [file, own, referenceSelection, session]);
+  }, [file, own, referenceSelection, session, lmu, setBase, setReferenceFile]);
   async function applyImportedGarage61(name) {
     // Ask the catalog again with the new lap pinned, so it is listed even
     // when it would not be among the recommended laps.
+    const epoch = selectionEpoch.current, owner = sessionOwner();
+    requireSelectorBasis(lmu ? 'lmu' : 'iracing', parseLapChoice(own, session?.laps).provenance);
     const pinned = [name, ...selectedRef.current.filter(item => item !== name)];
-    const payload = await labRequest('references', { filename: file, target_lap: Number(own), external_reference_files: pinned });
-    if (!mounted.current) return;
+    const payload = await labRequest('references', { filename: file, target_lap: parseLapChoice(own, session?.laps).number, target_sample_range: parseLapChoice(own, session?.laps).range, external_reference_files: pinned });
+    if (!mounted.current || epoch !== selectionEpoch.current || !owner.current()) return;
     const row = (payload.files || []).find(item => item.name === name);
     const available = (payload.files || []).filter(item => item.usable !== false && item.compatible !== false);
     setRefs(available);
@@ -293,7 +318,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
     setReferenceSelection('AUTO');
     if (personalReference) {
       setReferenceFile(personalReference.filename || file);
-      setBase(String(personalReference.lap ?? personalReference.lap_number ?? ''));
+      setBase(lapChoice({...personalReference, lap_number: personalReference.lap ?? personalReference.lap_number}));
     }
   }
   function openDuckdb(target) {
@@ -343,30 +368,74 @@ export default function SourcePicker({ target, reference, external, onApply, ana
   }
   async function apply() {
     if (importBusy || importError || !selectableSession(session) || !isSelectableRecording(files.find(row => row.name === file))) return;
+    if (applyOperation.current?.current()) return;
+    const epoch = selectionEpoch.current, controller = new AbortController();
+    const active = sessionOwner();
+    const operation = { controller, current: () => mounted.current && selectionEpoch.current === epoch && !controller.signal.aborted && active.current() };
+    applyOperation.current = operation;
     setBusy(true); setError('');
     setLoadingStage('comparison');
     const progressId = session.kind === 'LIVE_LOCAL' ? beginProgress() : null;
     try {
-      let externalFiles = mode === 'GARAGE61' ? selected : [];
-      const result = session.kind === 'LIVE_LOCAL' ? await labRequest('comparison', { filename: file, progress_id: progressId, ...analysisOptions(analysisWorkspace, file), target_lap: Number(own), reference_lap: base ? Number(base) : null,
-        reference_filename: referenceFile || file, reference_selection: referenceSelection,
-        reference_mode: externalFiles.length > 1 ? 'AGGREGATE' : externalFiles.length ? 'SINGLE' : 'LOCAL', external_reference_files: externalFiles, points: 10000 }) : null;
+      let externalFiles = mode === 'GARAGE61' ? [...selected] : [];
+      const ownChoice = parseLapChoice(own, session.laps), baseChoice = parseLapChoice(base, baseLapRows);
+      if (ownChoice.number == null || (referenceSelection !== 'AUTO' && baseChoice.ambiguous)) throw new Error('선택한 랩 구간을 확인해 주세요.');
+      const targetSegment = Object.keys(ownChoice.provenance || {}).length ? ownChoice.provenance : selectionProvenance(session, 'target');
+      const referenceSegment = Object.keys(baseChoice.provenance || {}).length ? baseChoice.provenance : selectionProvenance(session, 'reference');
+      requireSelectorBasis(lmu ? 'lmu' : 'iracing', targetSegment, referenceSelection === 'AUTO' ? {} : referenceSegment);
+      const body = { filename: file, progress_id: progressId, ...analysisOptions(analysisWorkspace, file), target_lap: ownChoice.number,
+        target_sample_range: ownChoice.range, reference_lap: referenceSelection === 'AUTO' ? null : baseChoice.number,
+        reference_sample_range: referenceSelection === 'AUTO' ? null : baseChoice.range,
+        ...(referenceSelection === 'AUTO' ? {} : { reference_filename: referenceFile || file }), reference_selection: referenceSelection,
+        reference_mode: externalFiles.length > 1 ? 'AGGREGATE' : externalFiles.length ? 'SINGLE' : 'LOCAL', external_reference_files: externalFiles, points: 10000 };
+      const requestedReferenceFile = files.find(row => row.name === referenceFile);
+      const requestedSourceFile = files.find(row => row.name === file);
+      const requestIntent = workspaceRequestIntent({ ...session, reference_source: referenceSource.current,
+        target_segment: targetSegment, reference_segment: referenceSegment,
+        file_signature: requestedSourceFile?.file_signature || requestedSourceFile?.signature || session.file_signature || session.signature || null,
+        reference_signature: requestedReferenceFile?.file_signature || requestedReferenceFile?.signature || null }, body, analysisWorkspace);
+      const result = session.kind === 'LIVE_LOCAL' ? await labRequest('comparison', body, controller.signal) : null;
+      if (!operation.current()) return;
+      // Older runtime adapters must not silently collapse a repeated display number.
+      const matches = (requested, actual) => !requested || JSON.stringify(requested) === JSON.stringify(actual);
+      const repeatedTarget = session.laps.filter(row => row.lap_number === ownChoice.number).length > 1;
+      const repeatedReference = referenceSelection !== 'AUTO' && baseLapRows.filter(row => row.lap_number === baseChoice.number).length > 1;
+      if ((repeatedTarget && !matches(ownChoice.range, result?.target_sample_range)) ||
+        (repeatedReference && !matches(baseChoice.range, result?.reference_sample_range || result?.personalReference?.sample_range))) {
+        throw new Error('같은 번호의 랩 구간을 확인할 수 없습니다. 구간을 지원하는 분석을 다시 실행해 주세요.');
+      }
       if (result?.referenceFallback) externalFiles = [];
-      if (mounted.current) await onApply({ ...session, reference_filename: result?.reference_filename || referenceFile || file,
+      const resolvedTargetSegment = { ...targetSegment, ...comparisonSegment(result, 'target') };
+      const resolvedReferenceSegment = { ...(referenceSelection === 'AUTO' ? {} : referenceSegment), ...comparisonSegment(result, 'reference') };
+      requireSelectorBasis(lmu ? 'lmu' : 'iracing', resolvedTargetSegment, resolvedReferenceSegment);
+      const resolvedSelection = { filename: file, targetLap: result?.target_lap ?? ownChoice.number,
+        targetSegment: resolvedTargetSegment, referenceSegment: resolvedReferenceSegment,
+        targetRange: result?.target_sample_range || ownChoice.range,
+        referenceLap: result?.reference_lap ?? baseChoice.number,
+        referenceRange: result?.reference_sample_range || result?.personalReference?.sample_range || (referenceSelection === 'AUTO' ? null : baseChoice.range),
+        referenceFilename: result?.reference_filename || referenceFile || file, requiresExactTarget: repeatedTarget, requiresExactReference: repeatedReference };
+      await onApply({ ...session, requestIntent, resolvedSelection, target_sample_range: resolvedSelection.targetRange,
+        target_segment: resolvedTargetSegment, reference_segment: resolvedReferenceSegment,
+        reference_sample_range: resolvedSelection.referenceRange, reference_filename: resolvedSelection.referenceFilename,
         reference_selection: result?.referenceFallback ? 'AUTO' : referenceSelection,
         reference_source: !result?.referenceFallback && mode === 'LOCAL' && referenceSource.current === 'LOCAL' ? 'LOCAL' : null,
         referenceFallback: result?.referenceFallback, personalReference: result?.personalReference || personalReference,
         reference_file_name: files.find(f => f.name === referenceFile)?.file_name || session.file_name,
-        reference_laps: baseLapRows }, own, String(result?.reference_lap ?? base), externalFiles, result);
-    } catch (e) { if (mounted.current) setError(e.message); } finally { if (progressId) endProgress(progressId); if (mounted.current) setBusy(false); }
+        reference_laps: baseLapRows }, own, resolvedSelection.referenceRange ? lapChoice({...resolvedReferenceSegment, lap_number: resolvedSelection.referenceLap, sample_range: resolvedSelection.referenceRange}) : String(resolvedSelection.referenceLap ?? ''), externalFiles, result, operation);
+    } catch (e) { if (operation.current() && e.name !== 'AbortError') setError(e.message); }
+    finally {
+      if (progressId) endProgress(progressId);
+      if (operation.current()) setBusy(false);
+      if (applyOperation.current === operation) applyOperation.current = null;
+    }
   }
-  const options = sourceLapChoices(session?.laps || []);
+  const options = (session?.laps || []).map(lap => ({...lap, choiceValue: lapChoice(lap)}));
   const selectableFiles = files.filter(isSelectableRecording);
   const baseLapRows = referenceFile && referenceFile !== file ? referenceLaps : session?.laps || [];
-  const baseOptions = sourceLapChoices(baseLapRows);
+  const baseOptions = baseLapRows.map(lap => ({...lap, choiceValue: lapChoice(lap)}));
   const ownLap = options.find(l => l.choiceValue === own && (measurableLap(l) || l.lap_number === session.defaultTarget));
   const best = options.find(l => isBestLap(l, options));
-  const allowed = lap => !lap.otherSegment && (measurableLap(lap) || lap.lap_number === session.defaultTarget) && (session.kind === 'LIVE_LOCAL' || Boolean(session.comparisons?.[lap.lap_number]));
+  const allowed = lap => (measurableLap(lap) || lap.lap_number === session.defaultTarget) && (session.kind === 'LIVE_LOCAL' || Boolean(session.comparisons?.[lap.lap_number]));
   const label = lap => `${lap.lap_number}랩 · ${lapTime(lap.lap_time_s)} · ${lapStatus(lap)}${lap.otherSegment?' · 같은 번호의 다른 구간':''}${isBestLap(lap, options) ? ' · ★ 베스트' : ''}${lap.invalid_reason ? ` · ${lapReason(lap.invalid_reason)}` : ''}`;
   const lapClass = lap => `${sessionTypeTone(session)}-lap-option${(!allowed(lap) || !lapIsComplete(lap)) ? ' lap-option-faint' : ''}${isBestLap(lap, options) ? ' best-lap-option' : ''}`;
   const loadingLabel = loadingStage === 'references' ? '비교 기준 불러오는 중'
@@ -408,7 +477,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
     <Field><FieldLabel htmlFor="reference-mode">기준 종류</FieldLabel><NativeSelect id="reference-mode" value={mode} onChange={e => { referenceSource.current = e.target.value === 'LOCAL' ? 'LOCAL' : null; setMode(e.target.value); if (e.target.value === 'LOCAL') chooseAutomatic(); }} disabled={importBusy || busy || Boolean(analysisWorkspace?.activeTrial)}><NativeSelectOption value="LOCAL">내 기준 랩</NativeSelectOption>{(collection.phase !== 'SKIPPED_NO_TOKEN' || refs.length > 0) && <NativeSelectOption disabled={lmu || !refs.length} value="GARAGE61">Garage61 · 내려받은 기준</NativeSelectOption>}</NativeSelect></Field>
     {mode === 'LOCAL' && <Field><FieldLabel htmlFor="reference-selection">기준 선택 방식</FieldLabel><NativeSelect id="reference-selection" value={referenceSelection} disabled={importBusy || busy || Boolean(analysisWorkspace?.activeTrial)} onChange={e => { if (e.target.value === 'AUTO') chooseAutomatic(); else setReferenceSelection('MANUAL'); }}><NativeSelectOption value="AUTO">{lmu ? '비슷한 조건의 가장 빠른 랩 · 자동 (가져온 기록 포함)' : '비슷한 조건의 내 베스트 랩 · 자동'}</NativeSelectOption><NativeSelectOption value="MANUAL">파일·랩 직접 선택</NativeSelectOption></NativeSelect>{referenceSelection === 'AUTO' && personalReference && <p role="status">{personalReference.filename ? `자동 기준: ${personalReference.file_name || files.find(f => f.name === personalReference.filename)?.file_name || personalReference.filename} · ${personalReference.lap ?? personalReference.lap_number}랩 · ${lapTime(personalReference.lap_time_s)}${importedLabel(personalReference)}` : referenceReason(personalReference.reason)}{personalReference.filename === file && String(personalReference.lap ?? personalReference.lap_number) === own ? ' · 선택한 내 주행이 베스트 랩입니다.' : ''}</p>}</Field>}
     {mode === 'LOCAL' && <Field><FieldLabel htmlFor="lmu-reference-file">기준 주행 파일 · {lmu ? 'LMU' : 'IBT'}</FieldLabel><NativeSelect ref={referenceSelect} id="lmu-reference-file" value={referenceFile || file} onChange={e => { setImportError(''); setReferenceSelection('MANUAL'); setReferenceFile(e.target.value); }} disabled={importBusy || busy || referenceSelection === 'AUTO' || Boolean(analysisWorkspace?.activeTrial)}>{referenceFile && !files.some(f => f.name === referenceFile) && (referenceFile === file ? selectableSession(session) : !referenceLaps.length || isSelectableRecording(lapCounts(referenceLaps))) && <NativeSelectOption value={referenceFile} title={referenceFile}>{fileChoiceLabel({ name: referenceFile })}</NativeSelectOption>}{selectableFiles.map(f => <NativeSelectOption key={f.name} value={f.name}>{fileChoiceLabel(f)}{f.name === file ? ' · 같은 파일' : ''}{importedLabel(f)}</NativeSelectOption>)}</NativeSelect>{lmu && <Button variant="outline" disabled={importBusy || busy || Boolean(analysisWorkspace?.activeTrial)} onClick={() => openDuckdb('reference')}>기준 DuckDB 파일 열기…</Button>}<p>같은 차량·트랙·레이아웃의 다른 기록도 기준으로 선택할 수 있습니다.</p></Field>}
-    {mode === 'LOCAL' ? <Field><FieldLabel htmlFor="reference-lap">비교 기준</FieldLabel><NativeSelect id="reference-lap" className={isBestLap(baseOptions.find(l => String(l.lap_number) === base), baseOptions) ? 'best-lap-select' : ''} value={base} onChange={e => { setReferenceSelection('MANUAL'); setBase(e.target.value); }} disabled={importBusy || busy || referenceBusy || referenceSelection === 'AUTO' || Boolean(analysisWorkspace?.activeTrial)}>{baseOptions.map((l, index) => <NativeSelectOption key={`${l.lap_number}-${l.status}-${index}`} value={l.choiceValue} disabled={l.otherSegment || !measurableLap(l)} className={!measurableLap(l) ? 'lap-option-faint' : undefined}>{label(l)}</NativeSelectOption>)}</NativeSelect>{referenceBusy && <p role="status">기준 파일의 랩 확인 중…</p>}</Field> : <>
+    {mode === 'LOCAL' ? <Field><FieldLabel htmlFor="reference-lap">비교 기준</FieldLabel><NativeSelect id="reference-lap" className={isBestLap(baseOptions.find(l => l.choiceValue === base), baseOptions) ? 'best-lap-select' : ''} value={base} onChange={e => { setReferenceSelection('MANUAL'); setBase(e.target.value); }} disabled={importBusy || busy || referenceBusy || referenceSelection === 'AUTO' || Boolean(analysisWorkspace?.activeTrial)}>{baseOptions.map((l, index) => <NativeSelectOption key={`${l.lap_number}-${l.status}-${index}`} value={l.choiceValue} disabled={l.otherSegment || !measurableLap(l)} className={!measurableLap(l) ? 'lap-option-faint' : undefined}>{label(l)}</NativeSelectOption>)}</NativeSelect>{referenceBusy && <p role="status">기준 파일의 랩 확인 중…</p>}</Field> : <>
       <Field><FieldLabel htmlFor="reference-files">Garage61 기준 · Ctrl 키로 여러 랩 선택</FieldLabel><select id="reference-files" multiple size={5} value={selected} onChange={e => { const next = [...e.target.selectedOptions].map(o => o.value); setSelected(current => retainPrimary(current, next)); }} disabled={importBusy || busy || Boolean(analysisWorkspace?.activeTrial)}>{refs.map(r => <option key={r.name} value={r.name}>{r.driver_name || '드라이버'} · {lapTime(r.lap_time_s)} · {r.car_name}</option>)}</select><p>선택 {selected.length}개 · 대표 한 랩과 비교하고, 나머지는 구간별 손실을 확인하는 보조 기록으로 사용합니다.</p>{!busy && !error && !referenceNotice && !refs.length && <p>이 차량·트랙과 맞는 내려받은 기준이 없습니다.</p>}</Field>
       <Field><FieldLabel htmlFor="primary-reference">Garage61 대표 기준</FieldLabel><NativeSelect id="primary-reference" value={selected[0] || ''} onChange={e => setSelected(current => selectPrimary(current, e.target.value))} disabled={importBusy || busy || !selected.length || Boolean(analysisWorkspace?.activeTrial)}>
         {!selected.length && <NativeSelectOption value="">비교할 기록을 선택하세요</NativeSelectOption>}
@@ -426,7 +495,7 @@ export default function SourcePicker({ target, reference, external, onApply, ana
     {error && <p role="alert" className="loss">{error}</p>}
     {referenceError && <p role="alert">{referenceError}</p>}
     {referenceNotice && <p role="status">{referenceNotice}</p>}
-    <Button disabled={importBusy || Boolean(importError) || busy || referenceBusy || personalBusy || Boolean(referenceError) || !selectableSession(session) || !own || (mode === 'LOCAL' && !baseOptions.some(l => String(l.lap_number) === base && measurableLap(l))) || (mode === 'GARAGE61' && !selected.length)} onClick={apply}>{busy ? `${loadingLabel}…` : '선택한 랩 비교하기'}</Button>
+    <Button disabled={importBusy || Boolean(importError) || busy || referenceBusy || personalBusy || Boolean(referenceError) || !selectableSession(session) || !own || (mode === 'LOCAL' && !baseOptions.some(l => l.choiceValue === base && measurableLap(l))) || (mode === 'GARAGE61' && !selected.length)} onClick={apply}>{busy ? `${loadingLabel}…` : '선택한 랩 비교하기'}</Button>
     <RecordingUnavailableDialog recording={unavailable} onClose={() => setUnavailable(null)} returnFocusRef={unavailableFocus} />
   </div>;
 }

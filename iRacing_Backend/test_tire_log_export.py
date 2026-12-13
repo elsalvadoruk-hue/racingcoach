@@ -257,25 +257,48 @@ class TireZipTests(unittest.TestCase):
     def test_controller_pipe_records_semantics_failures_and_target_provenance(self):
         from tire_overlay_control import TireOverlayController
         from tire_reader.log_export import tire_data
-        from types import SimpleNamespace
+        from contextlib import ExitStack
+        from test_tire_overlay_control import Child
         s=snapshot(20.)
-        with tempfile.TemporaryDirectory() as temporary:
-            path=Path(temporary)/'tires.json'
-            c=TireOverlayController(path,run_link=lambda _: 'test-driving-run')
-            c._targets().save(s.car,{'pressure_low_bar':1.6,'pressure_high_bar':1.8})
-            messages=[dict(type='state',status='reading',visible=False,tire_snapshot=s.to_dict()),
-                      dict(type='state',status='not_found',visible=True,tire_snapshot=replace(s,t=21.,
-                        wheels={w:replace(v,pressure_kpa=None,temp_c=None,pressure_state=None,temp_state=None) for w,v in s.wheels.items()}).to_dict())]
-            child=SimpleNamespace(stdout=[json.dumps(m) for m in messages])
-            c.process=child;c.voice_enabled=True
-            c._read(child)
-            self.assertTrue(c.history.flush())
-            extra=tire_data(path.with_name('tires-history.sqlite3'))({'game':'iracing','run_id':'test-driving-run'})
-            import lzma
-            doc=json.loads(lzma.decompress(extra.files['tires.json.xz']))
-            self.assertEqual(len(doc['observations']),1)
-            self.assertEqual(doc['diagnostics'][0]['data']['color_states']['FL']['pressure'],'high')
-            self.assertEqual(doc['diagnostics'][0]['data']['configured_targets']['pressure_high_bar'],1.8)
-            self.assertEqual(doc['diagnostics'][1]['data']['reader_status'],'not_found')
-            self.assertFalse(doc['diagnostics'][1]['data']['source_ok']['FL']['pressure'])
-            c.process=None;c.close()
+        directory = tempfile.TemporaryDirectory()
+        temporary = self.enterContext(directory)
+        cleanup = self.enterContext(ExitStack())
+        path=Path(temporary)/'tires.json'
+        read_finished = False
+        c=TireOverlayController(path,run_link=lambda _: 'test-driving-run')
+
+        def close_controller():
+            writer = c.history
+            thread = writer.thread if writer is not None else None
+            state = c.close()
+            if c.cleanup_errors or state['shutdown_debt'] or c.process is not None or c.history is not None:
+                raise RuntimeError('Tire controller did not finish cleanup')
+            if read_finished and (thread is None or thread.ident is None):
+                raise RuntimeError('Tire history writer never started')
+            if writer is not None and (writer.thread is not thread or not writer.stop.is_set()
+                                       or (thread is not None and thread.is_alive())
+                                       or writer.error or writer.dropped or not writer.queue.empty()):
+                raise RuntimeError('Tire history writer did not finish cleanly')
+
+        cleanup.callback(close_controller)
+        c._targets().save(s.car,{'pressure_low_bar':1.6,'pressure_high_bar':1.8})
+        messages=[dict(type='state',status='reading',visible=False,tire_snapshot=s.to_dict()),
+                  dict(type='state',status='not_found',visible=True,tire_snapshot=replace(s,t=21.,
+                    wheels={w:replace(v,pressure_kpa=None,temp_c=None,pressure_state=None,temp_state=None) for w,v in s.wheels.items()}).to_dict())]
+        child=Child()
+        child.stdout.queue.get_nowait()  # No startup packet in this finite state stream.
+        for message in messages:
+            child.stdout.queue.put(message)
+        child.stdout.queue.put(None)  # EOF. The controller owns stdin close and child exit.
+        c.process=child;c.voice_enabled=True
+        c._read(child)
+        read_finished = True
+        self.assertTrue(c.history.flush())
+        extra=tire_data(path.with_name('tires-history.sqlite3'))({'game':'iracing','run_id':'test-driving-run'})
+        import lzma
+        doc=json.loads(lzma.decompress(extra.files['tires.json.xz']))
+        self.assertEqual(len(doc['observations']),1)
+        self.assertEqual(doc['diagnostics'][0]['data']['color_states']['FL']['pressure'],'high')
+        self.assertEqual(doc['diagnostics'][0]['data']['configured_targets']['pressure_high_bar'],1.8)
+        self.assertEqual(doc['diagnostics'][1]['data']['reader_status'],'not_found')
+        self.assertFalse(doc['diagnostics'][1]['data']['source_ok']['FL']['pressure'])

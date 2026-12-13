@@ -1,5 +1,6 @@
 """Small, independently testable helpers for file discovery and partial coaching."""
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -8,11 +9,75 @@ from pathlib import Path
 import numpy as np
 
 
+OBSERVATION_CONTRACT_VERSION = 'units-validity-support-segment-v1'
+
+
+def canonical_source(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def observation_support(required_channels, sample_count, total_count, *, window=None,
+                        source_units=None, source_stage=None, reason=None, minimum_coverage=1.0):
+    """Describe observed support independently of a metric's value (including zero)."""
+    coverage = sample_count / total_count if total_count else 0.0
+    available = sample_count > 0 and coverage >= minimum_coverage and reason is None
+    return {'observation_contract_version': OBSERVATION_CONTRACT_VERSION,
+            'status': 'AVAILABLE' if available else 'UNAVAILABLE',
+            'required_channels': list(required_channels), 'source_units': source_units or {},
+            'source_stage': source_stage or 'UNKNOWN', 'sample_count': int(sample_count),
+            'total_count': int(total_count), 'coverage': float(coverage),
+            'window': window, 'reason': None if available else reason or 'INSUFFICIENT_OBSERVED_SUPPORT'}
+
+
+def channel_provenance(telemetry, names):
+    units, stages = {}, {}
+    native = (getattr(telemetry, 'metadata', {}) or {}).get('lmu_channel_support', {})
+    for name in names:
+        header = getattr(telemetry, 'variables', {}).get(name)
+        units[name] = getattr(header, 'unit', None) or 'UNKNOWN'
+        stages[name] = 'GAME_PROCESSED' if name in ('Brake','Throttle') else 'UNFILTERED' if name in ('BrakeRaw','ThrottleRaw') else 'SDK_CHANNEL'
+        for raw, support in native.items():
+            if name in support.get('output_channels', []) or raw == name:
+                units[name] = support.get('source_unit') or 'UNKNOWN'
+                stages[name] = support.get('input_stage') or support.get('sampling') or 'UNKNOWN'
+                break
+    return {'source_units': units, 'source_stage': stages}
+
+
+def legacy_observation_view(value):
+    """A nonmutating current view; never promote saved numbers to new measurements."""
+    if isinstance(value, list):
+        return [legacy_observation_view(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: legacy_observation_view(item) for key, item in value.items()}
+    phases = result.get('phases')
+    if isinstance(phases, dict) and phases.get('observation_contract_version') != OBSERVATION_CONTRACT_VERSION:
+        for key in ('approach', 'braking', 'rotation', 'drive', 'straight_after'):
+            phases[key] = None
+        phases.update(unexplained_s=None, unexplained_reason='LEGACY_UNVERIFIED', support_status='LEGACY_UNVERIFIED')
+        result['first_deviation'] = None
+    if result.get('issue_type') == 'DATA_GAP' or result.get('measurement_usable') is False:
+        if isinstance(result.get('phases'), dict):
+            for key in ('approach', 'braking', 'rotation', 'drive', 'straight_after'):
+                result['phases'][key] = None
+            result['phases'].update(unexplained_s=None, unexplained_reason='DATA_GAP')
+        result['first_deviation'] = None
+    if 'brake_events' in result or 'steering_work_deg' in result or 'brake_events_median' in result:
+        if result.get('observation_contract_version') != OBSERVATION_CONTRACT_VERSION:
+            for key in ('brake_events', 'brake_energy_proxy', 'full_throttle_ratio', 'steering_work_deg',
+                        'abs_duty_while_braking_pct', 'brake_events_median', 'steering_work_deg_median'):
+                if key in result:
+                    result[key] = None
+            result['support_status'] = 'LEGACY_UNVERIFIED'
+    return result
+
+
 class FileMetadataIndex:
     """Signature-keyed metadata, separate from personal learning records."""
 
     VERSION = 6  # Recheck iRacing metadata decoded before the 2027 S1 UTF-8 change.
-    LMU_VERSION = 6  # Native GPS validation now preserves only the verified continuous prefix.
+    LMU_VERSION = 7  # Declared units and independently observed pit/track validity.
 
     def __init__(self, path):
         self.path = Path(path)
@@ -47,10 +112,10 @@ class FileMetadataIndex:
 class JsonCache:
     """Results worked out from a file, kept on disk so that starting the app again does not redo them.
 
-    Keyed by the file's name, size and modification time, so a changed file is worked out again.
+    Keyed by canonical full source, signature and semantic/parser context.
     It holds derived values only: deleting it costs one slow first look, nothing else.
     """
-    VERSION = 1
+    VERSION = 2
 
     def __init__(self, path, limit=4000):
         self.path = Path(path)
@@ -61,12 +126,17 @@ class JsonCache:
     @staticmethod
     def key(path, *extra):
         stat = Path(path).stat()
-        return "|".join([Path(path).name, str(stat.st_size), str(stat.st_mtime_ns), *map(str, extra)])
+        return json.dumps([canonical_source(path), stat.st_size, stat.st_mtime_ns,
+                           OBSERVATION_CONTRACT_VERSION, *extra], ensure_ascii=False, default=str)
 
     def _load(self):
         if self.entries is None:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get('version') == 1:
+                    # Preserve the old file; a successor uses its own disk namespace.
+                    self.path = self.path.with_name(self.path.stem + '.v2' + self.path.suffix)
+                    data = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
                 valid = isinstance(data, dict) and data.get("version") == self.VERSION and isinstance(data.get("entries"), dict)
                 self.entries = data["entries"] if valid else {}
             except (OSError, ValueError):
@@ -186,6 +256,60 @@ class CornerDefinitionStore:
             self._save()
 
 
+def _native_clean_interval_support(metadata):
+    """Validate exact native pit classifications once, without changing evidence."""
+    support = metadata.get('lmu_pit_interval_support')
+    if not isinstance(support, dict):
+        return None
+    if (type(support.get('schema_version')) is not int or support['schema_version'] != 1
+            or support.get('policy') != 'NATIVE_HELD_INTERVALS_V1'
+            or support.get('source_name') != 'In Pits' or support.get('time_unit') != 's'
+            or support.get('interval_semantics') != '[start,end)'):
+        return None
+
+    def bounds(value):
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return None
+        if any(type(item) not in (int, float) for item in value):
+            return None
+        try:
+            a, b = map(float, value)
+        except (OverflowError, ValueError):
+            return None
+        return (a, b) if np.isfinite(a) and np.isfinite(b) and a < b else None
+
+    coverage = bounds(support.get('coverage_s'))
+    if coverage is None:
+        return None
+    classifications = []
+    for field in ('unknown_intervals_s', 'pit_intervals_s'):
+        raw = support.get(field)
+        if not isinstance(raw, (list, tuple)):
+            return None
+        intervals = []
+        for value in raw:
+            pair = bounds(value)
+            if (pair is None or pair[0] < coverage[0] or pair[1] > coverage[1]
+                    or (intervals and pair[0] < intervals[-1][1])):
+                return None
+            intervals.append(pair)
+        classifications.append(intervals)
+    # Merge the two sorted classes in linear time; overlapping classes contradict.
+    unknown, pit = classifications
+    merged, i, j = [], 0, 0
+    while i < len(unknown) or j < len(pit):
+        if j == len(pit) or (i < len(unknown) and unknown[i][0] <= pit[j][0]):
+            pair = unknown[i]
+            i += 1
+        else:
+            pair = pit[j]
+            j += 1
+        if merged and pair[0] < merged[-1][1]:
+            return None
+        merged.append(pair)
+    return coverage, merged
+
+
 def clean_segment_context(telemetry):
     """Retain measured safe windows without promoting an invalid lap to VALID.
 
@@ -197,6 +321,23 @@ def clean_segment_context(telemetry):
     empty = {"status": "UNAVAILABLE", "segments": [], "lap_windows": {}, "coaching_ready": False, "official_laps_added": 0}
     if not required.issubset(channels):
         return {**empty, "reason": "안전한 정상 구간을 확인할 채널이 부족합니다."}
+    metadata = getattr(telemetry, "metadata", {}) or {}
+    native_safe = None
+    if str(metadata.get('game') or '').lower() == 'lmu':
+        native = _native_clean_interval_support(metadata)
+        if native is None:
+            return {**empty, "reason_code": "LMU_NATIVE_PIT_INTERVAL_SUPPORT_UNAVAILABLE",
+                    "reason": "LMU 원천 피트 구간의 관측 범위를 확인할 수 없습니다."}
+        coverage, intervals = native
+        source_time = np.asarray(channels['SessionTime'], dtype=float)
+        native_safe = np.isfinite(source_time) & (source_time >= coverage[0]) & (source_time < coverage[1])
+        if intervals:
+            # Exact half-open exclusions, buffered once. Sorted ends increase even
+            # when expanded intervals overlap, so the latest start has the last end.
+            starts = np.asarray([a - 1.5 for a, b in intervals])
+            ends = np.asarray([b + 1.5 for a, b in intervals])
+            covering = np.searchsorted(starts, source_time, side='right') - 1
+            native_safe &= (covering < 0) | (source_time >= ends[np.maximum(covering, 0)])
     track_length = float((getattr(telemetry, "metadata", {}) or {}).get("track_length_m") or 1000)
     windows, segments = {}, []
     for lap in telemetry.laps:
@@ -237,6 +378,9 @@ def clean_segment_context(telemetry):
             np.add.at(changes, left, 1)
             np.add.at(changes, right, -1)
             safe &= np.cumsum(changes[:-1]) == 0
+        # Apply native support after point-incident padding; never pad this mask again.
+        if native_safe is not None:
+            safe &= native_safe[start:stop]
         edges = np.diff(np.r_[False, safe, False].astype(int))
         for left, right in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
             last = right - 1

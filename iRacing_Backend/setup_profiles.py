@@ -1,5 +1,6 @@
 """Normalize observed Garage names without inventing absent controls or ranges."""
 import re
+from setup_units import setup_observation
 
 
 ALIASES = {
@@ -36,9 +37,12 @@ def supplement_setup_summary(tree, summary, parse_number):
             continue
         for name in names:
             raw = leaves.get(name)
-            number = parse_number(raw)
+            observation = setup_observation(setting, raw)
+            number = observation['value']
             if number is not None:
                 summary[setting] = number
+                summary.setdefault('unit_observations', {}).setdefault(setting, []).append(
+                    {**observation, 'source_path': name})
                 break
     return summary
 

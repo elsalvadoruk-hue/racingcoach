@@ -5,7 +5,8 @@ Runtime service bindings keep existing integrations and patched stores consisten
 """
 from __future__ import annotations
 from application_runtime import (DEFAULT_CORS_ORIGINS, telemetry_file_busy_response,
-    new_analysis_state, analysis_state_summary, managed_lifespan, create_application)
+    new_analysis_state, analysis_state_summary, managed_lifespan, create_application,
+    OwnedCleanup, stop_owned_thread_service, shutdown_background)
 from analysis_routes import AnalysisRoutesServices, register_routes as register_analysis_routes
 from reference_routes import ReferenceRoutesServices, register_routes as register_reference_routes
 from settings_routes import SettingsRoutesServices, register_routes as register_settings_routes
@@ -32,6 +33,8 @@ from analysis_vehicle import VehicleAnalysis
 from analysis_corners import CornerAnalysis
 from handling import HandlingHistory
 from analysis_laps import LapAnalysis
+from analysis_lap_identity import lap_key, resolve_lap, source_lap_key
+from analysis_support import OBSERVATION_CONTRACT_VERSION
 from racing_geometry import gps_path
 from closed_loop_coach import (
     COACH_ROOT_CAUSE_META,
@@ -116,7 +119,7 @@ from telemetry_repository import (
     TelemetryRepository as _TelemetryRepository,
     ExternalReferenceRepository as _ExternalReferenceRepository,
 )
-from garage61_reader import Garage61ReferenceReader as _Garage61ReferenceReader
+from garage61_reader import Garage61ReferenceReader as _Garage61ReferenceReader, RegisteredGarage61Provider
 from lmu_telemetry import LmuTelemetryFormatError,LmuTelemetryUnavailable
 from ibt_reader import (
     IBTFormatError,
@@ -304,7 +307,7 @@ try:
     MEMORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 except OSError as exc:
     logger.warning("Could not create the data folder: %s", exc)
-APP_VERSION = "2.7.3"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
+APP_VERSION = "2.8.0"   # the first version made to be shared was 1.0.0 (2026-10-12); earlier numbers were internal
 
 
 def _configured_external_reference_dir() -> Path:
@@ -571,12 +574,12 @@ _REFERENCE_VALIDATION_DISK = JsonCache(MEMORY_DB_PATH.parent / "garage61-validat
 
 
 def external_reference_validation(path: Path) -> dict[str, Any]:
-    signature = file_signature(path)
+    signature = (OBSERVATION_CONTRACT_VERSION,'garage61-validation-v2',*file_signature(path))
     with _REFERENCE_VALIDATION_LOCK:
         if signature in _REFERENCE_VALIDATION_CACHE:
             _REFERENCE_VALIDATION_CACHE.move_to_end(signature)
             return dict(_REFERENCE_VALIDATION_CACHE[signature])
-    disk_key = JsonCache.key(path)
+    disk_key = JsonCache.key(path,'garage61-validation-v2')
     result = _REFERENCE_VALIDATION_DISK.get(disk_key)
     if result is None:
         try:
@@ -1138,10 +1141,13 @@ def cached_file_visibility(path: Path) -> Optional[dict[str, Any]]:
     signature = file_signature(path)
     with _FILE_VISIBILITY_LOCK:
         cached = _FILE_VISIBILITY_CACHE.get(signature)
-    if cached is not None:
+    if cached is not None and (path.suffix.casefold() != '.duckdb' or cached.get('parser_support_version') == 'native-pit-intervals-v1'):
         return _lmu_model_car(dict(cached))
     try:
-        return _lmu_model_car(_FILE_METADATA_INDEX.get(signature))
+        cached = _FILE_METADATA_INDEX.get(signature)
+        if path.suffix.casefold() == '.duckdb' and cached is not None and cached.get('parser_support_version') != 'native-pit-intervals-v1':
+            return None
+        return _lmu_model_car(cached)
     except (OSError, sqlite3.Error, ValueError):
         return None
 
@@ -1153,6 +1159,10 @@ def quick_file_visibility(path: Path, *, cache: bool = True) -> dict[str, Any]:
         cached = cached_file_visibility(path) if cache else None
         if cached is not None:
             return cached
+        if path.suffix.casefold() == '.duckdb':
+            return {'eligible':None,'analyzable':None,'comparison_ready':None,'metadata_pending':True,
+                    'status':'PENDING','reason':'파일을 선택하면 현재 기록 형식으로 다시 확인합니다.',
+                    'detected_laps':None,'complete_laps':None,'valid_laps':None,'error':None}
         reader = IBTReader(path)
         with path.open("rb") as handle:
             header = handle.read(reader.HEADER_SIZE)
@@ -1191,6 +1201,7 @@ def quick_file_visibility(path: Path, *, cache: bool = True) -> dict[str, Any]:
 def telemetry_file_visibility(path: Path, telemetry: Optional[ParsedTelemetry] = None) -> dict[str, Any]:
     """Return availability and the reason comparison may be limited."""
 
+    signature = None
     try:
         signature = file_signature(path)
         cached = cached_file_visibility(path)
@@ -1200,9 +1211,10 @@ def telemetry_file_visibility(path: Path, telemetry: Optional[ParsedTelemetry] =
         metadata = telemetry.metadata or {}
         detected_laps = len(telemetry.laps)
         complete_laps = sum(1 for lap in telemetry.laps if lap.complete)
-        valid_laps = sum(1 for lap in telemetry.laps if lap.valid)
+        valid_laps = sum(1 for lap in telemetry.laps if lap.valid and lap.complete)
         clean = clean_segment_context(telemetry) if not valid_laps else {"coaching_ready": False, "segments": []}
         payload = {
+            'parser_support_version': 'native-pit-intervals-v1',
             "eligible": valid_laps >= 1,
             "analyzable": valid_laps >= 1 or clean["coaching_ready"],
             "coaching_ready": valid_laps >= 1 or clean["coaching_ready"],
@@ -1235,7 +1247,7 @@ def telemetry_file_visibility(path: Path, telemetry: Optional[ParsedTelemetry] =
         }
         if not valid_laps and clean["coaching_ready"]:
             payload["reason"] = clean["reason"]
-    except PermissionError:
+    except (PermissionError, TelemetryFileBusy):
         return waiting_file_visibility()
     except Exception as exc:
         payload = {
@@ -1258,6 +1270,11 @@ def telemetry_file_visibility(path: Path, telemetry: Optional[ParsedTelemetry] =
             "error": str(exc),
         }
         logger.info("IBT visibility check skipped %s: %s", path.name, exc)
+
+    if signature is None:
+        # No cache/index row can be owned by an input whose first stat failed.
+        return {**payload, 'status': 'UNAVAILABLE', 'retryable': True,
+                'reason': '주행 파일을 지금 읽을 수 없습니다. 목록을 새로 불러오세요.'}
 
     with _FILE_VISIBILITY_LOCK:
         _FILE_VISIBILITY_CACHE[signature] = dict(payload)
@@ -1340,7 +1357,7 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         self.channels = telemetry.channels
         self.track_length_m = telemetry.metadata.get("track_length_m") or 1000.0
         self.grid_points = min(25000, max(500, grid_points, int(math.ceil(self.track_length_m / 2.0)) + 1))
-        self.valid_laps = [lap for lap in telemetry.laps if lap.valid and lap.lap_time_s]
+        self.valid_laps = [lap for lap in telemetry.laps if lap.valid and lap.complete and lap.lap_time_s]
         # A parsed file is immutable, so lap grids and per-corner metrics are kept
         # with it and reused by every request for that file. _grid_ids maps
         # id(grid) -> (grid, key); only those exact grid objects are memoized.
@@ -1351,13 +1368,15 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         from slip_auxiliary import VERSION as AUXILIARY_VERSION
         from slip_curves import VERSION as CURVE_VERSION
         from coaching_evidence import VERSION as EVIDENCE_VERSION
-        cache = shared.setdefault(('recorded_segment_v2', 'slip_kinematic_v1', AUXILIARY_VERSION, CURVE_VERSION, EVIDENCE_VERSION, self.grid_points), {"grids": {}, "metrics": {}, "ids": {}})
+        parser_support = (OBSERVATION_CONTRACT_VERSION, 'native-pit-intervals-v1',
+                          telemetry.metadata.get('game'), (telemetry.metadata.get('source_provenance') or {}).get('parser'))
+        cache = shared.setdefault((parser_support, 'recorded_segment_v2', 'slip_kinematic_v1', AUXILIARY_VERSION, CURVE_VERSION, EVIDENCE_VERSION, self.grid_points), {"grids": {}, "metrics": {}, "ids": {}})
         self._grid_cache: dict[tuple, dict[str, np.ndarray[Any, Any]]] = cache["grids"]
         self._metric_cache: dict[tuple[Any, ...], dict[str, Any]] = cache["metrics"]
         self._grid_ids: dict[int, tuple[Any, tuple[Any, ...]]] = cache["ids"]
-        self._raw_lap_cache = shared.setdefault(('raw_lap_segments_v3',EVIDENCE_VERSION), {})
-        self._handling_cache = shared.setdefault('handling_segments_v2', {})
-        self._slip_trace_cache = shared.setdefault('slip_native_segments_v2', {})
+        self._raw_lap_cache = shared.setdefault((parser_support,'raw_lap_segments_v3',EVIDENCE_VERSION), {})
+        self._handling_cache = shared.setdefault((parser_support,'handling_segments_v2'), {})
+        self._slip_trace_cache = shared.setdefault((parser_support,'slip_native_segments_v2'), {})
         self._slip_reference_cache = cache.setdefault('slip_reference_v1', {})
 
 
@@ -1377,7 +1396,19 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         policy = session_policy(request.session_mode)
         data_quality = self._data_quality(request.session_mode)
         analysis_progress.stage('laps', laps=len(self.valid_laps))
-        target, reference, lap_selection = self._select_laps(request.target_lap, request.reference_lap)
+        try:
+            target, reference, lap_selection = self._select_laps(request.target_lap, request.reference_lap,
+                request.target_sample_range, request.reference_sample_range)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if target is None and request.target_sample_range is not None:
+            raise HTTPException(status_code=422, detail='선택한 대상 랩 구간에는 분석할 수 있는 관측이 없습니다.')
+        if request.reference_sample_range is not None:
+            try:
+                reference = resolve_lap(self.valid_laps, request.reference_lap, request.reference_sample_range)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            lap_selection.update(reference_lap=reference.lap_number, reference_mode='MANUAL', reference_reason='USER_SELECTED')
         lap_selection={**lap_selection,
                        'target_sample_range':[target.start_idx,target.end_idx] if target else None,
                        'reference_sample_range':[reference.start_idx,reference.end_idx] if reference else None}
@@ -1480,6 +1511,8 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         result: dict[str, Any] = {
             "status": "success",
             "analysis_version": APP_VERSION,
+            "observation_contract_version": OBSERVATION_CONTRACT_VERSION,
+            "source_provenance": dict(self.telemetry.metadata.get('source_provenance') or {}),
             "file": {
                 "name": self.telemetry.path.name,
                 "size_bytes": self.telemetry.path.stat().st_size,
@@ -1488,7 +1521,7 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
                 "records": self.telemetry.record_count,
                 "duration_s": round_or_none(self.telemetry.record_count / self.telemetry.tick_rate, 1),
             },
-            "session": self._session_summary(),
+            "session": {**self._session_summary(), 'game': self.telemetry.metadata.get('game')},
             "session_policy": {
                 "session_mode": request.session_mode.value,
                 **policy,
@@ -1613,7 +1646,9 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
         }
 
         compact_analysis = {
-            "game": self.telemetry.metadata.get("game") or "iracing",
+            "game": self.telemetry.metadata.get("game"),
+            "observation_contract_version": OBSERVATION_CONTRACT_VERSION,
+            "source_provenance": dict(self.telemetry.metadata.get('source_provenance') or {}),
             "file": result.get("file"),
             "session": session,
             "session_policy": result.get("session_policy"),
@@ -1673,6 +1708,8 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
 
         file_stat = self.telemetry.path.stat()
         return {
+            "observation_contract_version": OBSERVATION_CONTRACT_VERSION,
+            "source_provenance": dict(self.telemetry.metadata.get('source_provenance') or {}),
             "session": {
                 "session_id": session_id,
                 "file_hash": file_hash,
@@ -1683,6 +1720,8 @@ class TelemetryAnalyzer(ExternalAnalysis, SetupAnalysis, VehicleAnalysis, Corner
                 "recorded_at": file_stat.st_mtime,
                 "analyzed_at": time.time(),
                 "analysis_version": str(result.get("analysis_version") or APP_VERSION),
+                "observation_contract_version": OBSERVATION_CONTRACT_VERSION,
+                "source_provenance": dict(self.telemetry.metadata.get('source_provenance') or {}),
                 "session_mode": request.session_mode.value,
                 "pit_rule": request.pit_rule.value,
                 "car_name": session.get("car_name"),
@@ -2240,7 +2279,21 @@ def comparison_detail_payload(telemetry: ParsedTelemetry, payload: ComparisonDet
     if payload.reference_mode == "SINGLE" and len(payload.external_reference_files) != 1:
         raise HTTPException(status_code=422, detail="SINGLE 비교에는 기준 CSV 한 개를 선택하세요.")
     analyzer = TelemetryAnalyzer(telemetry)
-    target, local_reference, _ = analyzer._select_laps(payload.target_lap, payload.reference_lap)
+    if payload.reference_mode == 'LOCAL' and payload.reference_filename and not suppress_local_reference:
+        reference_path = resolve_telemetry_file(payload.reference_filename)
+        if reference_path is None:
+            raise HTTPException(status_code=422, detail='선택한 기준 주행 파일을 찾을 수 없습니다.')
+        if reference_telemetry is None and reference_path.resolve() != telemetry.path.resolve():
+            reference_telemetry = repository.load(reference_path)
+        elif reference_telemetry is not None and reference_path.resolve() != reference_telemetry.path.resolve():
+            raise HTTPException(status_code=422, detail='선택한 기준 파일의 출처가 일치하지 않습니다.')
+    separate = reference_telemetry is not None and reference_telemetry.path.resolve() != telemetry.path.resolve()
+    try:
+        target, local_reference, _ = analyzer._select_laps(payload.target_lap,
+            None if separate else payload.reference_lap, payload.target_sample_range,
+            None if separate else payload.reference_sample_range)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if target is None:
         raise HTTPException(status_code=422, detail="비교할 유효 대상 랩이 없습니다.")
     target_grid = analyzer._coaching_grid(target) if not target.valid else analyzer._lap_grid(target)
@@ -2248,12 +2301,22 @@ def comparison_detail_payload(telemetry: ParsedTelemetry, payload: ComparisonDet
     if payload.reference_mode == 'LOCAL' and reference_telemetry is not None:
         from workspace_personal_reference import validate_personal_reference
         reference_analyzer = TelemetryAnalyzer(reference_telemetry)
-        local_reference = next((lap for lap in reference_telemetry.laps
-                                if lap.lap_number == payload.reference_lap and lap.valid and lap.complete), None)
+        try:
+            local_reference = resolve_lap([lap for lap in reference_telemetry.laps if lap.valid and lap.complete],
+                                          payload.reference_lap, payload.reference_sample_range)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         validate_personal_reference(telemetry, target, reference_telemetry, local_reference)
         reference_grid = _on_distance_axis(reference_analyzer._lap_grid(local_reference), target_grid['distance_pct'])
-    elif payload.reference_mode == 'LOCAL' and payload.reference_lap == target.lap_number and target.valid:
-        local_reference, reference_grid = target, target_grid
+    elif payload.reference_mode == 'LOCAL' and payload.reference_lap is not None and target.valid:
+        try:
+            explicit = resolve_lap([lap for lap in telemetry.laps if lap.valid and lap.complete],
+                                   payload.reference_lap, payload.reference_sample_range)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if explicit is not None:
+            local_reference = explicit
+            reference_grid = target_grid if lap_key(explicit) == lap_key(target) else analyzer._lap_grid(explicit)
     if suppress_local_reference and payload.reference_mode == 'LOCAL':
         local_reference, reference_grid = None, None
     distributions = {}
@@ -2314,6 +2377,8 @@ def comparison_detail_payload(telemetry: ParsedTelemetry, payload: ComparisonDet
                       **({'slip_sources': {'target': target_grid.get('_slip'), 'reference': reference_grid.get('_slip') if reference_grid is not None else None}}
                          if '_slip' in target_grid or (reference_grid is not None and '_slip' in reference_grid) else {}),
                       "start_pct": payload.start_pct, "end_pct": payload.end_pct,
+                      "target_sample_range": [target.start_idx,target.end_idx],
+                      "reference_sample_range": [local_reference.start_idx,local_reference.end_idx] if reference_grid is not None and payload.reference_mode == 'LOCAL' else None,
                       "target_lap": target.lap_number, "reference_lap": local_reference.lap_number if reference_grid is not None and payload.reference_mode == "LOCAL" else None})
 
 
@@ -2382,8 +2447,11 @@ def lap_overlay_payload(telemetry: ParsedTelemetry, payload: LapOverlayRequest) 
     if payload.end_pct <= payload.start_pct:
         raise HTTPException(status_code=422, detail="end_pct는 start_pct보다 커야 합니다.")
     analyzer = TelemetryAnalyzer(telemetry)
-    by_number = {lap.lap_number: lap for lap in telemetry.laps if lap.lap_time_s}
-    own = [by_number[number] for number in dict.fromkeys(payload.laps) if number in by_number]
+    try:
+        own = [lap for number in dict.fromkeys(payload.laps)
+               if (lap := resolve_lap([item for item in telemetry.laps if item.lap_time_s], number)) is not None]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not own and not payload.extra:
         raise HTTPException(status_code=422, detail="겹쳐 볼 수 있는 완주 랩이 없습니다.")
     # Own laps keep their number as the key, so the screen's lap chips stay as they were.
@@ -2403,11 +2471,17 @@ def lap_overlay_payload(telemetry: ParsedTelemetry, payload: LapOverlayRequest) 
             if not _same_track(other.metadata, telemetry.metadata):
                 skipped.append({"key": key, "reason": "같은 트랙·레이아웃의 주행 파일이 아닙니다."})
                 continue
-            lap = next((item for item in other.laps if item.lap_number == extra.lap and item.lap_time_s), None)
+            try:
+                lap = resolve_lap([item for item in other.laps if item.lap_time_s], extra.lap, extra.sample_range)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
             if lap is None:
                 skipped.append({"key": key, "reason": f"그 파일에 완주한 랩 {extra.lap}이 없습니다."})
                 continue
-            entries.append({"key": f"ibt:{path.name}#{lap.lap_number}", "lap": lap.lap_number, "source": "IBT", "file": path.name,
+            entry_key = f'ibt:{path.name}#{lap.lap_number}'
+            if extra.sample_range is not None: entry_key += f'@{lap.start_idx}:{lap.end_idx}'
+            entries.append({"key": entry_key, "lap": lap.lap_number, "source": "IBT", "file": path.name,
+                            "sample_range": [lap.start_idx,lap.end_idx],
                             "label": f"{_file_label(path)} · 랩 {lap.lap_number}", "lap_time_s": lap.lap_time_s,
                             "valid": bool(lap.valid), "grid": TelemetryAnalyzer(other)._lap_grid(lap),
                             "car_name": other.metadata.get("car_name")})
@@ -3674,7 +3748,10 @@ live_telemetry.race_ibt_costs = IbtCornerCosts(app_settings.data_dir() / 'race-i
 # Pit facts learned from driven stops live beside the database (seeded by scripts/learn_pit_history.py).
 live_telemetry.pit_knowledge = PitKnowledge(os.getenv("IRACING_PIT_KNOWLEDGE_PATH") or MEMORY_DB_PATH.parent / "pit-knowledge.json")
 live_telemetry.race_history = RaceHistory(os.getenv("IRACING_RACE_HISTORY_PATH") or MEMORY_DB_PATH.parent / "race-history.json")
-live_telemetry.timing_log = TimingLog(os.getenv("IRACING_TIMING_LOG_DIR") or MEMORY_DB_PATH.parent / "timing-logs", background=True)
+live_telemetry.timing_log = TimingLog(os.getenv("IRACING_TIMING_LOG_DIR") or MEMORY_DB_PATH.parent / "timing-logs", background=False)
+# Import/composition is inert. Live.start resumes this writer only after its
+# cleanup is registered, including every partial startup failure boundary.
+live_telemetry.timing_log.background = True
 live_telemetry.traffic_log = TrafficLog(os.getenv("IRACING_TRAFFIC_LOG_DIR") or MEMORY_DB_PATH.parent / "traffic-logs")
 # One driving focus at a time, checked on the next run of the same car/track/layout (practice.py).
 practice_store = PracticeStore(os.getenv("IRACING_PRACTICE_PATH") or MEMORY_DB_PATH.parent / "practice-tasks.json")
@@ -3748,9 +3825,10 @@ def live_corner_definitions(identity: dict[str, Any]) -> Optional[list[dict[str,
 live_telemetry.corners.lookup = live_corner_definitions
 
 
-def warm_external_references() -> None:
+def warm_external_references(cancel=None) -> None:
     try:
         for path in _external_reference_paths():
+            if cancel is not None and cancel.is_set(): return
             external_reference_validation(path)
     except Exception:
         logger.exception("Checking the Garage61 reference laps in the background failed")
@@ -3769,9 +3847,10 @@ def corner_names_payload(telemetry: ParsedTelemetry) -> dict[str, Any]:
     grid = analyzer._lap_grid(min(analyzer.valid_laps, key=lambda lap: lap.lap_time_s or math.inf))
     definitions = analyzer._detect_corners(grid)
     cache = vars(telemetry).setdefault("_analysis_cache", {})
-    if "corner_suggestion" not in cache:
+    suggestion_key = (OBSERVATION_CONTRACT_VERSION,'corner-suggestion-v2',CornerDefinitionStore.VERSION)
+    if suggestion_key not in cache:
         # Fitting the lap onto the official map took up to 5 s on a long track; kept on disk per file.
-        disk_key = JsonCache.key(telemetry.path, track_id, CornerDefinitionStore.VERSION) if telemetry.path.is_file() else None
+        disk_key = JsonCache.key(telemetry.path,'corner-suggestion-v2',track_id,CornerDefinitionStore.VERSION) if telemetry.path.is_file() else None
         kept = _CORNER_SUGGESTION_DISK.get(disk_key) if disk_key else None
         if kept is None:
             # LMU recordings fit their path to the matching iRacing map (lmu_ibt.official_track_id).
@@ -3780,8 +3859,8 @@ def corner_names_payload(telemetry: ParsedTelemetry) -> dict[str, Any]:
                     if track_id and "Lat" in grid and "Lon" in grid else {"status": "NO_GPS", "corners": {}})
             if disk_key:
                 _CORNER_SUGGESTION_DISK.put(disk_key, kept)
-        cache["corner_suggestion"] = kept
-    suggestion = cache["corner_suggestion"]
+        cache[suggestion_key] = kept
+    suggestion = cache[suggestion_key]
     saved = _CORNER_DEFINITION_STORE.names_for(definitions, track_id, config)
     corners = []
     for order, definition in enumerate(definitions, start=1):
@@ -3868,6 +3947,7 @@ tire_overlay_controller = TireOverlays(audio=TireVoiceAudio(voice_coach.fixed_au
                                           if not _DATABASE_GIVEN or os.getenv('LMU_TELEMETRY_DIRS') else ())
 overlay_controller = OverlayController(reference=OverlayReference(
     EXTERNAL_REFERENCE_DIR, lambda path: Garage61ReferenceReader(path).parse(), pinned_loader=load_task_overlay_reference,
+    web_provider=RegisteredGarage61Provider(garage61_reference_metadata),
     personal_loader=PersonalOverlayLoader(overlay_personal_paths, lambda path: repository.load(path),
                                          lambda path: repository.load(path).metadata if Path(path).suffix.lower() == '.duckdb'
                                          else quick_file_visibility(path, cache=False), TelemetryAnalyzer)))
@@ -3925,44 +4005,57 @@ def session_log_extras(defer: bool = False):
 
 @asynccontextmanager
 async def _managed_result_capture():
-    try:
+    async with OwnedCleanup() as cleanup:
+        cleanup.add('result_capture', lambda: shutdown_background(_driver_result_capture))
         yield
-    finally:
-        await asyncio.to_thread(_driver_result_capture.shutdown, wait=True, timeout=2.)
 
 
 @asynccontextmanager
 async def app_lifespan(_app):
     from session_health import SessionHealthRecorder
-    session_health = SessionHealthRecorder(live_telemetry, voice_note_store, APP_VERSION)
     # Sends finished drives only while the driver's consent is recorded (session_log_auto).
     from session_log_auto import AutoUploader
-    uploader = AutoUploader(voice_note_store, APP_VERSION, current_run=lambda: live_telemetry.run_id,
-                            extras=session_log_extras(defer=True))
-    # LMU: one car per model, whatever the livery. Before the live coach and the stores load.
-    # Tests run on a temporary database; they never read the driver's recordings unless given a folder.
-    scan = not _DATABASE_GIVEN or bool(os.getenv("LMU_TELEMETRY_DIRS"))
-    try:
-        import lmu_car_models
-        from lmu_telemetry import list_lmu_telemetry_files   # includes the imported recordings
-        moved = await asyncio.to_thread(lmu_car_models.prepare, MEMORY_DB_PATH.parent,
-                                        list_lmu_telemetry_files() if scan else [])
-        if moved:
-            logger.info('LMU saved data moved from livery to model keys: %s', moved)
-    except Exception:
-        logger.exception('LMU car models were not prepared; liveries stay separate this run')
-    async with _managed_result_capture(), managed_lifespan(live_telemetry, overlay_controller, lambda: warm_background(), tire_overlay_controller):
-        session_health.start()
+    services = []
+    async def prepare(cleanup):
+        cleanup.add('result_capture', lambda: shutdown_background(_driver_result_capture))
+        cleanup.add('personal_best_library', lambda: shutdown_background(_personal_best_library))
+        cleanup.add('history_refresh', lambda: shutdown_background(_driver_history_refresh))
+        cleanup.add('history_library', lambda: shutdown_background(_driver_history_library))
+        # Retain partial constructions on app.state before invoking constructors.
+        # Constructors are inert today; this also owns any future partial start.
+        previous = getattr(_app.state, 'owned_thread_services', [])
+        if any(getattr(item, 'shutdown_debt', []) or
+               (getattr(item, 'thread', None) is not None and item.thread.is_alive()) for item in previous):
+            raise RuntimeError('이전 앱 작업의 종료가 아직 확인되지 않았습니다.')
+        _app.state.owned_thread_services = services
+        session_health = SessionHealthRecorder.__new__(SessionHealthRecorder)
+        services.append(session_health)
+        cleanup.add('session_health', lambda: stop_owned_thread_service(session_health))
+        SessionHealthRecorder.__init__(session_health, live_telemetry, voice_note_store, APP_VERSION)
+        uploader = AutoUploader.__new__(AutoUploader)
+        services.append(uploader)
+        cleanup.add('uploader', lambda: stop_owned_thread_service(uploader))
+        AutoUploader.__init__(uploader, voice_note_store, APP_VERSION, current_run=lambda: live_telemetry.run_id,
+                              extras=session_log_extras(defer=True))
+        # Keep model-key preparation before live starts; all owned cleanup is
+        # already registered even if cancellation interrupts this boundary.
+        scan = not _DATABASE_GIVEN or bool(os.getenv('LMU_TELEMETRY_DIRS'))
         try:
-            uploader.start()
+            import lmu_car_models
+            from lmu_telemetry import list_lmu_telemetry_files
+            moved = await asyncio.to_thread(lmu_car_models.prepare, MEMORY_DB_PATH.parent,
+                                            list_lmu_telemetry_files() if scan else [])
+            if moved: logger.info('LMU saved data moved from livery to model keys: %s', moved)
+        except Exception:
+            logger.exception('LMU car models were not prepared; liveries stay separate this run')
+    try:
+        async with managed_lifespan(live_telemetry, overlay_controller, warm_background,
+                                    tire_overlay_controller, coaches=(voice_coach,), before_start=prepare):
+            services[0].start()
+            services[1].start()
             yield
-        finally:
-            # Stop owned parsers; unfinished recordings are retried next launch.
-            await asyncio.to_thread(_driver_history_library.shutdown, wait=True, timeout=2.)
-            await asyncio.to_thread(_driver_history_refresh.shutdown, wait=True, timeout=2.)
-            await asyncio.to_thread(_personal_best_library.shutdown, wait=True, timeout=2.)
-            uploader.stop()
-            await asyncio.to_thread(session_health.stop)
+    finally:
+        _app.state.runtime_shutdown_debt = getattr(live_telemetry, 'runtime_shutdown_debt', [])
 
 
 app = create_application(APP_VERSION, app_lifespan, overlay_controller, tire_overlay_controller)
@@ -3989,9 +4082,16 @@ async def load_analysis(request: AnalyzeRequest, *, update_current_analysis: boo
         telemetry = (parsed_telemetry if parsed_telemetry is not None
                      and parsed_telemetry.signature == signature
                      and parsed_telemetry.path.resolve() == path.resolve()
+                     and repository.current(parsed_telemetry)
                      else await asyncio.to_thread(repository.load, path))
         if telemetry is parsed_telemetry:
             await asyncio.to_thread(repository.retain, telemetry)
+        if request.persist_memory:
+            spans = {}
+            for lap in telemetry.laps:
+                spans.setdefault(lap.lap_number, set()).add((lap.start_idx,lap.end_idx))
+            if any(len(values) > 1 for values in spans.values()):
+                raise HTTPException(status_code=422, detail='같은 랩 번호에 서로 다른 기록 구간이 있어 기억에 저장할 수 없습니다. 저장을 끄고 구간을 선택해 분석해 주세요.')
         await asyncio.to_thread(telemetry_file_visibility, path, telemetry)
         def analyze_and_snapshot() -> tuple[dict[str, Any], dict[str, Any]]:
             analyzer = TelemetryAnalyzer(telemetry)
@@ -4574,7 +4674,7 @@ async def history_foreground_priority(request, call_next):
     return await call_next(request)
 
 
-def import_lmu_corner_names() -> int:
+def import_lmu_corner_names(cancel=None) -> int:
     """Carry corner numbers confirmed on the earlier LMU screen into the shared store."""
     from lmu_irsdk import stable_id
     legacy = Path(__file__).resolve().parent.parent / "logs" / "lmu-corner-names.json"
@@ -4584,6 +4684,7 @@ def import_lmu_corner_names() -> int:
         return 0
     imported = 0
     for entry in tracks.values():
+        if cancel is not None and cancel.is_set(): return imported
         name, layout = entry.get("track_name"), entry.get("track_layout")
         if not entry.get("confirmed") or not name or (layout and layout != name):
             continue
@@ -4600,12 +4701,13 @@ def import_lmu_corner_names() -> int:
 
 
 
-def warm_background() -> None:
+def warm_background(cancel=None) -> None:
     try:
-        import_lmu_corner_names()
+        if cancel is not None and cancel.is_set(): return
+        import_lmu_corner_names(cancel)
     except (OSError, ValueError):
         logger.warning("Importing LMU corner numbers failed", exc_info=True)
-    warm_external_references()
+    if cancel is None or not cancel.is_set(): warm_external_references(cancel)
 app.state.telemetry_file_visibility = telemetry_file_visibility
 
 

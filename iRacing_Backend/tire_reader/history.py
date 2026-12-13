@@ -42,6 +42,7 @@ class TireHistoryStore:
         self.coach_run=''
         self.lap_rows=[];self.first_lap=None;self.stint_rows=[];self.was_pit=None;self.count=0
         self.stint_laps=[];self.last_stint_id=None;self.attached_stop=None
+        self.last_stint_owner=None
 
     def close(self):
         self.db.close()
@@ -113,11 +114,19 @@ class TireHistoryStore:
         stop=s.pit_snapshot
         if not isinstance(stop,dict) or stop.get('stop')==self.attached_stop or self.last_stint_id is None:
             return
-        self.attached_stop=stop.get('stop')
-        row=self.db.execute('SELECT data FROM tire_stints WHERE id=?',(self.last_stint_id,)).fetchone()
+        owner=(s.identity,self.run,self.coach_run)
+        if owner != self.last_stint_owner:
+            return
+        row=self.db.execute('SELECT data FROM tire_stints WHERE id=? AND run=? AND coach_run=?',
+                            (self.last_stint_id,self.run,self.coach_run)).fetchone()
         if row:
-            data=json.loads(row[0]);data['pit_snapshot']=stop
-            self.db.execute('UPDATE tire_stints SET data=? WHERE id=?',(json.dumps(data,allow_nan=False),self.last_stint_id))
+            data=json.loads(row[0])
+            if any(data.get(k)!=v for k,v in zip(('game','car','track','session_key','epoch'),s.identity)):
+                return
+            data['pit_snapshot']=stop
+            self.db.execute('UPDATE tire_stints SET data=? WHERE id=? AND run=? AND coach_run=?',
+                            (json.dumps(data,allow_nan=False),self.last_stint_id,self.run,self.coach_run))
+            self.attached_stop=stop.get('stop')
 
     def append(self, snapshot, *, run_id='', diagnostics=None, created=None):
         s=snapshot
@@ -130,14 +139,18 @@ class TireHistoryStore:
             for table,limit in (('tire_observations',200000),('tire_diagnostics',200000),('tire_laps',10000),('tire_stints',2000)):
                 self.db.execute(f'DELETE FROM {table} WHERE id <= (SELECT max(id)-? FROM {table})',(limit,))
         if s is None:
+            self.last_stint_id=self.last_stint_owner=self.attached_stop=None
+            self.identity=None;self.last_t=None
+            self.lap_rows=[];self.stint_rows=[];self.stint_laps=[]
             self.db.commit()
             return
         changed=s.identity!=self.identity or run_id!=self.coach_run or self.last_t is not None and s.t is not None and s.t<self.last_t
         if changed or not s.active:
+            self.last_stint_id=self.last_stint_owner=self.attached_stop=None
             self.identity=s.identity;self.run=uuid.uuid4().hex;self.lap=None
             self.lap_rows=[];self.stint_rows=[];self.first_lap=None;self.was_pit=None;self.stint_laps=[]
-        self._attach_pit_snapshot(s)
         self.coach_run=run_id
+        self._attach_pit_snapshot(s)
         self.last_t=s.t
         numeric=any(any(fields.values()) for fields in s.source_ok.values())
         cold=any(v is not None for v in s.cold_pressure_kpa.values())
@@ -159,9 +172,13 @@ class TireHistoryStore:
         if self.first_lap is None:self.first_lap=s.lap
         if s.on_pit_road is True and self.was_pit is False and self.stint_rows:
             summary=self.summary(self.stint_rows)
-            summary.update(game=s.game,car=s.car,track=s.track,eligible_laps=self.stint_laps)
+            summary.update(game=s.game,car=s.car,track=s.track,session_key=s.session_key,epoch=s.epoch,
+                           eligible_laps=self.stint_laps)
             cursor=self.db.execute('INSERT INTO tire_stints(run,data,coach_run) VALUES(?,?,?)',(self.run,json.dumps(summary,allow_nan=False),run_id))
             self.last_stint_id=cursor.lastrowid
+            self.last_stint_owner=(s.identity,self.run,self.coach_run)
+            self.attached_stop=None
+            self._attach_pit_snapshot(s)
             self.stint_rows=[];self.first_lap=s.lap;self.stint_laps=[]
         self.was_pit=s.on_pit_road
         self.lap_rows.append(s)
@@ -179,6 +196,9 @@ class TireHistoryWriter:
         self.dropped=0
 
     def submit(self, snapshot, *, run_id='', diagnostics=None):
+        if self.stop.is_set():
+            self.error = True
+            return False
         if self.thread is None:
             self.thread=threading.Thread(target=self._run,name='tire-history',daemon=True);self.thread.start()
         if diagnostics is not None:
@@ -218,4 +238,6 @@ class TireHistoryWriter:
     def close(self):
         self.deadline=time.monotonic()+2
         self.stop.set()
-        if self.thread is not None:self.thread.join(timeout=3)
+        if self.thread is not None and self.thread.ident is not None:self.thread.join(timeout=3)
+        return {'closed': self.thread is None or not self.thread.is_alive(),
+                'shutdown_debt': bool(self.thread is not None and self.thread.is_alive())}

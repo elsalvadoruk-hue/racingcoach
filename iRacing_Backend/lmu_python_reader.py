@@ -17,6 +17,12 @@ from lmu_shared_memory import (_platform_check, _unavailable, LmuLiveUnavailable
 from lmu_sdk_layout import load_layout, LayoutUnsupported, LayoutUnstable, REQUIRED_FIELDS, EVENT_NAMES
 from lmu_sdk_layout import OPTIONAL_SLIP_FIELDS
 
+# Diagnostic wheel angular velocity (rad/s) is read only when include_slip=True
+# and the installed SDK header actually declares TelemWheelV01.mRotation as double.
+OPTIONAL_WHEEL_DIAGNOSTICS = {
+    'TelemWheelV01': {**OPTIONAL_SLIP_FIELDS.get('TelemWheelV01', {}), 'mRotation': ('float', 8)}
+}
+
 LOCK_DIR = Path(__file__).with_name('lmu_lock')
 LOCK_SOURCE = Path(__file__).with_name('lmu_lock.c')
 
@@ -184,7 +190,7 @@ class FrameProcessor:
         self._size_offset=self.output_type.find('scoring.scoringStreamSize').offset
         self._si_decoder=_Decoder(self._types['ScoringInfoV01'])
         self._vs_decoder=_Decoder(self._types['VehicleScoringInfoV01'])
-        self._ti_decoder=_Decoder(self._types['TelemInfoV01'], optional=OPTIONAL_SLIP_FIELDS if include_slip else None)
+        self._ti_decoder=_Decoder(self._types['TelemInfoV01'], optional=OPTIONAL_WHEEL_DIAGNOSTICS if include_slip else None)
         self._traffic_decoder=_Decoder(self._types['TelemInfoV01'],only=('mID','mElapsedTime','mPos'))
         self._header_fields={name:self.output_type.find('telemetry.'+name) for name in ('activeVehicles','playerVehicleIdx','playerHasVehicle')}
         self._events=self.output_type.find('generic.events')
@@ -503,10 +509,13 @@ class FrameProcessor:
                 wheel = t.mWheel[i] if t else None
                 fields = {key: _number(getattr(wheel, name)) if wheel is not None and hasattr(wheel, name) else None
                           for key, name in names.items()}
-                dynamics['wheels'].append(dict(position=position, **fields,
-                                               timestamp_s=out['telemetry_et'] if wheel else None,
-                                               flat=bool(wheel.mFlat) if wheel else None,
-                                               detached=bool(wheel.mDetached) if wheel else None))
+                row = dict(position=position, **fields,
+                           timestamp_s=out['telemetry_et'] if wheel else None,
+                           flat=bool(wheel.mFlat) if wheel else None,
+                           detached=bool(wheel.mDetached) if wheel else None)
+                if wheel is not None and hasattr(wheel, 'mRotation'):
+                    row['rotation_radps'] = _number(wheel.mRotation)
+                dynamics['wheels'].append(row)
             out['slip_observation'] = dynamics
         out['traffic']=self.traffic(t)
         out['scoring_cars']=self.scoring_cars(aligned)

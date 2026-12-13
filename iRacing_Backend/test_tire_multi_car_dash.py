@@ -6,8 +6,8 @@ from tire_reader.vehicle_dash import ROOT,VEHICLES,canonical_car
 
 
 class MultiCarTests(unittest.TestCase):
-    def test_twelve_official_dashboards_have_visible_pressure_regions(self):
-        self.assertEqual(len(VEHICLES),12)
+    def test_thirteen_verified_dashboards_have_visible_pressure_regions(self):
+        self.assertEqual(len(VEHICLES),13)
         for car,spec in VEHICLES.items():
             with self.subTest(car=car):
                 image,_=load_image(ROOT/'samples/gt3_dash'/spec['image'])

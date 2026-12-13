@@ -1,10 +1,16 @@
 """A single measured recommendation, timed by actual audio delivery, not enqueue."""
 from live_controls import finite
+from collections import deque
 
 FIELDS={'brake_bias':'brake_bias','tc':'tc_setting','abs':'abs_setting'}
 FIELDS.update({k:k for k in ('front_arb','rear_arb','rear_wing','pressure_lf','pressure_rf','pressure_lr','pressure_rr')})
 LABELS={'brake_bias':'BBAL','tc':'TC','abs':'ABS'}
 DIRECTIONS={'forward':'앞쪽으로','more':'개입 늘리기','less':'낮추기','raise':'높이기'}
+REPEAT_SECONDS = 600
+
+
+def _screen_observation(item):
+    return item.get('screen_only') and not item.get('setup')
 
 
 def _measured_bias(value):
@@ -35,14 +41,77 @@ def target_value(item,sample,capabilities):
 
 
 class ControlRecommendations:
-    def __init__(self): self.reset()
+    def __init__(self, radio=None):
+        self.radio=radio
+        self.reset()
     def reset(self):
         self.sent={};self.pending={};self.active=None;self.applied_samples=0;self.last_sample=None
+        self.observation_shown_at = {}
+        self.external={}
+        self.external_done=deque(maxlen=128)
         self.bias_values=set();self.bias_previous=None;self.bias_deltas=[]
 
     def cancel(self):
-        """Cockpit/link loss cancels display; it does not erase what was already spoken."""
+        """Cockpit/link loss cancels display but preserves both histories for this run."""
         self.pending.clear();self.active=None;self.applied_samples=0;self.last_sample=None
+        self.external.clear()
+
+    def available(self, control, now, *, screen_only=False):
+        # Spoken advice and actionable trials still limit every path. A general
+        # observation only limits more displays, including silent corner trials.
+        last = self.sent.get(control, -1e9)
+        if screen_only:
+            last = max(last, self.observation_shown_at.get(control, -1e9))
+        return now - last >= REPEAT_SECONDS
+
+    def occupied(self, owner=None):
+        return bool(self.active or self.pending or any(owner is None or v.get('owner')!=owner for v in self.external.values()))
+
+    def reserve_external(self, identifier, control, corner=None, expires_at=None, owner=None):
+        if identifier not in self.external and identifier not in self.external_done and len(self.external)<16:
+            self.external[identifier]=dict(control=control,corner=corner,owner=owner,expires_at=expires_at,started=False)
+
+    def _track(self, event, *, external=None, item=None):
+        """Reuse the bounded radio receipt without resetting another consumer."""
+        radio=self.radio
+        if (radio is None or not radio.run_id or event.get('run_id')!=radio.run_id
+                or not any(e is event for e in radio.pending)):
+            return
+        receipt=radio._deliveries.get(event['id'])
+        if event.get('_control_delivery_tracked'):
+            return  # Evicted evidence must not be reconstructed.
+        event['_control_delivery_tracked']=True
+        if receipt is None:
+            radio.track_delivery(event)
+            receipt=radio._deliveries[event['id']]
+        if receipt['run_id']==radio.run_id and 'control_delivery' not in receipt:
+            receipt['control_delivery']=dict(external=external, item=dict(item) if item else None,
+                                            original_expires_at=event['expires_at'], started=False, terminal=False)
+
+    def _receipt(self, identifier):
+        receipt=self.radio._deliveries.get(identifier) if self.radio is not None else None
+        return (receipt.get('control_delivery') if receipt and receipt['run_id']==self.radio.run_id else None)
+
+    def reconcile(self, radio, now):
+        """One reservation contract for existing specialized control producers."""
+        keys={'control_bias_corner':'brake_bias','control_tc_wheelspin':'tc','control_tc_exit':'tc','control_abs_wet_map':'abs'}
+        pending=set()
+        for event in radio.pending:
+            if event.get('group')!='control_advice' or event.get('control_recommendation'):
+                continue
+            tracked=self._receipt(event['id'])
+            if tracked and tracked['terminal']:continue
+            control=keys.get(event.get('key'))
+            if control and radio.valid(event,now):
+                pending.add(event['id'])
+                condition=event.get('condition')
+                owner=(condition[1][0] if condition and condition[0]=='corner_bias' else None)
+                self.reserve_external(event['id'],control,expires_at=event['expires_at'],owner=owner)
+                external=self.external.get(event['id'])
+                if external is not None:self._track(event,external=external)
+        self.external={k:v for k,v in self.external.items()
+                       if (v.get('expires_at') is None or now<v['expires_at'])
+                        and (k in pending or v['started'] or self._receipt(k))}
 
     def capabilities(self, sample):
         """Only observed BB steps inside values the driver actually reached.
@@ -66,9 +135,10 @@ class ControlRecommendations:
                 step=step,button_adjustable=True,source='OBSERVED_TRANSITIONS')}
 
     def choose(self,advice,sample,capabilities,now):
-        if self.active or self.pending:return None
-        choices=[a for a in advice if a.get('call') and now-self.sent.get(a['control'],-1e9)>=600
-                 and (not a.get('setup') or now-self.sent.get('_setup',-1e9)>=600)]
+        if self.occupied():return None
+        choices=[a for a in advice if (a.get('call') or a.get('screen_only'))
+                 and self.available(a['control'], now, screen_only=_screen_observation(a))
+                 and (not a.get('setup') or now-self.sent.get('_setup',-1e9)>=REPEAT_SECONDS)]
         if not choices:return None
         item=dict(min(choices,key=lambda a:({'brake_bias':0,'tc':1,'abs':2}.get(a['control'],3))))
         if item.get('setup'):return item
@@ -77,34 +147,64 @@ class ControlRecommendations:
                     direction=DIRECTIONS.get(item['action'],'설정 확인'))
         cap=capabilities.get(item['control']) or {}
         item['step']=finite(cap.get('step'))
+        if item.get('screen_only'):
+            item.update(target=None,initial=item['current'],direction='관측 근거')
         return item
 
     def queued(self,event,item):
-        if event:self.pending[event['id']]=dict(item)
+        if event:
+            self.pending[event['id']]=dict(item)
+            self._track(event,item=item)
 
     def present(self,item,now):
-        """A missing, unapproved clip falls back to a measured on-screen trial."""
+        """Only a general observation can leave independent voice advice available."""
         self.active={**item,'id':f'setup-screen:{now}', 'shown_at':now,'expires_at':now+30,
                      'delivery':'screen','state':'suggested'}
-        self.sent[item['control']]=now;self.sent['_setup']=now
+        if _screen_observation(item):
+            self.observation_shown_at[item['control']] = now
+        else:
+            self.sent[item['control']]=now
+            if item.get('setup'):self.sent['_setup']=now
         self.applied_samples=0;self.last_sample=None
 
     def delivery(self,event_id,status,now):
-        item=self.pending.get(event_id)
+        tracked=self._receipt(event_id)
+        if self.radio is not None and (not tracked or tracked['terminal']):return
+        if status not in ('started','completed','failed','expired','cancelled','muted','interrupted'):return
+        first_start=not tracked or not tracked['started']
+        if tracked:
+            if status=='started' and not first_start:return
+            if status in ('started','completed'):tracked['started']=True
+            if status!='started':tracked['terminal']=True
+        external=tracked['external'] if tracked else self.external.get(event_id)
+        if external:
+            if status in ('started','completed') and not external['started']:
+                external['started']=True
+                external['expires_at']=now+30
+                self.sent[external['control']]=now
+            if status in ('completed','failed','expired','cancelled','muted','interrupted'):
+                self.external.pop(event_id,None)
+                self.external_done.append(event_id)
+            return
+        item=tracked['item'] if tracked else self.pending.get(event_id)
         if not item:return
         if status=='started':
             if self.active and self.active.get('id')==event_id:return
-            self.active={**item,'id':event_id,'shown_at':now,'expires_at':now+30}
             self.sent[item['control']]=now;self.applied_samples=0;self.last_sample=None
             if item.get('setup'):self.sent['_setup']=now
+            # Retain past hearing, but do not resurrect an expired opportunity's card.
+            if not tracked or (event_id in self.pending and now<tracked['original_expires_at']):
+                self.active={**item,'id':event_id,'shown_at':now,'expires_at':now+30}
         elif status in ('failed','expired','cancelled','muted'):
             self.pending.pop(event_id,None)
             if self.active and self.active['id']==event_id:self.active=None
-        elif status=='completed':self.pending.pop(event_id,None)
+        elif status in ('completed','interrupted'):self.pending.pop(event_id,None)
 
     def observe(self,sample,now,pending_ids):
         self.pending={k:v for k,v in self.pending.items()
-                      if k in pending_ids and sample.get(v.get('field') or FIELDS[v['control']]) == v['initial']}
+                      if (k in pending_ids or (receipt:=self._receipt(k)) and not receipt['terminal']
+                          and now<receipt['original_expires_at'])
+                      and sample.get(v.get('field') or FIELDS[v['control']]) == v['initial']}
         a=self.active
         if not a:return
         if (now>=a['expires_at'] or sample.get('is_replay') is not False

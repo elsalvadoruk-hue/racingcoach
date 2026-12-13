@@ -117,6 +117,8 @@ class BattleTests(unittest.TestCase):
         self.wall.paces = {i: deque([100.] * 3) for i in range(3)}
 
     def anchor(self, lap, gap):
+        for stamp in range(int(self.wall.race_at) + 1, lap * 100 - 2):
+            self.wall.ingest(copy.deepcopy(self.wall.race), 'battle', stamp)
         for pct, at in ((.98, lap * 100 - 2), (.01, lap * 100)):
             race = copy.deepcopy(self.race)
             own_lap = lap + 2 if pct == .98 else lap + 3
@@ -157,6 +159,8 @@ class BattleTests(unittest.TestCase):
         changed['cars'][2].update(on_pit_road=False, class_id=20)
         self.wall.ingest(changed, 'battle', 302)
         self.assertIsNone(self.view()['behind'])
+        self.assertEqual(self.view()['other_class_traffic'], [])  # Snapshot300 cannot view observation302.
+        self.snapshot['session_time'] = 302
         self.assertEqual(self.view()['other_class_traffic'][0]['idx'], 2)
 
     def test_session_reset_discards_observed_battle(self):

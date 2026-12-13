@@ -416,6 +416,8 @@ class HistoryLibraryTests(unittest.TestCase):
         # Make old metrics stale so this source must actually be loaded.
         summary = build_source_summary(item, hashlib.sha256(item.path.read_bytes()).hexdigest())
         summary['observations'][0]['metrics'].pop('calculation_version')
+        summary['observations'][0]['metrics'].pop('observation_contract_version', None)
+        summary['observations'][0]['metrics'].pop('support', None)
         self.store.record_source(summary)
         old = self.store.report_snapshot('iracing')
         def change(path):
@@ -450,6 +452,8 @@ class HistoryLibraryTests(unittest.TestCase):
         source_id = hashlib.sha256(item.path.read_bytes()).hexdigest()
         summary = build_source_summary(item, source_id)
         summary['observations'][0]['metrics'].pop('calculation_version')
+        summary['observations'][0]['metrics'].pop('observation_contract_version', None)
+        summary['observations'][0]['metrics'].pop('support', None)
         self.store.record_source(summary)
         service = self.service()
         service.start('iracing')
@@ -464,6 +468,8 @@ class HistoryLibraryTests(unittest.TestCase):
         source_id = hashlib.sha256(item.path.read_bytes()).hexdigest()
         summary = build_source_summary(item, source_id)
         summary['observations'][0]['metrics'].pop('calculation_version')
+        summary['observations'][0]['metrics'].pop('observation_contract_version', None)
+        summary['observations'][0]['metrics'].pop('support', None)
         self.store.record_source(summary)
         before = self.store.report_snapshot('iracing')
         service = self.service()

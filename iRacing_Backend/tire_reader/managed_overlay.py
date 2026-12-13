@@ -5,9 +5,63 @@ from .pressure_ocr import WHEELS
 import sys
 import threading
 import time
+import math
+
+
+class AdvisoryLease:
+    """Child-local lease; no native window is needed to validate this boundary."""
+    def __init__(self):
+        self.payload = None
+        self.received_at = None
+        self.last_owner = self.last_t = None
+        self.lifecycle = -1
+
+    def accept(self, payload, now):
+        if payload is None:
+            self.payload = None
+            return
+        if (not isinstance(payload, dict) or payload.get('version') != 1
+                or not isinstance(payload.get('owner'), list) or len(payload['owner']) != 6
+                or type(payload.get('lifecycle')) is not int or payload['lifecycle'] < self.lifecycle
+                or type(payload.get('lease_s')) not in (int, float) or not 0 < payload['lease_s'] <= 2.5
+                or type(payload.get('source_t')) not in (int, float) or not math.isfinite(payload['source_t'])
+                or not isinstance(payload.get('values'), dict)):
+            return
+        self.payload = dict(payload)
+        self.lifecycle, self.received_at = payload['lifecycle'], now
+
+    def current(self, snapshot, now):
+        s = snapshot or {}
+        owner = [s.get(k) for k in ('game', 'car', 'track', 'session_key', 'epoch', 'native_session_ref')]
+        at, observed = s.get('t'), s.get('observed_at')
+        valid = (type(at) in (int, float) and math.isfinite(at)
+                 and type(observed) in (int, float) and math.isfinite(observed)
+                 and 0 <= now-observed < 2.5 and (s.get('active') is True or s.get('in_garage') is True))
+        if (not valid or self.last_owner is not None and owner != self.last_owner
+                or self.last_t is not None and at is not None and at < self.last_t):
+            self.payload = None
+        self.last_owner, self.last_t = owner, at
+        p = self.payload
+        if (not p or p['owner'] != owner or not valid or not 0 <= now-self.received_at < p['lease_s']
+                or not 0 <= at-p['source_t'] < 2.5 or s.get('in_garage') is not True):
+            self.payload = None
+            return None
+        return {w:p['values'][w][:6] if isinstance(p['values'].get(w), str) else '—' for w in WHEELS}
 
 
 def run(position_path, *, fixed=False, background_opacity=85, content_opacity=100, radius=12,
+        game='iracing', display_enabled=True, sampler_factory=None, input_stream=None, output_stream=None):
+    from scripts.overlay_native import NativeWindows
+    # Protect creation, deferred Tk mapping and all later callbacks on this GUI
+    # thread. The synchronous show guard alone ends before queued map events.
+    with NativeWindows().block_activation():
+        return _run(position_path, fixed=fixed, background_opacity=background_opacity,
+            content_opacity=content_opacity, radius=radius, game=game,
+            display_enabled=display_enabled, sampler_factory=sampler_factory,
+            input_stream=input_stream, output_stream=output_stream)
+
+
+def _run(position_path, *, fixed=False, background_opacity=85, content_opacity=100, radius=12,
         game='iracing', display_enabled=True, sampler_factory=None, input_stream=None, output_stream=None):
     import ctypes
     # mss and native dragging both use physical pixels on mixed-DPI monitors.
@@ -95,125 +149,153 @@ def run(position_path, *, fixed=False, background_opacity=85, content_opacity=10
         except Exception as error:
             emit({'type': 'fatal', 'code': 'dependencies_missing' if isinstance(error, ImportError) else 'ocr_unavailable'})
             return
-    root = tk.Tk()
-    root.withdraw()
-    visible, epoch, last_capture = False, None, None
-    advice = None  # garage cold-pressure advice (bar text per wheel) sent by the app
-    performance, last_snapshot = None, None
-    display = PressureDisplay()
+    root = overlay = worker = None
+    worker_started = closed = False
 
-    def user_close():
-        nonlocal display_enabled, visible
-        display_enabled = visible = False
-        overlay.hide()
-        emit({'type': 'user_disabled'})
-
-    overlay = PressureOverlay(root, position_path, on_stop=user_close,
-        background_opacity=background_opacity,content_opacity=content_opacity,radius=radius)
-    overlay.set_locked(fixed)
-    worker = threading.Thread(target=measure, name='tire-measure', daemon=True)
-    worker.start()
-    threading.Thread(target=read_commands, name='tire-commands', daemon=True).start()
-
-    def tick():
-        nonlocal visible, epoch, last_capture, display_enabled, advice, performance, last_snapshot
-        if stop.is_set():
-            overlay.close()
-            root.destroy()
+    def close_gui():
+        nonlocal closed
+        if closed:
             return
-        while True:
-            try:
-                command = messages.get_nowait()
-            except Empty:
-                break
-            action = command.get('action')
-            if action == 'display' and type(command.get('enabled')) is bool:
-                display_enabled = command['enabled']
-                if not display_enabled:
-                    overlay.hide()
-                    visible = False
-            elif action == 'fixed' and type(command.get('fixed')) is bool:
-                overlay.set_locked(command['fixed'])
-            elif action == 'reset_position':
-                overlay.reset_position(last_capture)
-            elif action == 'appearance':
-                patch={key: command[key] for key, maximum in
-                       (('background_opacity',100),('content_opacity',100),('radius',32))
-                       if type(command.get(key)) is int and 0 <= command[key] <= maximum}
-                if not patch or any(key in command and key not in patch for key in
-                                    ('background_opacity','content_opacity','radius')):
-                    emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
-                    continue
-                overlay.set_appearance(**patch)
-            elif action == 'advice' and (command.get('values') is None or isinstance(command.get('values'), dict)):
-                values = command.get('values')
-                advice = ({w: values[w][:6] if isinstance(values.get(w), str) else '—' for w in WHEELS}
-                          if values else None)
-            elif action == 'performance' and isinstance(command.get('view'),dict):
-                performance=command['view']
-            elif action == 'reset_digits' and isinstance(command.get('car'), str):
-                try:
-                    digit_resets.put_nowait(command['car'][:180])
-                except Exception:
-                    emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
-                    continue
-            elif action == 'shutdown':
-                stop.set()
-            else:
-                emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
-                continue
-            emit({'type': 'reply', 'id': command.get('id'), 'ok': True})
         try:
-            row = samples.get_nowait()
-        except Empty:
-            row = None
-        if row is not None:
-            last_snapshot=row.get('tire_snapshot')
-            current_epoch = (row.get('cockpit_epoch'), row.get('car_path'))
-            if current_epoch != epoch:
-                if visible:
-                    overlay.hide()
-                    visible=False
-                display.reset()
-                epoch = current_epoch
-                overlay.set_car(row.get('car_path'))
-            display.update(row)
-            # Stay hidden until real numbers arrive. Once acquired, temporary OCR
-            # misses hold values and never flash the window on/off in this stint.
-            ready = display_enabled and row.get('overlay_ready') is True and display.updates > 0
-            # In the garage the same window shows the advised cold pressures instead.
-            garage = display_enabled and advice is not None and (row.get('tire_snapshot') or {}).get('in_garage') is True
-            if ready:
-                last_capture = row.get('capture') or last_capture
-                overlay.render(display)
-                if not visible:
-                    overlay.show(last_capture)
-            elif garage:
-                overlay.render_advice(advice)
-                if not visible:
-                    overlay.show(last_capture)
-            elif visible:
-                overlay.hide()
-            visible = ready or garage
-            emit({'type': 'state', 'visible': visible, 'status': row.get('status'),
-                  'warmup_remaining_s': row.get('warmup_remaining_s'),
-                  'car_name': row.get('car_name'), 'car_path': row.get('car_path'),
-                  'measurement': row.get('measurement'), 'pressure': display.formatted(),
-                  'temperature': display.formatted_temperatures(),
-                  'display_status': display.status, 'temperature_kind': display.temperature_kind,
-                  'digit_reader': row.get('digit_reader'),
-                  'tire_snapshot': row.get('tire_snapshot')})
-        if visible and not (advice is not None and (last_snapshot or {}).get('in_garage') is True):
-            from .performance import display_learning
-            overlay.render_learning(display_learning(performance,last_snapshot,time.monotonic()))
-        root.after(40, tick)
+            if overlay is not None:
+                overlay.close()
+        finally:
+            if root is not None:
+                # Tk reports callback exceptions without leaving mainloop.
+                # Always destroy/quit here, even when a child's close failed.
+                try:
+                    root.destroy()
+                finally:
+                    root.quit()
+            closed = True
 
-    root.after(40, tick)
     try:
+        root = tk.Tk()
+        root.withdraw()
+        visible, epoch, last_capture = False, None, None
+        advice = None
+        advisory_lease = AdvisoryLease()
+        performance, last_snapshot = None, None
+        display = PressureDisplay()
+
+        def user_close():
+            nonlocal display_enabled, visible
+            display_enabled = visible = False
+            overlay.hide()
+            emit({'type': 'user_disabled'})
+
+        overlay = PressureOverlay(root, position_path, on_stop=user_close,
+            background_opacity=background_opacity,content_opacity=content_opacity,radius=radius)
+        overlay.set_locked(fixed)
+        worker = threading.Thread(target=measure, name='tire-measure', daemon=True)
+        worker.start()
+        worker_started = True
+        threading.Thread(target=read_commands, name='tire-commands', daemon=True).start()
+
+        def tick():
+            nonlocal visible, epoch, last_capture, display_enabled, advice, performance, last_snapshot
+            if stop.is_set():
+                close_gui()
+                return
+            while True:
+                try:
+                    command = messages.get_nowait()
+                except Empty:
+                    break
+                action = command.get('action')
+                if action == 'display' and type(command.get('enabled')) is bool:
+                    display_enabled = command['enabled']
+                    if not display_enabled:
+                        overlay.hide()
+                        visible = False
+                elif action == 'fixed' and type(command.get('fixed')) is bool:
+                    overlay.set_locked(command['fixed'])
+                elif action == 'reset_position':
+                    overlay.reset_position(last_capture)
+                elif action == 'appearance':
+                    patch={key: command[key] for key, maximum in
+                           (('background_opacity',100),('content_opacity',100),('radius',32))
+                           if type(command.get(key)) is int and 0 <= command[key] <= maximum}
+                    if not patch or any(key in command and key not in patch for key in
+                                        ('background_opacity','content_opacity','radius')):
+                        emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
+                        continue
+                    overlay.set_appearance(**patch)
+                elif action == 'advice':
+                    advisory_lease.accept(command.get('advisory'), time.monotonic())
+                elif action == 'performance' and isinstance(command.get('view'),dict):
+                    performance=command['view']
+                elif action == 'reset_digits' and isinstance(command.get('car'), str):
+                    try:
+                        digit_resets.put_nowait(command['car'][:180])
+                    except Exception:
+                        emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
+                        continue
+                elif action == 'shutdown':
+                    stop.set()
+                else:
+                    emit({'type': 'reply', 'id': command.get('id'), 'ok': False})
+                    continue
+                emit({'type': 'reply', 'id': command.get('id'), 'ok': True})
+            try:
+                row = samples.get_nowait()
+            except Empty:
+                row = None
+            if row is not None:
+                last_snapshot=row.get('tire_snapshot')
+                advice = advisory_lease.current(last_snapshot, time.monotonic())
+                current_epoch = (row.get('cockpit_epoch'), row.get('car_path'))
+                if current_epoch != epoch:
+                    if visible:
+                        overlay.hide()
+                        visible=False
+                    display.reset()
+                    epoch = current_epoch
+                    overlay.set_car(row.get('car_path'))
+                display.update(row)
+                # Stay hidden until real numbers arrive. Once acquired, temporary OCR
+                # misses hold values and never flash the window on/off in this stint.
+                ready = display_enabled and row.get('overlay_ready') is True and display.updates > 0
+                # In the garage the same window shows the advised cold pressures instead.
+                garage = display_enabled and advice is not None and (row.get('tire_snapshot') or {}).get('in_garage') is True
+                if ready:
+                    last_capture = row.get('capture') or last_capture
+                    overlay.render(display)
+                    if not visible:
+                        overlay.show(last_capture)
+                elif garage:
+                    overlay.render_advice(advice)
+                    if not visible:
+                        overlay.show(last_capture)
+                elif visible:
+                    overlay.hide()
+                visible = ready or garage
+                emit({'type': 'state', 'visible': visible, 'status': row.get('status'),
+                      'warmup_remaining_s': row.get('warmup_remaining_s'),
+                      'car_name': row.get('car_name'), 'car_path': row.get('car_path'),
+                      'measurement': row.get('measurement'), 'pressure': display.formatted(),
+                      'temperature': display.formatted_temperatures(),
+                      'display_status': display.status, 'temperature_kind': display.temperature_kind,
+                      'digit_reader': row.get('digit_reader'),
+                      'tire_snapshot': row.get('tire_snapshot')})
+            advice = advisory_lease.current(last_snapshot, time.monotonic())
+            if row is None and visible and (last_snapshot or {}).get('in_garage') is True and advice is None:
+                overlay.hide()
+                visible = False
+            if visible and not (advice is not None and (last_snapshot or {}).get('in_garage') is True):
+                from .performance import display_learning
+                overlay.render_learning(display_learning(performance,last_snapshot,time.monotonic()))
+            root.after(40, tick)
+
+        root.after(40, tick)
         root.mainloop()
     finally:
         stop.set()
-        worker.join(timeout=2)
+        try:
+            if worker_started:
+                worker.join(timeout=2)
+        finally:
+            close_gui()
 
 
 def main():

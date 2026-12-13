@@ -41,13 +41,31 @@ class PitKnowledge:
 
     def __init__(self, path=None):
         self.path, self.lock, self.data = Path(path) if path else None, threading.Lock(), None
+        self._background = False
+        self._protect_file = False
+        self._writer = None
+        self._revision = self.saved_revision = self.save_failures = 0
+
+    def enable_background(self):
+        """Load before the reader starts. No idle thread or import-time I/O."""
+        with self.lock:
+            self._load()
+            self._background = True
 
     def _load(self):
         if self.data is None:
             try:
-                found = json.loads(self.path.read_text(encoding='utf-8')) if self.path else {}
-                self.data = found if found.get('version') == self.VERSION else {}
-            except (OSError, ValueError):
+                found = json.loads(self.path.read_text(encoding='utf-8')) if self.path else {'version': self.VERSION}
+                if (not isinstance(found, dict) or found.get('version') != self.VERSION
+                        or any(not isinstance(found.get(k, {}), dict) for k in ('tracks', 'cars', 'series'))):
+                    raise ValueError('Unsupported pit knowledge format')
+                self.data = found
+            except FileNotFoundError:
+                self.data = {}
+            except (OSError, ValueError, RecursionError):
+                # Keep learning in memory only. Never replace unread history
+                # with a partial session or retry file reads on the live reader.
+                self._protect_file = True
                 self.data = {}
             self.data.setdefault('version', self.VERSION)
             self.data.setdefault('tracks', {})
@@ -58,13 +76,73 @@ class PitKnowledge:
     def _save(self, data):
         if not self.path:
             return
+        self._revision += 1
+        if self._protect_file:
+            self.save_failures += 1
+            return
+        if self._background:
+            self._start_writer()
+            return
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-            temporary.replace(self.path)
+            self._write(data)
+            self.saved_revision = self._revision
         except OSError:
-            pass
+            self.save_failures += 1
+
+    def _write(self, data):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(self.path)
+
+    def _start_writer(self):
+        # Called under self.lock. The current revision is the only pending work.
+        if self._writer is None:
+            try:
+                self._writer = threading.Thread(target=self._drain, name='pit-knowledge', daemon=True)
+                self._writer.start()
+            except (RuntimeError, OSError):
+                self._writer = None
+                self.save_failures += 1
+
+    def _drain(self):
+        while True:
+            with self.lock:
+                revision = self._revision
+                # Mutations replace entire entries and their sample lists, so a
+                # shallow copy of each index freezes this revision for JSON.
+                snapshot = {k: v.copy() if isinstance(v, dict) else v for k, v in self.data.items()}
+            try:
+                self._write(snapshot)
+            except Exception:
+                # Never strand the worker slot on a serialization or I/O error.
+                success = False
+            else:
+                success = True
+            with self.lock:
+                if success:
+                    self.saved_revision = revision
+                else:
+                    self.save_failures += 1
+                if self._revision == revision:
+                    # Leave failures dirty for the next change or explicit flush.
+                    self._writer = None
+                    return
+
+    def flush(self, timeout=1.):
+        """Bounded shutdown barrier, called outside the live lock."""
+        with self.lock:
+            if self._background and not self._protect_file and self.saved_revision != self._revision:
+                self._start_writer()
+            writer = self._writer
+        if writer is not None:
+            writer.join(timeout=timeout)
+        with self.lock:
+            return self.saved_revision == self._revision
+
+    def writer_alive(self):
+        with self.lock:
+            return self._writer is not None and self._writer.is_alive()
 
     def series_rule(self, series_id):
         """The tyre-change rule last measured for an official series ('CONCURRENT'/'SEQUENTIAL'), or None."""
@@ -82,12 +160,13 @@ class PitKnowledge:
             return False
         with self.lock:
             data = self._load()
-            entry = data['series'].setdefault(key, {})
+            entry = dict(data['series'].get(key) or {})
             seen = [item for item in (entry.get('seen') or []) if item.get('file') != source_file][-4:]
             seen.append({'file': source_file, 'pit_rule': rule, 'stops': int(stops)})
             changed = entry.get('pit_rule') != rule or entry.get('seen') != seen
             entry.update({'pit_rule': rule, 'seen': seen})
             if changed:
+                data['series'][key] = entry
                 self._save(data)
             return changed
 
@@ -122,12 +201,13 @@ class PitKnowledge:
                 value = finite(value)
                 if key is None or value is None or not low <= value <= high:
                     continue
-                entry = data[section].setdefault(key, {})
+                entry = dict(data[section].get(key) or {})
                 samples = (entry.get(name + '_samples') or [])[-9:] + [round(value, 3)]
                 entry[name + '_samples'], entry[name] = samples, round(statistics.median(samples), 3)
                 if name == 'transit_loss_s':
                     entry['transit_evidence'] = (entry.get('transit_evidence') or [])[-9:] + [
                         {**(transit_context or {'source': 'LEGACY_UNCLASSIFIED'}), 'value_s': round(value, 3)}]
+                data[section][key] = entry
                 changed = True
             if changed:
                 self._save(data)
@@ -136,9 +216,10 @@ class PitKnowledge:
 
 def stall_estimate(fuel_l, fuel_rate_lps, tyres, pit_rule):
     """Seconds standing in the stall for this fuel and tyre choice, or None when the fuelling rate is unknown."""
-    if not fuel_rate_lps:
+    if (type(fuel_l) not in (int, float) or not math.isfinite(fuel_l) or fuel_l < 0
+            or type(fuel_rate_lps) not in (int, float) or not math.isfinite(fuel_rate_lps) or fuel_rate_lps <= 0):
         return None
-    fuel_s = max(0., fuel_l or 0.) / fuel_rate_lps
+    fuel_s = fuel_l / fuel_rate_lps
     if not tyres:
         return fuel_s + RELEASE_S
     if pit_rule == 'SEQUENTIAL':

@@ -12,6 +12,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+from reference_conditions import observed_weather, WEATHER_SEMANTIC_VERSION
 
 
 def _configure_utf8_stdio() -> None:
@@ -492,7 +493,9 @@ def parse_row(raw: dict[str, Any], source_url: str) -> dict[str, Any] | None:
         "air_density_kg_m3": air_density,
         "precipitation_pct": precipitation_pct,
         "track_wetness_pct": track_wetness_pct,
-        "weather_declared_wet": (track_wetness_pct is not None and track_wetness_pct > 1.0) or (precipitation_pct is not None and precipitation_pct > 0.0),
+        "weather_declared_wet": observed_weather({'track_wetness_pct':track_wetness_pct,'precipitation_pct':precipitation_pct}),
+        "weather_semantic_version": WEATHER_SEMANTIC_VERSION,
+        "weather_observation_source": 'GARAGE61_RENDERED_RAW',
         "skies_code": SKY_CODES.get(weather.casefold()) if weather else None,
         "track_usage": track_usage,
         "fuel_l": fuel_l,
@@ -683,8 +686,8 @@ def condition_score(row: dict[str, Any], current: dict[str, Any]) -> float:
             continue
         weighted += weight * score
         total += weight
-    current_wet = current.get("weather_declared_wet")
-    row_wet = row.get("weather_declared_wet")
+    current_wet = observed_weather(current)
+    row_wet = observed_weather(row)
     if current_wet is not None and row_wet is not None:
         weighted += 0.22 * (1.0 if bool(current_wet) == bool(row_wet) else 0.0)
         total += 0.22

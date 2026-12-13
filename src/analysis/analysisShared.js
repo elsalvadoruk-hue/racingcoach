@@ -93,9 +93,111 @@ export function sameVehicleAndTrack(left, right) {
 }
 
 export function analysisContextKey(context) {
+  if (context?.requestIntent) return JSON.stringify(canonicalAnalysisIntent(context.requestIntent));
+  if (context?.intentVersion) return JSON.stringify(canonicalAnalysisIntent(context));
   const [primary, ...support] = context.references || [];
   // Remembering an explicit source is UI intent, not a different calculation.
   return JSON.stringify({ ...context, referenceSource: undefined, references: primary ? [primary, ...support.sort()] : [] });
+}
+
+export const OBSERVATION_CONTRACT = 'units-validity-support-segment-v1';
+export const canonicalSource = value => String(value || '').replace(/\\/g, '/').toLowerCase();
+export const sampleRange = value => Array.isArray(value) && value.length === 2 && value.every(n => Number.isInteger(n) && n >= 0) && value[1] >= value[0] ? [...value] : null;
+const SEGMENT_PROVENANCE_FIELDS = ['sample_basis', 'range_end', 'source_start_s', 'source_end_s', 'eligibility_authority', 'segment_key', 'index_version', 'support_status', 'validity', 'observation_contract_version', 'provenance'];
+export function segmentProvenance(value = {}) {
+  const result = {};
+  for (const key of SEGMENT_PROVENANCE_FIELDS) if (value?.[key] !== undefined) result[key] = JSON.parse(JSON.stringify(value[key]));
+  return result;
+}
+export function comparisonSegment(value = {}, side) {
+  if (!value) return {};
+  const result = { ...segmentProvenance(value), ...segmentProvenance(side === 'reference' ? value.personalReference || value.personal_reference : {}),
+    ...segmentProvenance(value[`${side}_segment`] || value[`${side}Segment`]) };
+  for (const key of SEGMENT_PROVENANCE_FIELDS) if (value[`${side}_${key}`] !== undefined) result[key] = JSON.parse(JSON.stringify(value[`${side}_${key}`]));
+  return result;
+}
+export function selectionProvenance(session = {}, side) {
+  const number = side === 'target' ? session.defaultTarget : session.defaultReference;
+  const range = session[`${side}_sample_range`];
+  const rows = side === 'target' ? session.laps || [] : session.reference_laps || session.laps || [];
+  const matches = rows.filter(row => row.lap_number === number && (!range || JSON.stringify(row.sample_range) === JSON.stringify(range)));
+  return { ...(matches.length === 1 ? segmentProvenance(matches[0]) : {}), ...comparisonSegment(session, side),
+    ...segmentProvenance(session.resolvedSelection?.[`${side}Segment`]) };
+}
+export const selectorBasis = game => game === 'lmu' ? 'LMU_SHARED_60HZ' : 'IRACING_NATIVE';
+export function selectorSupports(game, provenance = {}) {
+  const value = provenance || {};
+  return (!value.sample_basis || value.sample_basis === selectorBasis(game))
+    && (!value.range_end || value.range_end === 'INCLUSIVE')
+    && value.eligibility_authority !== 'NATIVE_DIAGNOSTIC_VALIDITY_UNKNOWN'
+    && (value.support_status === undefined || value.support_status === 'VERIFIED')
+    && (value.index_version === undefined || (typeof value.index_version === 'string' && value.index_version.endsWith('-basis2')));
+}
+export function requireSelectorBasis(game, ...segments) {
+  if (segments.some(value => !selectorSupports(game, value))) throw new Error('이 자료의 네이티브·미확인 표본 구간은 현재 비교에서 사용할 수 없습니다. 공유 분석 자료를 다시 선택해 주세요.');
+}
+export function lapChoice(lap) {
+  const range = sampleRange(lap?.sample_range);
+  return range ? `${lap.lap_number}@${range[0]}:${range[1]}${lap.sample_basis ? `#${lap.sample_basis}` : ''}` : String(lap?.lap_number ?? '');
+}
+export function parseLapChoice(value, rows = []) {
+  const exact = /^(\d+)@(\d+):(\d+)(?:#([A-Z0-9_]+))?$/.exec(String(value));
+  if (exact) {
+    const number = Number(exact[1]), range = sampleRange(exact.slice(2, 4).map(Number));
+    const matches = rows.filter(row => row.lap_number === number && JSON.stringify(row.sample_range) === JSON.stringify(range) && (!exact[4] || row.sample_basis === exact[4]));
+    return { number: matches.length > 1 ? null : number, range, ambiguous: matches.length > 1, provenance: { ...(matches.length === 1 ? segmentProvenance(matches[0]) : {}), ...(exact[4] ? { sample_basis: exact[4] } : {}) } };
+  }
+  const number = value === '' || value == null ? null : Number(value);
+  const matches = rows.filter(lap => lap.lap_number === number);
+  if (!Number.isFinite(number) || matches.length > 1) return { number: null, range: null, ambiguous: matches.length > 1 };
+  return { number, range: sampleRange(matches[0]?.sample_range), provenance: segmentProvenance(matches[0]) };
+}
+export function pickerLapChoice(value, rows = [], range = null, provenance = {}) {
+  if (value === '' || value == null) return '';
+  const parsed = parseLapChoice(value, rows);
+  return lapChoice({ lap_number: parsed.number ?? Number(value), sample_range: sampleRange(range) || parsed.range, ...segmentProvenance(provenance), ...parsed.provenance });
+}
+export function canonicalAnalysisIntent(context = {}) {
+  const referenceSelection = context.referenceSelection || (context.referenceLap == null ? 'AUTO' : 'MANUAL');
+  const automatic = referenceSelection === 'AUTO';
+  const signature = context.signature == null ? null : JSON.parse(JSON.stringify(context.signature));
+  const intent = {
+    intentVersion: 'analysis-request-v2', game: context.game || 'iracing', provider: context.provider || context.game || 'iracing', selectorBasis: context.selectorBasis || selectorBasis(context.game),
+    pipeline: context.pipeline || 'analyze', filename: canonicalSource(context.filename), signature,
+    targetSelection: context.targetSelection || (context.targetLap == null ? 'AUTO' : 'MANUAL'),
+    targetLap: context.targetLap ?? null, targetRange: sampleRange(context.targetRange),
+    targetSegment: segmentProvenance(context.targetSegment),
+    referenceSelection,
+    referenceSource: context.referenceSource ?? null,
+    referenceFilename: automatic ? null : canonicalSource(context.referenceFilename),
+    referenceSignature: automatic || context.referenceSignature == null ? null : JSON.parse(JSON.stringify(context.referenceSignature)),
+    referenceLap: automatic ? null : context.referenceLap ?? null, referenceRange: automatic ? null : sampleRange(context.referenceRange),
+    referenceSegment: automatic ? {} : segmentProvenance(context.referenceSegment),
+    referenceMode: context.referenceMode || 'LOCAL', references: [...(context.references || [])],
+    feedbackPhase: context.feedbackPhase || '', feedbackSpeed: context.feedbackSpeed || '', feedbackSymptom: context.feedbackSymptom || '',
+    setupMode: context.setupMode || 'EXPLORE', userFeedback: context.userFeedback || '',
+    sessionMode: context.sessionMode || 'BASELINE_3LAP', pitRule: context.pitRule || 'NOT_APPLICABLE',
+    persistMemory: Boolean(context.persistMemory), replaceMemoryMode: Boolean(context.replaceMemoryMode),
+  };
+  const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
+  return freeze(intent);
+}
+export function observedSupport(support) {
+  return support?.status === 'AVAILABLE' && Number.isFinite(support.sample_count) && support.sample_count > 0
+    && Number.isFinite(support.total_count) && support.total_count >= support.sample_count
+    && Number.isFinite(support.coverage) && support.coverage > 0 && support.coverage <= 1;
+}
+export function phaseUsable(corner, name) {
+  if (!corner || corner.measurement_usable === false || corner.issue_type === 'DATA_GAP' || corner.measurement_status === 'DATA_GAP' || corner.status === 'DATA_GAP'
+    || corner.quality?.status === 'DATA_GAP') return false;
+  const phases = corner.phases, phase = phases?.[name];
+  const supported = support => observedSupport(support) && support.required_channels?.includes('SessionTime')
+    && support.source_units?.SessionTime === 's' && Boolean(support.source_stage) && Boolean(support.window);
+  return phases?.observation_contract_version === OBSERVATION_CONTRACT && Number.isFinite(phase?.delta_s)
+    && supported(phase.support?.target) && supported(phase.support?.reference);
+}
+export function phaseDeviation(corner, deviation = corner?.first_deviation) {
+  return ['braking', 'rotation', 'drive'].every(name => phaseUsable(corner, name)) ? deviation : null;
 }
 
 export function comparisonContextLabel(file) {

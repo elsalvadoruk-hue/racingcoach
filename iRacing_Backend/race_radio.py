@@ -3,8 +3,9 @@ from collections import deque
 import math
 import logging
 import statistics
-from radio_policy import quiet_window, speech_ok, speech_seconds
-from spotter_context import TrafficApproach, PitBoxGuide, HazardWatch, progress
+import re
+from radio_policy import TrackSpeechWindows, quiet_window, speech_ok, speech_seconds, prepared_speech_budget, straight_speech_fits
+from spotter_context import position_observation, TrafficApproach, PitBoxGuide, HazardWatch, progress, lap_traffic_context
 from radio_audio import speech_fields
 import radio_phrases
 import radio_variations
@@ -14,6 +15,44 @@ from reentry_approach import ReentryApproach
 from fast_class_pass import FastClassPass
 from race_result import result_position
 from voice_alerts import category, clean, allowed, event_allowed
+
+
+def brief_attempt_relation(receipt, playback, *, has_candidate, actual_start=False):
+    """Pure S8 ownership classification; never admit identities by arrival order.
+
+    The eight slots include retired owners. Opaque identities are not parsed;
+    browser wall time only orders distinct attempts within the same owner.
+    """
+    entries = receipt.get('brief_attempts', ())
+    if playback is None:
+        return ('legacy-negative' if not actual_start and has_candidate and not entries
+                and receipt.get('brief_state') == 'pending' else 'invalid')
+    if not isinstance(playback, dict):
+        return 'invalid'
+    key, owner, created = (playback.get(name) for name in ('attempt_id', 'owner_generation', 'created_at'))
+    if (any(not isinstance(value, str) or not 1 <= len(value) <= 100
+            or re.fullmatch(r'[A-Za-z0-9:._-]+', value) is None for value in (key, owner))
+            or type(created) not in (int, float) or not math.isfinite(created) or not 0 <= created <= 4102444800
+            or type(playback.get('started')) is not bool
+            or playback.get('stage') not in ('routing', 'metadata', 'effect', 'play', 'playing')
+            or actual_start and playback.get('started') is not True):
+        return 'invalid'
+    known = next((entry for entry in entries if entry['id'] == key), None)
+    if known:
+        if (known['owner'], known['created']) != (owner, created):
+            return 'invalid'
+        if known['closed']:
+            return 'closed'
+        return 'matching' if not actual_start or has_candidate else 'invalid'
+    if not has_candidate:
+        return 'invalid'
+    if len(entries) >= 8:
+        return 'capacity-started' if actual_start else 'capacity-rejected'
+    if not actual_start:
+        return 'new-negative'
+    previous = receipt.get('brief_attempt')
+    return ('newer' if not previous or previous['owner'] == owner and created > previous['created']
+            else 'ambiguous')
 
 
 STATIC_CALLS = {
@@ -131,6 +170,9 @@ def fuel_low_limit(sample):
     laps = min(FUEL_LOW_LAPS, max(0, left)) if left is not None and sample.get('session_state') == 5 else FUEL_LOW_LAPS
     return max(FUEL_LOW_MIN_L, laps * use) if use is not None and use > 0 else FUEL_LOW_MIN_L
 
+HAZARD_COOLDOWN_S = 15.
+
+
 class RaceRadio:
     """Only real changes produce calls; uncertain gaps establish a new baseline."""
     POSITION_SETTLE_S = 5   # a place must hold this long before it is said
@@ -174,10 +216,12 @@ class RaceRadio:
         self._flag_observation = self._flag_observed_at = None
         self.flag_episodes = {}
         self.latest, self.metadata = {}, {}
+        self.lap_safety_revoked = False
         self.metadata_at = None
         self.pending = deque(pending, maxlen=48)
         self.last_sample = None
         self.sent = sent
+        self._expired_hazards = {}
         self.result = None
         self.finish_issued = False
         self.white_until, self.white_completed = 0, False
@@ -189,6 +233,7 @@ class RaceRadio:
         self.car_calls = {}
         self.traffic_call_gaps = {}
         self.laps = deque(maxlen=5)
+        self._revoked_lap = self._last_dry_lap = None
         self.briefed = False
         self.briefing_delivered = False
         self.start_armed = False   # the race's grid/formation was seen; green is said once, at the start
@@ -365,6 +410,9 @@ class RaceRadio:
             event['position_value'] = position
         self._deliveries[event['id']] = {'run_id': event['run_id'], 'serial': event['serial'],
                                         'key': event['key'], 'position': num(position), 'brief': brief, 'completed': False}
+        if brief is not None:
+            self._deliveries[event['id']].update(brief_state='pending', reserve_until=event['expires_at'],
+                                                brief_expires_at=event['expires_at'], brief_attempts=[])
         if plan_token is not None:
             self._deliveries[event['id']]['plan_token'] = plan_token
         if reentry is not None:
@@ -376,7 +424,70 @@ class RaceRadio:
         while len(self._deliveries) > 128:
             del self._deliveries[next(iter(self._deliveries))]
 
-    def delivery(self, identifier, status, *, dropped_parts=0, session_time=None):
+    def brief_in_flight(self, now):
+        return any(r.get('brief') and r['run_id'] == self.run_id and not r['completed']
+                   and now < max(r.get('reserve_until', 0), r.get('brief_uncertain_until', 0),
+                                 r.get('brief_consume_until', 0)) for r in self._deliveries.values())
+
+    def _brief_observation(self, identifier, receipt, status, playback, now, *, ack=False):
+        """Apply one pure ownership decision under the caller's existing live lock.
+
+        Return permission to consume Q, not proof of delivery. Negatives never
+        consume; only exact owned media can close its guard, not U or a fence.
+        """
+        has_candidate = self.get(identifier, now) is not None
+        cap = receipt['brief_expires_at'] + 40.
+        until = min(cap, now + 40.)
+        if ack and status is None:
+            owner = receipt.get('brief_attempt')
+            if not has_candidate or receipt['brief_state'] not in ('pending', 'started') or owner and owner['closed']:
+                return False
+            receipt.setdefault('brief_consume_until', until)
+            receipt.update(brief_state='ack_wait', reserve_until=max(receipt['reserve_until'], receipt['brief_consume_until']))
+            return True
+        starting = status == 'started' or ack and status == 'completed'
+        relation = brief_attempt_relation(receipt, playback, has_candidate=has_candidate, actual_start=starting)
+        if starting:
+            # Preserve bodyless legacy started, but never infer a restart.
+            if playback is None and not ack and has_candidate and receipt['brief_state'] == 'pending' and not receipt['brief_attempts']:
+                receipt.update(brief_state='started', reserve_until=until)
+                return False
+            if relation in ('ambiguous', 'capacity-started'):
+                receipt.setdefault('brief_uncertain_until', min(cap, max(receipt['reserve_until'], until,
+                                                                        receipt.get('brief_consume_until', 0))))
+                return False
+            if relation not in ('matching', 'newer'):
+                return False
+            if relation == 'newer':
+                previous = receipt.get('brief_attempt')
+                if previous:
+                    previous['closed'] = True
+                entry = {'id': playback['attempt_id'], 'owner': playback['owner_generation'],
+                         'created': playback['created_at'], 'closed': False}
+                receipt['brief_attempts'].append(entry)
+                receipt['brief_attempt'] = entry  # reference to one of the same eight slots
+                receipt.update(brief_state='started', reserve_until=until)
+            if ack:
+                receipt.setdefault('brief_consume_until', until)
+                receipt.update(brief_state='ack_wait', reserve_until=max(receipt['reserve_until'], receipt['brief_consume_until']))
+                return True
+            return False
+        if relation == 'new-negative':
+            receipt['brief_attempts'].append({'id': playback['attempt_id'], 'owner': playback['owner_generation'],
+                                             'created': playback['created_at'], 'closed': True})
+            if not receipt.get('brief_attempt') and not receipt.get('brief_consume_until'):
+                receipt.update(brief_state='terminal', reserve_until=0)
+        elif relation == 'matching':
+            owner = receipt.get('brief_attempt')
+            if owner and owner['id'] == playback['attempt_id']:
+                owner['closed'] = True
+                if not receipt.get('brief_consume_until'):
+                    receipt.update(brief_state='terminal', reserve_until=0)
+        elif relation == 'legacy-negative':
+            receipt.update(brief_state='terminal', reserve_until=0)
+        return False
+
+    def delivery(self, identifier, status, *, dropped_parts=0, session_time=None, playback=None, now=None):
         deferred = self.deferred_lap
         if (deferred and deferred['run_id'] == self.run_id
                 and identifier in (deferred.get('original_id'), deferred.get('deferred_id'))
@@ -391,6 +502,17 @@ class RaceRadio:
         receipt = self._deliveries.get(identifier)
         if not receipt or receipt['run_id'] != self.run_id or receipt['completed']:
             return None
+        if receipt['key'] == 'traffic_faster_behind' and status in ('started', 'interrupted'):
+            receipt['started'] = True
+        if receipt.get('brief'):
+            now = self.last_sample if now is None else now
+            now = 0 if now is None else now
+            if status == 'completed' and not dropped_parts:
+                receipt['brief_state'] = 'completed'
+                # A late completion supersedes any newer queued briefing.
+                self.pending = deque((e for e in self.pending if e['key'] != 'straight_brief' or e['id'] == identifier), maxlen=48)
+            elif status in ('started', 'cancelled', 'expired', 'interrupted', 'failed', 'muted') or dropped_parts:
+                self._brief_observation(identifier, receipt, 'failed' if dropped_parts else status, playback, now)
         episode = self.flag_episodes.get(receipt['key'])
         if episode and receipt.get('flag_episode') == episode['token']:
             if status == 'completed' and not dropped_parts:
@@ -466,12 +588,66 @@ class RaceRadio:
 
     def current_position(self):
         """The same verified value for standalone, straight and manual reports."""
+        if self.source_game == 'lmu' and self.metadata.get('position_source') == 'HELD':
+            return None
         if 'position_confirmed' in self.latest:
             return num(self.latest['position_confirmed'])
         if self.metadata.get('game') == 'iracing':
             from race_engineer import confirmed_position
             return confirmed_position(self.metadata, self.latest, self.metadata.get('sample_time'))
         return num(self.latest.get('class_position'))
+
+    def revoke_lmu_scoring(self, sample, metadata, now):
+        """At equal telemetry ET only withdraw evidence. Never refresh clocks or emit."""
+        if self.source_game != 'lmu' or sample.get('session_time') != self.latest.get('session_time'):
+            return
+        sample = {**self.latest, **sample}
+        self._revoke_lmu_lap(sample, self.latest)
+        held = sample.get('lmu_scoring_held') is True or (metadata or {}).get('position_source') == 'HELD'
+        # Keep the original flags for edge detection on the next advancing frame.
+        # A second update at this same ET cannot grant back a withdrawn window.
+        flags = num(sample.get('session_flags'))
+        danger = flags != self.latest.get('session_flags') and (flags is None or int(flags) & 0xC119)
+        had_hazard = bool(self.hazard.view(now))
+        self._check_hazards(sample, None, now, held)
+        if (held or danger or had_hazard and not self.hazard.view(now)
+                or TrackSpeechWindows._lap_driving(self.latest) and not TrackSpeechWindows._lap_driving(sample)):
+            self.lap_safety_revoked = True
+        if held:
+            self.metadata['position_source'] = 'HELD'
+            self.pit_box.reset()
+            self.pending = deque((e for e in self.pending if e['group'] != 'pit_box'), maxlen=48)
+        if held or sample.get('class_position') != self.latest.get('class_position'):
+            self.position_candidate = self.position_since = None
+            if not held or any(e['key'] == 'position' for e in self.pending):
+                self.position_changed = True
+            self.pending = deque((e for e in self.pending if e['key'] != 'position'
+                                  and e.get('position_value') is None), maxlen=48)
+
+    def _revoke_lmu_lap(self, sample, previous):
+        invalid = sample.get('lmu_lap_invalidated') is True or sample.get('lmu_count_lap_flag') in (0, 1)
+        # Scoring alone can withdraw the latest result, never replay the lap aggregate.
+        last = self.laps[-1] if self.laps else None
+        count = num(sample.get('lap_completed'))
+        if last and last is not self._revoked_lap:
+            # A normal rollover expires the call but keeps its measurement.
+            if count is None or count < last['lap'] or (count == last['lap'] and
+                    (invalid or sample.get('lap_last_s', last['time']) != last['time'])):
+                self._revoked_lap = last
+            if count != last['lap'] or self._revoked_lap is last:
+                self.pending = deque((e for e in self.pending if e['key'] != 'consistent'), maxlen=48)
+        if self.pending_lap and (invalid or sample.get('lap_completed') != self.pending_lap['lap']):
+            self.pending_lap = None
+        if not previous and not invalid:
+            return
+        changed = (invalid or sample.get('lap_completed') != previous.get('lap_completed')
+                   or sample.get('lap_last_s') != previous.get('lap_last_s'))
+        if not changed and sample.get('lap_best_s') == previous.get('lap_best_s'):
+            return
+        if self.deferred_lap and (changed or self.deferred_lap['best_s'] is not None):
+            self.deferred_lap = None
+        self.pending = deque((e for e in self.pending if not e.get('lap_delivery_key')
+                              or not changed and not e['key'].startswith('personal_best')), maxlen=48)
 
     def say(self, key, now, values=None, **options):
         """A varied engineer call: one of its wordings with the measured values filled in."""
@@ -484,6 +660,32 @@ class RaceRadio:
         # a local warning. Keep raw flags for other consumers; measured ahead
         # hazards, full-course caution and red use their own existing calls.
         return self.source_game != 'lmu'
+
+    def _check_hazards(self, sample, metadata, now, held):
+        # A local yellow still needs the location; a full-course caution or red does not.
+        racing = (sample.get('on_pit_road') is False and sample.get('session_state') == 4
+                  and not int(sample.get('session_flags') or 0) & 0xC011)
+        if not racing or held:
+            self.hazard.reset()
+        elif metadata is not None:
+            self.hazard.ingest(metadata, now, run_id=self.run_id, game=self.source_game)
+        if self.source_game == 'lmu':
+            self.hazard.recheck_first_lap(sample)
+        # A revoked episode can never revive an identifier already sent to media.
+        revoked = [e for e in self.pending if (e.get('condition') or (None,))[0] == 'hazard' and not self.valid(e, now)]
+        if revoked or self._expired_hazards:
+            # Expiry ends permission to play, not the cooldown for the same evidence.
+            active = {(h['idx'], h['kind'], h['evidence_epoch']) for h in self.hazard.view(now)}
+            for event in revoked:
+                key, episode = event['key'], event['condition'][1]
+                if self.sent.get(key) == event['at']:
+                    del self.sent[key]
+                    if now >= event['expires_at']:
+                        self._expired_hazards[episode] = event['at']
+            self._expired_hazards = {episode: at for episode, at in self._expired_hazards.items()
+                                     if episode in active and now - at < HAZARD_COOLDOWN_S}
+        revoked_ids = {e['id'] for e in revoked}
+        self.pending = deque((e for e in self.pending if e['id'] not in revoked_ids), maxlen=48)
 
     def ingest(self, sample, run_id, now, metadata=None, *, game=None):
         incoming_game = game if game in ('iracing', 'lmu') else (metadata or {}).get('game')
@@ -504,7 +706,14 @@ class RaceRadio:
             self.qualifying = 'qual' in str(metadata.get('session_type') or '').lower()
             self.open_qualifying = is_open_qualifying(metadata)
             self.quali_traffic.ingest(metadata, sample, now)
+        # LMU can hold scoring between metadata refreshes. Do not reuse the
+        # last position until a new scoring row replaces this private copy.
+        held = self.source_game == 'lmu' and (sample.get('lmu_scoring_held') is True
+                                              or self.metadata.get('position_source') == 'HELD')
+        if held:
+            self.metadata['position_source'] = 'HELD'
         previous = self.latest
+        self.lap_safety_revoked = False
         self.latest, self.last_sample = dict(sample), now
         self.reentry_approach.update(self, sample, metadata, now)
         self.fast_class_pass.update(self, sample, metadata, now)
@@ -525,6 +734,21 @@ class RaceRadio:
         self._qualifying_gap(sample, now)
         if self.traffic_enabled:
             nearby = self.traffic.view(now)['nearby']
+            # A short blue may clear before any flag is issued. Revoke only
+            # the pending attempt, so a still-closing car can qualify again.
+            if int(num(sample.get('session_flags')) or 0) & 0x20:
+                for event in tuple(self.pending):
+                    if event['key'] != 'traffic_faster_behind' or now >= event['expires_at']:
+                        continue
+                    idx = (event.get('car') or (None,))[0]
+                    if idx is None or not self._blue_covers_approach(idx, sample, now):
+                        continue
+                    receipt = self._deliveries.get(event['id'])
+                    if receipt and not receipt.get('started') and not receipt['completed']:
+                        self.pending.remove(event)
+                        key = (event['key'], idx)
+                        if self.sent.get(key) == event['at']:
+                            del self.sent[key]
             for car in nearby:
                 # One call for one approach. It starts again once the car got past or dropped back.
                 for said in [k for k in self.car_calls if k[0] == car['idx']]:
@@ -541,6 +765,8 @@ class RaceRadio:
             for car in nearby:
                 key = car['call_key'] or car.get('close_key')
                 if not key or (car['idx'], key) in self.car_calls:
+                    continue
+                if key == 'traffic_faster_behind' and self._blue_covers_approach(car['idx'], sample, now):
                     continue
                 side = CLASS_CALL_SIDES.get(key)
                 if side and self.class_notice_recent(car['idx'], side, sample['session_time']):
@@ -563,16 +789,12 @@ class RaceRadio:
             near = {car['idx'] for car in self.traffic.view(now)['nearby']}
             self.car_calls = {k: v for k, v in self.car_calls.items() if k[0] in near}
             self.traffic_call_gaps = {k: v for k, v in self.traffic_call_gaps.items() if k in self.car_calls}
-        # A local yellow still needs the location; a full-course caution or red does not.
-        racing = (sample.get('on_pit_road') is False and sample.get('session_state') == 4
-                  and not int(sample.get('session_flags') or 0) & 0xC011)
-        if not racing:
-            self.hazard.reset()
-        elif metadata is not None:
-            self.hazard.ingest(metadata, now)
+        self._check_hazards(sample, metadata, now, held)
         for hazard in self.hazard.view(now)[:1]:
-            self.emit(hazard['kind'], now, priority=2, ttl=3, condition=('hazard', (hazard['idx'], hazard['kind'])),
-                      cooldown=15, group='hazard')
+            episode = hazard['idx'], hazard['kind'], hazard['evidence_epoch']
+            if episode not in self._expired_hazards:
+                self.emit(hazard['kind'], now, priority=2, ttl=3, condition=('hazard', episode),
+                          cooldown=HAZARD_COOLDOWN_S, group='hazard')
         flags = num(sample.get('session_flags'))
         old_flags = self._flag_observation if self._flag_observed_at is not None and 0 <= now-self._flag_observed_at <= 2. else None
         if flags is not None:
@@ -693,7 +915,8 @@ class RaceRadio:
                 if old_laps > count >= laps_left and 0 < laps_left < 32767:
                     # Prefer the official flag when it carries the same information.
                     if not (flags is not None and int(flags) & {10: 0x800, 5: 0x1000, 1: 0x2}.get(count, 0)):
-                        self.emit(f'laps_{count}', now, f'내 차량 기준 {count}랩 남았다는 표시입니다.', condition=('laps_left', count), group='laps_remaining', cooldown=3600,
+                        basis = '선두' if self.source_game == 'lmu' else '내 차량'
+                        self.emit(f'laps_{count}', now, f'{basis} 기준 {count}랩 남았다는 표시입니다.', condition=('laps_left', count), group='laps_remaining', cooldown=3600,
                                   speech_text=self.wording('laps_left', laps=count))
 
     def _tire_advice_allowed(self, sample):
@@ -905,14 +1128,29 @@ class RaceRadio:
         elif lap != old_lap:
             self.pending_lap = None
             self.tainted = False
+        if self.source_game == 'lmu':
+            self._revoke_lmu_lap(s, p)
+            if self._revoked_lap and self._revoked_lap is self._last_dry_lap:
+                self.dry_laps.pop()
+                self._last_dry_lap = None
         completed = self.pending_lap
         if completed and lap == completed['lap']:
             last = num(s.get('lap_last_s'))
             current, old_current = num(s.get('lap_current_s')), num(p.get('lap_current_s'))
             timer_reset = current is not None and old_current is not None and current < 3 and old_current > current + 5
+            if timer_reset:
+                completed['timer_reset'] = True
+            # A reset may precede publication of the new time. Never read
+            # the previous lap back while the scoring row still belongs to it.
+            repeat = completed.get('timer_reset') and last == completed['old_last']
+            if repeat and 'lap_workload_in_s' in s:
+                own = next((car for car in self.metadata.get('cars') or []
+                            if car.get('idx') == self.metadata.get('player_idx')), {})
+                repeat = (own.get('lap_completed') == lap and num(own.get('last_lap_s')) == last
+                          and position_observation(self.metadata, s.get('session_time'))['status'] == 'CURRENT')
             if now - completed['at'] > 3:
                 self.pending_lap = None
-            elif last is not None and 0 < last < 3600 and (last != completed['old_last'] or timer_reset):
+            elif last is not None and 0 < last < 3600 and (last != completed['old_last'] or repeat):
                 self.pending_lap = None
                 # The whole lap in one call, so its parts do not crowd each other out:
                 # the time (or the session best), the pace against recent laps, the place.
@@ -923,6 +1161,11 @@ class RaceRadio:
                 parts = [self.wording('personal_best_read' if record else 'lap_time_read', lap=last)]
                 categories = [category(key)]
                 screen = [f'이번 세션 최고 기록입니다. {duration(last)}.' if record else f'{int(lap)}랩, {duration(last)}입니다.']
+                # Replace only when appending a clean lap. Exposing an older tail
+                # in between would make stint tracking count that lap twice.
+                if completed['clean'] and self._revoked_lap:
+                    self.laps.pop()
+                    self._revoked_lap = None
                 if completed['clean'] and not record and len(self.laps) >= 3:
                     delta = last - statistics.median(l['time'] for l in self.laps)
                     if abs(delta) >= .7:
@@ -932,7 +1175,13 @@ class RaceRadio:
                 # Position scoring often catches up just after the line. Keep lap
                 # calls about the completed lap; the settled position has its own call.
                 window = num(s.get('speech_window_s'))
-                compact_lap = not speech_ok(s) or (window is not None and window < speech_seconds(' '.join(parts)) + .5)
+                # Without a forecast, keep the official number separate from
+                # optional pace commentary. Keep mixed calls on long straights.
+                live_time = 'lap_workload_in_s' in s and allowed(category(key), self.alerts, self.wall_alerts)
+                compact_lap = ((live_time and window is None)
+                               or lap_traffic_context(self.metadata, s.get('session_time'), immediate=live_time)
+                               in ('REAR_ONLY', 'FRONT_NEAR')
+                               or not speech_ok(s) or (window is not None and window < speech_seconds(' '.join(parts)) + .5))
                 if compact_lap:
                     # Existing complete numeric recording, with its normal voice
                     # selection. Preserve the two-second start deadline and do not
@@ -946,8 +1195,14 @@ class RaceRadio:
                               condition=('lap', lap), group='lap_time', cooldown=0,
                               speech_text=' '.join(parts), speech_parts=parts, part_categories=categories, screen_parts=screen,
                               immediate=True)
+                token = f'{self.run_id}:lap:{int(lap)}:{completed["at"]}'
+                if event:
+                    if live_time:
+                        event['condition'] = ('official_lap', (lap, last, best if record else None))
+                    event['lap_delivery_key'] = token
+                    event['lap_content'] = ('numeric_only' if event['alert_categories'] == [category(key)]
+                                            and len(event.get('speech_parts') or [event.get('speech_text')]) == 1 else 'mixed')
                 if completed['clean']:
-                    token = f'{self.run_id}:lap:{int(lap)}:{completed["at"]}'
                     self.deferred_lap = dict(run_id=self.run_id, game=self.source_game, lap=lap,
                         time_s=last, best_s=best if record else None, key=key, token=token,
                         original_id=event['id'] if event else None, deferred_id=None, started_id=None,
@@ -956,13 +1211,13 @@ class RaceRadio:
                         text=screen[0], speech=radio_phrases.build('personal_best_read' if record else 'lap_time_read',0,lap=last)['text'],
                         promoted=False)
                     if event:
-                        event['lap_delivery_key'] = token
                         self.track_delivery(event)
                 if completed['clean']:
                     self.laps.append({'lap': lap, 'time': last, 'incidents': incidents})
                     wet = num(s.get('track_wetness'))
                     if wet is not None and 1 <= wet <= 2:
                         self.dry_laps.append(last)
+                        self._last_dry_lap = self.laps[-1]
                     recent = list(self.laps)[-3:]
                     if (len(recent) == 3 and all(b['lap'] == a['lap'] + 1 for a, b in zip(recent, recent[1:]))
                             and max(l['time'] for l in recent) - min(l['time'] for l in recent) <= .3):
@@ -978,9 +1233,10 @@ class RaceRadio:
                 self.emit('incident', now, f'인시던트 누적 {int(incidents)}점입니다.', condition=('incidents', incidents), cooldown=8)
             if incidents - old_incidents >= 2:
                 self.damage_check_at = now + 4
-            if incidents >= 4 and len(self.laps) >= 2:
-                recent = [l['incidents'] for l in self.laps if l['incidents'] is not None]
-                if recent and incidents - min(recent) >= 4:
+            if incidents >= 4:
+                clean_laps = [l for l in self.laps if l is not self._revoked_lap]
+                recent = [l['incidents'] for l in clean_laps if l['incidents'] is not None]
+                if len(clean_laps) >= 2 and recent and incidents - min(recent) >= 4:
                     self.emit('incident_coaching', now, '최근 완주랩 사이에 인시던트가 늘었습니다. 원인은 아직 확인되지 않았습니다. 다음 랩은 평소보다 여유를 두고 달리고, 주행 후 문제 구간을 함께 확인하겠습니다.', role='coach', delay=6, cooldown=180, condition=('racing', None))
 
     def _defer_lap(self, now):
@@ -1003,7 +1259,7 @@ class RaceRadio:
             alert_category=category(candidate['key']))
         if event:
             candidate['deferred_id'] = event['id']
-            event.update(deferred_lap=True,lap_delivery_key=candidate['token'],
+            event.update(deferred_lap=True,lap_content='numeric_only',lap_delivery_key=candidate['token'],
                          original_event_id=candidate['original_id'],completed_lap=candidate['lap'])
             self.track_delivery(event)
 
@@ -1121,6 +1377,17 @@ class RaceRadio:
                 return True
         return False
 
+    def _blue_covers_approach(self, idx, sample, now):
+        if not self.allows('blue') or not self._blue_flag_active(sample, now):
+            return False
+        # Give the official flag its hold interval. Once issued, only its
+        # identified contacts yield; new arrivals can still be announced.
+        if not self.blue_called:
+            return now - self.sent.get('blue', -math.inf) >= 10
+        return any(event['key'] == 'blue' and now < event['expires_at']
+                   and idx in (event.get('class_notice') or {}).get('cars', ())
+                   for event in self.pending)
+
     def _blue_flag(self, sample, now):
         if (num(sample.get('session_flags')) is None and self._flag_observed_at is not None
                 and 0 <= now-self._flag_observed_at <= 2. and sample.get('on_pit_road') is False):
@@ -1182,6 +1449,8 @@ class RaceRadio:
                             for car in self.traffic.view(now)['nearby']))
 
     def valid(self, event, now):
+        if self.lap_safety_revoked and event.get('lap_delivery_key'):
+            return False
         if event.get('key') == 'yellow' and not self._local_yellow_allowed():
             return False
         if event.get('key') == 'white' and self.white_completed:
@@ -1229,6 +1498,8 @@ class RaceRadio:
             return getattr(self,'driving_valid',lambda token,stamp:False)(value,now)
         if kind == 'driving_result':
             return getattr(self,'driving_result_valid',lambda token,stamp:False)(value,now)
+        if kind == 'tc_exit':
+            return getattr(self,'tc_exit_valid',lambda *_:False)(value, now, event['speech_text'])
         if kind == 'wheelspin':
             return getattr(self,'wheelspin_valid',lambda *_:False)(value, now, event['speech_text'])
         if kind == 'wet_abs':
@@ -1255,7 +1526,8 @@ class RaceRadio:
                 abs(current.get(key, 0) - told.get(key, 0)) <= 1.
                 for key in ('front_s', 'rear_s', 'delay_s'))
         if kind == 'traffic':
-            if value[1] == 'traffic_faster_behind' and (value[0], value[1]) in self.car_calls:
+            if value[1] == 'traffic_faster_behind' and ((value[0], value[1]) in self.car_calls
+                    or self._blue_covers_approach(value[0], s, now)):
                 return False
             side = CLASS_CALL_SIDES.get(value[1])
             if side and self.class_notice_recent(value[0], side, s.get('session_time')):
@@ -1269,11 +1541,21 @@ class RaceRadio:
         if kind == 'close':
             return self.traffic_enabled and any(c['idx'] == value and c.get('close') for c in self.traffic.view(now)['nearby'])
         if kind == 'straight':
-            # A status line for a long straight is only worth starting while enough of it is left.
+            if event.get('brief_audio_timing') is not None:
+                timing = event['brief_audio_timing']
+                generation = timing.get('selection_generation')
+                if generation is not None and generation != getattr(self, 'brief_audio_generation', lambda *_: None)(event['engineer']):
+                    return False
+                required = prepared_speech_budget(timing, event['engineer'], getattr(self, 'brief_playback', None))
+                return (straight_speech_fits(s, required, now - self.last_sample)
+                        and s.get('on_pit_road') is False and s.get('session_state') == 4
+                        and num(s.get('session_flags')) is not None and not int(s['session_flags']) & 0xC119
+                        and s.get('car_left_right') not in (2, 3, 4, 5, 6) and quiet_window(s))
+            # Legacy events retain their original validity threshold.
             ahead = num(s.get('workload_in_s'))
             return ahead is not None and ahead >= value and s.get('on_pit_road') is False
         if kind == 'hazard':
-            return any((h['idx'], h['kind']) == value for h in self.hazard.view(now))
+            return any((h['idx'], h['kind'], h['evidence_epoch']) == value for h in self.hazard.view(now))
         if kind == 'corner_ahead':
             pct = num(s.get('distance_pct'))
             # The browser may already hold this event when new geometry clears the coach.
@@ -1294,11 +1576,18 @@ class RaceRadio:
         if kind == 'overspeed': return s.get('on_pit_road') is True and num(s.get('speed_mps')) is not None and num(self.metadata.get('pit_speed_limit_kph')) is not None and s['speed_mps'] * 3.6 > self.metadata['pit_speed_limit_kph'] + PIT_SPEED_MARGIN_KPH
         if kind == 'limiter_off': return s.get('on_pit_road') is True and num(s.get('engine_warnings')) is not None and not int(s['engine_warnings']) & 0x10
         if kind == 'pre_race': return s.get('session_state') in (1, 2, 3)
-        if kind == 'formation': return s.get('session_state') == 3 and s.get('on_pit_road') is False
+        if kind == 'formation':
+            return (s.get('session_state') == 3 and s.get('on_pit_road') is False
+                    and s.get('lmu_scoring_held') is not True
+                    and not (self.source_game == 'lmu' and self.metadata.get('position_source') == 'HELD'))
         if kind == 'racing': return s.get('session_state') == 4
         if kind == 'time_left':
             remaining = num(s.get('session_time_remaining_s'))
             return s.get('session_state') == 4 and remaining is not None and value[0] - value[1] <= remaining <= value[0]
+        if kind == 'official_lap':
+            lap, last, best = value
+            return (s.get('lap_completed') == lap and num(s.get('lap_last_s')) == last
+                    and (best is None or num(s.get('lap_best_s')) == best))
         if kind == 'lap': return s.get('lap_completed') == value
         if kind == 'position': return (str(self.metadata.get('session_type') or '').strip().lower() == 'race'
                                        and self.current_position() == value and s.get('session_state') == 4)
@@ -1314,9 +1603,44 @@ class RaceRadio:
                   and self.rain_event != (e['id'], self.rain_heard)]
         # On the formation lap the driver weaves and brakes to warm the car, and has time to listen.
         calm = self.latest.get('session_state') == 3
+        s = self.latest
+        flags, ahead, hold = num(s.get('session_flags')), num(s.get('lap_workload_in_s', s.get('workload_in_s'))), num(s.get('speech_hold_s'))
+        numeric_brief = 'lap_workload_in_s' in s
+        traffic = lap_traffic_context(self.metadata, s.get('session_time'), immediate=numeric_brief)
+        current_strict = (not self.lap_safety_revoked and s.get('on_track') is True and s.get('is_replay') is False
+                          and s.get('on_pit_road') is False and s.get('session_state') == 4
+                          and s.get('car_left_right') == 1 and flags is not None and not int(flags) & 0xC119
+                          and num(s.get('speed_mps')) is not None and s['speed_mps'] > 2 and quiet_window(s))
+        strict_ahead = num(s.get('workload_in_s'))
+        selected_ahead = (ahead if traffic == 'CLEAR' else strict_ahead if traffic == 'REAR_ONLY' else None) if numeric_brief else ahead
+        # Only the one short official time can start without a forecast.
+        # All current driving, scoring and danger checks still apply.
+        immediate_safe = (numeric_brief and current_strict and traffic in ('CLEAR', 'REAR_ONLY', 'FRONT_NEAR')
+                          and self.source_game in ('iracing', 'lmu')
+                          and TrackSpeechWindows._lap_driving(s)
+                          and position_observation(self.metadata, s.get('session_time'))['status'] == 'CURRENT'
+                          and not self.hazard.view(now))
+        lap_window = {'traffic': traffic,
+                      'basis': 'measured_numeric_brief' if numeric_brief else 'strict_legacy',
+                      'single_lap': 'lap_workload_in_s' in s and s.get('speech_learned_laps') == 1,
+                      'preparable': not self.lap_safety_revoked and traffic == 'CLEAR' and s.get('lap_preparation_ready') is True,
+                      'strict_safe': current_strict and strict_ahead is not None and strict_ahead > max(0., hold if hold is not None else 1.),
+                      'safe': current_strict and selected_ahead is not None and selected_ahead > max(0., hold if hold is not None else 1.)}
+        if numeric_brief:
+            lap_window['immediate_safe'] = immediate_safe
+            if immediate_safe:
+                # Bind start permission to this official event. The road state
+                # remains independent of its deadline once media has started.
+                lap_window['immediate_id'] = next((e['id'] for e in events
+                    if e.get('immediate') and e.get('lap_content') == 'numeric_only'
+                    and e['key'] in ('lap_time', 'personal_best') and e['priority'] == 1), None)
         return {'events': events, 'quiet': calm or speech_ok(self.latest), 'brief_quiet': calm or speech_ok(self.latest, brief=True), 'serial': self.serial, 'run_id': self.run_id,
+                'lap_window': lap_window,
                 'speech_window_s': self.latest.get('speech_window_s'), 'speech_learned_laps': self.latest.get('speech_learned_laps', 0),
                 'workload_in_s': self.latest.get('workload_in_s'), 'speech_hold_s': self.latest.get('speech_hold_s'),
+                **({'lap_workload_in_s': s['lap_workload_in_s']} if 'lap_workload_in_s' in s else {}),
+                'source_age_s': now - self.last_sample if self.last_sample is not None else None,
+                **({'corner_in_s': self.latest['corner_in_s']} if 'corner_in_s' in self.latest else {}),
                 **({'brief_workload_in_s': self.latest['brief_workload_in_s']} if 'brief_workload_in_s' in self.latest else {}),
                 'session_time': self.latest.get('session_time'), 'lap_number': self.latest.get('lap_number'), 'distance_pct': self.latest.get('distance_pct'),
                 'connected': self.last_sample is not None and 0 <= now - self.last_sample < .5,
@@ -1327,8 +1651,18 @@ class RaceRadio:
     def get(self, identifier, now):
         return next((dict(e) for e in self.pending if e['id'] == identifier and self.valid(e, now)), None)
 
-    def ack(self, identifier, now):
+    def ack(self, identifier, now, *, status=None, playback=None):
         event = self.get(identifier, now)
+        receipt = self._deliveries.get(identifier)
+        if (event and receipt and receipt.get('brief') and receipt['run_id'] == self.run_id
+                and not receipt['completed']):
+            if not self._brief_observation(identifier, receipt, status, playback, now, ack=True):
+                return False
+        if receipt and receipt.get('brief') and status not in (None, 'completed'):
+            # A late exact negative may close its G even after Q was withdrawn.
+            if not event and receipt['run_id'] == self.run_id and not receipt['completed']:
+                self._brief_observation(identifier, receipt, status, playback, now, ack=True)
+            return False
         if event:
             if event['key'] == 'briefing':
                 self.briefing_delivered = True

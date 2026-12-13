@@ -1,7 +1,10 @@
 """Independent microphone shortcuts sharing the existing native input pump."""
 import asyncio
+import logging
 import json
 import time
+
+from wheel_input import MAX_PRESS_AGE, Timing
 
 from fastapi import HTTPException, WebSocketDisconnect
 from radio_buttons import HID, keyboard
@@ -75,6 +78,7 @@ class SpeechShortcuts:
         self.game = None
         self.primed = False
         self.rows, self.revision = rows, value['revision']
+        self.refresh_input()
         return value
 
     def shortcuts(self):
@@ -82,6 +86,21 @@ class SpeechShortcuts:
             return []
         return [(value['code'], *binding) for value in self.rows.values() if value
                 for binding in [keyboard(value['code'])] if binding]
+
+    def refresh_input(self):
+        refresh = getattr(self.buttons, 'refresh_input', None)
+        if refresh:
+            refresh()
+
+    def reset_overflow(self):
+        # Cancel even a queued release whose preceding down may be on the wire.
+        for queue, channel in self.listeners.items():
+            active = self.down[channel] or not queue.empty()
+            while not queue.empty():
+                queue.get_nowait()
+            if active:
+                queue.put_nowait({'type': 'ptt', 'down': False, '_queued_mono': time.monotonic()})
+        self.down = {'local': False, 'cloud': False}
 
     def release(self):
         for channel in self.down:
@@ -96,14 +115,38 @@ class SpeechShortcuts:
                 # release. Keep the bounded recent edges in their original order.
                 if q.full():
                     q.get_nowait()
-                q.put_nowait({'type': 'ptt', 'down': down, '_queued_mono': time.monotonic()})
+                item = {'type': 'ptt', 'down': down, '_queued_mono': time.monotonic()}
+                if down:
+                    item['_pressed'] = getattr(self, '_began', None)
+                    if item['_pressed'] is None:
+                        item['_pressed'] = time.perf_counter()
+                if getattr(self, '_os_wait', None) is not None:
+                    stamp = self._os_wait
+                    if isinstance(stamp, Timing):
+                        item['_handoff_ms'] = max(0., (time.perf_counter() - stamp.decoded_at) * 1000)
+                        if stamp.read_at is not None:
+                            item['_decode_ms'] = max(0., (stamp.decoded_at - stamp.read_at) * 1000)
+                        stamp = stamp.os_ms
+                    item['_os_wait'] = stamp
+                q.put_nowait(item)
 
-    def poll_batch(self, states, held, game, capturing=False):
+    def poll_batch(self, states, held, game, capturing=False, *, waits=(), began=None):
+        self._began = began
+        try:
+            self._poll_states(states, held, game, capturing, waits)
+        finally:
+            self._began = None
+
+    def _poll_states(self, states, held, game, capturing, waits):
         # Initial attachment and game changes still prime from the final held
         # state. Old reports must not start a microphone already held on attach.
         if self.primed and game == self.game:
-            for state in states:
-                self.poll(state, game, capturing)
+            for index, state in enumerate(states):
+                self._os_wait = waits[index] if not capturing and index < len(waits) else None
+                try:
+                    self.poll(state, game, capturing)
+                finally:
+                    self._os_wait = None
         self.poll(held, game, capturing)
 
     def poll(self, held, game, capturing=False):
@@ -126,12 +169,16 @@ class SpeechShortcuts:
     async def listen(self, socket, channel):
         self.settings()
         await socket.accept()
+        if getattr(self.buttons, '_closing', False):
+            await socket.close(code=1012)
+            return
         q = asyncio.Queue(maxsize=16)
         if not self.listeners:
             self.game = None
             self.primed = False
         self.listeners[q] = channel
         self.buttons.clients[q] = False
+        self.refresh_input()
         if self.buttons.task is None or self.buttons.task.done():
             self.buttons.task = asyncio.create_task(self.buttons.pump())
         closed = asyncio.create_task(socket.receive())
@@ -145,11 +192,28 @@ class SpeechShortcuts:
                         break
                     event = item.result()
                     if event.get('type') == 'ptt' or 'error' in event:
+                        pressed = event.pop('_pressed', None)
+                        if pressed is not None and time.perf_counter() - pressed >= MAX_PRESS_AGE:
+                            logging.getLogger(__name__).warning('Stale PTT start discarded before send')
+                            continue
                         queued = event.pop('_queued_mono', None)
                         if queued is not None:
                             event['queue_ms'] = round(min(120000., max(0., (time.monotonic() - queued) * 1000)), 3)
                             event['sent_at'] = time.time()
+                        os_wait = event.pop('_os_wait', None)
+                        handoff = event.pop('_handoff_ms', None)
+                        decode = event.pop('_decode_ms', None)
                         await socket.send_json(event)
+                        if 'error' in event:
+                            break
+                        if os_wait is not None and queued is not None:
+                            logging.getLogger(__name__).info(
+                                'PTT edge=%s os_to_poll_ms=%d queue_ms=%.1f sent_at=%.3f'
+                                ' decode_ms=%s handoff_ms=%s',
+                                'down' if event['down'] else 'up', os_wait,
+                                event['queue_ms'], event['sent_at'],
+                                round(decode, 2) if decode is not None else None,
+                                round(handoff, 2) if handoff is not None else None)
                 finally:
                     item.cancel()
         except (WebSocketDisconnect, RuntimeError, OSError):
@@ -158,11 +222,13 @@ class SpeechShortcuts:
             closed.cancel()
             self.listeners.pop(q,None)
             self.buttons.clients.pop(q,None)
+            self.refresh_input()
 
 
 def register(router, coach, buttons):
     service = SpeechShortcuts(buttons)
     buttons.speech_inputs = service
+    coach.live.button_input = buttons
     coach.live.speech_shortcuts_managed = True
 
     @router.get('/speech-shortcuts')

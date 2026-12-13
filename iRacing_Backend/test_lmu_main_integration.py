@@ -1,11 +1,11 @@
 """Main-app LMU composition without game access, personal stores or DuckDB."""
 import builtins
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from fastapi.testclient import TestClient
 
@@ -34,7 +34,15 @@ class LmuMainIntegrationTests(unittest.TestCase):
                 raise ModuleNotFoundError('DuckDB deliberately absent')
             return original_import(name, *args, **kwargs)
 
+        probed, closed = [], []
+        real_close = SharedMemorySource.close
+
+        def track_close(source):
+            real_close(source)
+            closed.append(source)
+
         def not_built(self):
+            probed.append(self)
             raise LmuLiveUnavailable('NATIVE_NOT_BUILT', 'build first')
 
         with tempfile.TemporaryDirectory() as temp:
@@ -42,13 +50,20 @@ class LmuMainIntegrationTests(unittest.TestCase):
             source = root / 'recording.duckdb'
             source.write_bytes(b'not opened without optional dependency')
             store = root / 'lmu-practice.sqlite3'
-            with (patch.dict(os.environ, {'LMU_TELEMETRY_DIRS': str(root), 'IRACING_LMU_READER': 'bridge'}),
+            sdk_dir = root / 'sdk'
+            with (patch.dict(os.environ, {'LMU_TELEMETRY_DIRS': str(root), 'IRACING_LMU_READER': 'bridge',
+                                          'LMU_SDK_DIR': str(sdk_dir)}),
+                  patch('lmu_bridge_downloads.downloads.status', autospec=True,
+                        return_value={'state': 'CONNECTION_NEEDED'}) as download_status,
+                  patch('lmu_irsdk._shared', None),
                   patch('builtins.__import__', side_effect=without_duckdb),
                   patch.object(LmuPracticeStore, '__init__', lambda self: setattr(self, 'path', store)),
+                  patch('lmu_bridge_downloads.downloads.request', side_effect=AssertionError('no download')) as request,
                   patch.object(SharedMemorySource, 'probe', not_built),
+                  patch.object(SharedMemorySource, 'close', track_close),
                   patch.object(SharedMemorySource, 'open', side_effect=AssertionError('game attach forbidden')) as attach):
                 app = create_application('test', idle_lifespan, Mock(status=Mock(return_value={'state': 'STOPPED'})))
-                with TestClient(app) as client:
+                with closing(TestClient(app)) as client, client:
                     status = client.get('/api/lmu/status')
                     self.assertEqual(status.status_code, 200)
                     self.assertEqual(status.json()['dependency'], 'MISSING')
@@ -63,6 +78,36 @@ class LmuMainIntegrationTests(unittest.TestCase):
                     cors = client.options('/api/lmu/status', headers={
                         'Origin': 'http://localhost:24157', 'Access-Control-Request-Method': 'GET'})
                     self.assertEqual(cors.headers['access-control-allow-origin'], 'http://localhost:24157')
+                    download_status.assert_called_once_with(sdk_dir.resolve())
+
+                    with self.subTest(fallback='READY'):
+                        download_status.return_value = {'state': 'READY'}
+                        bridge = client.get('/api/lmu/status').json()['bridge']
+                        self.assertEqual(bridge['state'], 'CONNECTION_DOWNLOAD_FAILED')
+
+                    with self.subTest(fallback='unexpected'):
+                        defect = RuntimeError('unexpected status failure')
+                        download_status.side_effect = defect
+                        with self.assertRaises(RuntimeError) as raised:
+                            client.get('/api/lmu/status')
+                        self.assertIs(raised.exception, defect)
+
+                    with self.subTest(fallback='SDK_UNAVAILABLE'):
+                        # The probe found no bridge. The SDK vanished before the status lookup.
+                        download_status.side_effect = LmuLiveUnavailable('SDK_UNAVAILABLE', 'headers disappeared')
+                        response = client.get('/api/lmu/status')
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json()['dependency'], 'MISSING')
+                        self.assertEqual(response.json()['bridge'], {
+                            'state': 'SDK_UNAVAILABLE', 'message': 'headers disappeared',
+                            'sdk_dir': str(sdk_dir.resolve()), 'buildable': False, 'reader': 'bridge',
+                        })
+                self.assertTrue(client.is_closed)
+                self.assertEqual(download_status.call_args_list, [call(sdk_dir.resolve())] * 4)
+                self.assertEqual(len(probed), 4)
+                self.assertEqual(len(set(probed)), 4)
+                self.assertEqual(closed, probed)
+                request.assert_not_called()
                 attach.assert_not_called()
                 self.assertFalse(store.exists())
                 self.assertEqual(source.read_bytes(), b'not opened without optional dependency')

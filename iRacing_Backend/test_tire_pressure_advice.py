@@ -167,11 +167,12 @@ class AdviceVoiceTests(unittest.TestCase):
         now = [0.]
         advisor = TireAdvisor(clock=lambda: now[0])
         advisor.offer('advice_garage', 'session', garage=True)
-        event = advisor.current(0.)
-        self.assertEqual(event['text'], ADVICE_PHRASES['advice_garage'])
-        self.assertFalse(event['quiet'])  # no garage observation yet
+        self.assertIsNone(advisor.current(0.))  # no owned source yet
         garage = replace(snapshot(0.), active=False, in_garage=True)
         advisor.observe(garage.to_dict(), enabled=True)
+        advisor.offer('advice_garage', 'session', garage=True)
+        event = advisor.current(0.)
+        self.assertEqual(event['text'], ADVICE_PHRASES['advice_garage'])
         self.assertTrue(advisor.current(0.)['quiet'])
         self.assertTrue(advisor.ack(event['id'], 0.))
         advisor.offer('advice_garage', 'session', garage=True)
@@ -198,19 +199,26 @@ class ControllerAdviceTests(unittest.TestCase):
         store.db.execute("INSERT INTO tire_stints(run,data,coach_run) VALUES('r',?,'')", (json.dumps(row),)); store.db.commit(); store.close()
         controller._targets().save('mclaren720sgt3', {'pressure_low_bar': 1.8, 'pressure_high_bar': 1.9})
         # Setup at 150 kPa, below what the 185 kPa target needs: a raise, so the voice call is queued.
-        garage = replace(snapshot(0.), active=False, in_garage=True, fixed_setup=False, track_temp_c=30.,
+        import time
+        garage = replace(snapshot(time.monotonic()), active=False, in_garage=True, fixed_setup=False, track_temp_c=30.,
                          cold_pressure_kpa=dict.fromkeys(WHEELS, 150.))
+        controller.snapshot=garage
+        controller.current={'car_path':garage.car}
+        controller.advisor.observe(garage.to_dict(),enabled=True)
         controller._compute_advice(garage, 'garage')
         status = controller.status()
         self.assertEqual((status['advice']['status'], status['advice']['kind']), ('ready', 'garage'))
         written = [json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
         sent = [line for line in written if line.get('action') == 'advice']
-        self.assertEqual(sent[-1]['values']['FL'], f"{status['advice']['wheels']['FL']['cold_kpa'] / 100:.2f}")
+        self.assertEqual(sent[-1]['advisory']['values']['FL'], f"{status['advice']['wheels']['FL']['cold_kpa'] / 100:.2f}")
         self.assertEqual(controller.advisor.advice_event['key'], 'advice_garage')
         self.assertEqual(controller._advice_kind(garage), 'garage')
         # Already at the advised pressure: shown on screen, but no voice call.
         controller.advisor.advice_event = None
-        controller._compute_advice(replace(garage, cold_pressure_kpa=dict.fromkeys(WHEELS, status['advice']['wheels']['FL']['cold_kpa'])), 'garage')
+        garage=replace(garage, cold_pressure_kpa=dict.fromkeys(WHEELS, status['advice']['wheels']['FL']['cold_kpa']))
+        controller.snapshot=garage
+        controller.advisor.observe(garage.to_dict(),enabled=True)
+        controller._compute_advice(garage, 'garage')
         self.assertEqual(controller.status()['advice']['action'], 'keep')
         self.assertIsNone(controller.advisor.advice_event)
         self.assertIsNone(controller._advice_kind(replace(garage, in_garage=False, active=False)))

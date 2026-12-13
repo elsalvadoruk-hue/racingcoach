@@ -28,7 +28,7 @@ def validate_profile(profile):
         raise ValueError('지원하지 않는 압력 프로필입니다.')
     from .vehicle_dash import canonical_car
     if canonical_car(profile.get('car_path')) is None:
-        raise ValueError('현재 GT3 11종과 Porsche Cup 992.2를 지원합니다.')
+        raise ValueError('현재 GT3 12종과 Porsche Cup 992.2를 지원합니다.')
     dimensions = profile.get('image_size')
     if (not isinstance(dimensions, list) or len(dimensions) != 2
             or any(type(v) is not int or not 1 <= v <= 20000 for v in dimensions)):
@@ -297,6 +297,12 @@ class WindowsPressureOcr:
                     # the gap in 50's 5, making it look like 60.
                     variants=[(gray,2.0,1,0),(gray,3.0,1,0),
                               (mask,3.0,1,0),(mask,4.0,1,0)]
+            elif car=='lamborghinitemerariogt3':
+                # The verified RACE1 crop has thin LCD glyphs next to cell
+                # borders. Remove borders and check two glyph aspect ratios;
+                # keep the existing numeric consensus/conflict rules below.
+                mask=digit_mask(gray)
+                variants=[(mask,scale,stretch,0) for stretch in (1.,1.3) for scale in (2.,3.,4.)]
             elif car in ('audir8lmsevo2gt3','chevyvettez06rgt3'):
                 # Cell outlines are mistaken for 1s, while low-resolution
                 # antialiased text can lose a leading digit. Remove the real

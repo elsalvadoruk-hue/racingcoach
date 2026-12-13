@@ -20,7 +20,7 @@ class PersonalReferenceTests(unittest.TestCase):
         path = self.root / name
         path.write_bytes(name.encode())
         self.index.index_recording('IRACING', path, self.key, [
-            {'lap': 3, 'eligible': True, 'lap_time_s': seconds, 'conditions': conditions},
+            {'lap': 3, 'sample_range': [100,199], 'eligible': True, 'lap_time_s': seconds, 'conditions': conditions},
             {'lap': 4, 'eligible': False, 'lap_time_s': 1, 'conditions': conditions}])
         return path
 

@@ -312,10 +312,13 @@ class IntegrationTests(unittest.TestCase):
         wall.paces = {0: deque([100., 100., 100.]), 1: deque([100., 100., 100.])}
         # Four measured start-line gaps, with intermediate 1Hz observations.
         for lap, gap in enumerate((1.8, 1.43, 1.07, .7), 4):
-            data = deepcopy(data)
-            for car in data['cars']:
-                car.update(lap_completed=lap-1, distance_pct=.99)
-            wall.ingest(data, 'run', lap*100.-1)
+            for at in range(max(int(wall.race_at) + 1, (lap - 1) * 100 + 1), lap * 100):
+                data = deepcopy(data)
+                own = lap - 1 + (at % 100) / 100
+                data['cars'][1].update(lap_completed=int(own), distance_pct=own % 1)
+                ahead = own + gap / 100
+                data['cars'][0].update(lap_completed=int(ahead), distance_pct=ahead % 1)
+                wall.ingest(data, 'run', float(at))
             data = deepcopy(data)
             data['cars'][1].update(lap_completed=lap, distance_pct=.001)
             data['cars'][0].update(lap_completed=lap, distance_pct=.001+gap/100)

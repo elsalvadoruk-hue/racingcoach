@@ -71,10 +71,21 @@ class AnalysisStateTests(BackToBackLaps, unittest.TestCase):
         self.assertIn("practice", response.json())
 
     def test_request_keeps_parsed_recording_after_repository_eviction(self):
+        from telemetry_repository import TelemetryRepository
+        from types import SimpleNamespace
         source = self.sources['baseline.ibt']
-        with patch.object(api.repository, 'load', side_effect=AssertionError('recording was already read')):
+        scoped_repository = TelemetryRepository(max_files=1, reader_factory=lambda path:
+            SimpleNamespace(parse=lambda: self.sources[path.name]))
+        source = scoped_repository.load(source.path)
+        self.assertTrue(scoped_repository.current(source))
+        scoped_repository.load(self.sources['candidate.ibt'].path)
+        self.assertNotIn(source.signature, scoped_repository._cache)
+        self.assertTrue(scoped_repository.current(source))
+        with patch.object(api, 'repository', scoped_repository), \
+                patch.object(scoped_repository, 'load', side_effect=AssertionError('recording was already read')):
             result = asyncio.run(api.load_analysis(api.AnalyzeRequest(filename=source.path.name),
                                                    parsed_telemetry=source, update_current_analysis=False))
+        self.assertIs(scoped_repository._cache[source.signature], source)
         self.assertEqual(result['file']['name'], source.path.name)
         self.assertIs(self.state['analysis_result'], self.current)
 

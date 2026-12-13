@@ -3,16 +3,22 @@ import { useTrialWorkflow } from "../components/TrialWorkflow";
 import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { lapsInRange } from "../components/LapRangeFilter";
 import { requestJson } from './analysisClient';
-import { analysisContextKey, assignedModeForFile, comparisonContext, formatSetupOriginal, formatSetupTarget, formatSigned, hasSetupNumericValue, initialModeForFile, sameVehicleAndTrack, storedModesForFile } from './analysisShared';
+import { analysisContextKey, canonicalAnalysisIntent, canonicalSource, parseLapChoice, lapChoice, sampleRange, segmentProvenance, comparisonSegment, selectionProvenance, selectorSupports, requireSelectorBasis, assignedModeForFile, comparisonContext, formatSetupOriginal, formatSetupTarget, formatSigned, hasSetupNumericValue, initialModeForFile, sameVehicleAndTrack, storedModesForFile } from './analysisShared';
 import { useWorkspaceInitialization } from './useWorkspaceInitialization';
 import { useTelemetryEvents } from './useTelemetryEvents';
 import { useCollectorPolling } from './useCollectorPolling';
 import { useGarage61Preference } from './useGarage61Preference';
 import { useAnalysisProgress } from '../desktop/AnalysisProgress';
-import { readDesktopReferenceSource } from './desktopSelection';
+import { LAST_SESSION_KEY, readDesktopReferenceSource } from './desktopSelection';
 import { isSelectableRecording } from '../lib/recordingFiles';
 
 export function useAnalysisWorkspace() {
+  const game = 'iracing';
+  const ownerEpochRef = useRef(0);
+  const currentGameRef = useRef(game);
+  if (currentGameRef.current !== game) { currentGameRef.current = game; ownerEpochRef.current += 1; }
+  const intentRef = useRef(null);
+  const promptRef = useRef(null);
   const workspaceMounted = useRef(true);
   useEffect(() => { workspaceMounted.current = true; return () => { workspaceMounted.current = false; }; }, []);
 
@@ -43,7 +49,7 @@ export function useAnalysisWorkspace() {
   useEffect(() => { setLapRange(null); }, [analysedFileName]);
   const pickedLaps = useMemo(() => lapsInRange(analysis?.laps || [], lapRange), [analysis, lapRange]);
   const [files, setFiles] = useState([]);
-  const [selectedFile, setSelectedFile] = useState('');
+  const [selectedFile, setSelectedFileState] = useState('');
   const [targetLap, setTargetLap] = useState('');
   const [referenceLap, setReferenceLap] = useState('');
   const [targetLapManual, setTargetLapManual] = useState(false);
@@ -74,10 +80,30 @@ export function useAnalysisWorkspace() {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [analysisSnapshot, setAnalysisSnapshot] = useState(null);
+  const analysisSnapshotRef = useRef(analysisSnapshot);
+  analysisSnapshotRef.current = analysisSnapshot;
   const signatureRef = useRef(null);
   const waitingFileRef = useRef('');
   const filesRef = useRef([]);
   const selectedFileRef = useRef('');
+  const selectedIdentityRef = useRef('');
+  const setSelectedFile = useCallback(filename => {
+    if (selectedIdentityRef.current !== filename) {
+      ownerEpochRef.current += 1; promptRef.current = null; intentRef.current = null; setModeChangePrompt(null);
+      waitingFileRef.current = '';
+      selectedIdentityRef.current = filename;
+    }
+    selectedFileRef.current = filename; setSelectedFileState(filename);
+  }, []);
+  const captureOwner = useCallback(() => {
+    const epoch = ownerEpochRef.current, selected = selectedFileRef.current, selectedGame = currentGameRef.current;
+    return () => workspaceMounted.current && epoch === ownerEpochRef.current && selected === selectedFileRef.current && selectedGame === currentGameRef.current;
+  }, []);
+  const ownedSetter = setter => value => {
+    ownerEpochRef.current += 1; promptRef.current = null; setModeChangePrompt(null);
+    analysisRequestRef.current.controller?.abort(); detailRequestRef.current.controller?.abort();
+    setLoading(false); setDetailLoading(false); setter(value);
+  };
   const collectorHandledJobRef = useRef('');
   const collectorAutoContextRef = useRef('');
   const collectorTerminalRetryRef = useRef({ jobId: '', attempts: 0 });
@@ -139,10 +165,20 @@ export function useAnalysisWorkspace() {
     }
   }, [pitRule, sessionMode]);
 
-  const loadFiles = useCallback(async () => {
-    const payload = await requestJson('/api/files?limit=100');
+  const filesRequestRef = useRef(0);
+  const statusRequestRef = useRef(0);
+  const loadFiles = useCallback(async ({ current = null, signal, adopt } = {}) => {
+    const owner = current || captureOwner(), ticket = ++filesRequestRef.current;
+    const payload = await requestJson('/api/files?limit=100', { signal });
     const nextFiles = payload.files || [];
+    if (!owner() || (current && !current()) || ticket !== filesRequestRef.current) return nextFiles;
+    const previousFile = filesRef.current.find(file => file.name === selectedFileRef.current);
+    const nextFile = nextFiles.find(file => file.name === selectedFileRef.current);
+    if (previousFile && JSON.stringify(previousFile.file_signature || previousFile.signature || null) !== JSON.stringify(nextFile?.file_signature || nextFile?.signature || null)) {
+      ownerEpochRef.current += 1; analysisRequestRef.current.controller?.abort(); adopt?.();
+    }
     filesRef.current = nextFiles;
+    if (promptRef.current && !promptRef.current.current()) { promptRef.current = null; setModeChangePrompt(null); }
     setFiles(nextFiles);
     setFileIndex({ index_status: payload.index_status, pending_count: payload.pending_count, index_signature: payload.index_signature });
     const restored = nextFiles.find((file) => file.name === restoredFileRef.current && isSelectableRecording(file));
@@ -151,21 +187,25 @@ export function useAnalysisWorkspace() {
       restoreFileDraft(firstAnalyzable.name);
       setSelectedFile(firstAnalyzable.name);
       selectedFileRef.current = firstAnalyzable.name;
+      adopt?.();
     }
     return nextFiles;
-  }, [restoreFileDraft]);
+  }, [captureOwner, restoreFileDraft, setSelectedFile]);
 
-  const loadStatus = useCallback(async () => {
-    const payload = await requestJson('/api/status');
+  const loadStatus = useCallback(async ({ current = null, signal, adopt } = {}) => {
+    const owner = current || captureOwner(), ticket = ++statusRequestRef.current;
+    const payload = await requestJson('/api/status', { signal });
+    if (!owner() || (current && !current()) || ticket !== statusRequestRef.current) return payload;
     setStatus(payload);
     const telemetry = payload.telemetry;
     if (telemetry?.file_name && isSelectableRecording(telemetry) && !selectedFileRef.current && !restoredFileRef.current) {
       restoreFileDraft(telemetry.file_name);
       setSelectedFile(telemetry.file_name);
       selectedFileRef.current = telemetry.file_name;
+      adopt?.();
     }
     return payload;
-  }, [restoreFileDraft]);
+  }, [captureOwner, restoreFileDraft, setSelectedFile]);
 
   const loadMemory = useCallback(async () => {
     try {
@@ -199,8 +239,13 @@ export function useAnalysisWorkspace() {
     }
   }, []);
 
-  const loadExternalReferences = useCallback(async (filename = null, autoSelect = true) => {
+  const referenceRefreshRequestRef = useRef(0);
+  const collectorStatusRequestRef = useRef(0);
+  const loadExternalReferences = useCallback(async (filename = null, autoSelect = true, issuedOwner = null) => {
     const effectiveFilename = filename || selectedFileRef.current || '';
+    const owner = issuedOwner || captureOwner();
+    const current = () => owner() && selectedFileRef.current === effectiveFilename;
+    if (!current()) return null;
     if (!effectiveFilename) {
       const empty = { files: [], recommended_selection: [], total_compatible: 0 };
       setExternalReferenceStatus(empty);
@@ -212,17 +257,17 @@ export function useAnalysisWorkspace() {
       const pinned = activeTrialRef.current?.reference_files || (autoSelect ? readDraft(effectiveFilename).referenceFiles : selectedExternalRef.current) || [];
       const retainedQuery = pinned.map(name => `&retained_files=${encodeURIComponent(name)}`).join('');
       const payload = await requestJson(`/api/external-references?filename=${encodeURIComponent(effectiveFilename)}${retainedQuery}`);
-      if (selectedFileRef.current !== effectiveFilename) return payload;
+      if (!current()) return null;
       const nextFiles = payload.files || [];
       let appliedSelection;
       setExternalReferenceStatus(payload);
       setExternalReferences(nextFiles);
       if (payload.collector_health) {
-        setGarage61Collector((current) => ({
-          ...(current || {}),
+        setGarage61Collector((previous) => current() ? ({
+          ...(previous || {}),
           health: payload.collector_health,
-          job: current?.job || null,
-        }));
+          job: previous?.job || null,
+        }) : previous);
       }
       if (activeTrialRef.current) {
         appliedSelection = activeTrialRef.current.reference_files;
@@ -239,7 +284,7 @@ export function useAnalysisWorkspace() {
         setSelectedExternalReferences(appliedSelection);
       } else {
         const available = new Set(nextFiles.filter((item) => item.usable !== false).map((item) => item.name));
-        setSelectedExternalReferences((current) => available.has(current[0]) ? current.filter((name) => available.has(name)) : []);
+        setSelectedExternalReferences((previous) => current() ? (available.has(previous[0]) ? previous.filter((name) => available.has(name)) : []) : previous);
       }
       return { ...payload, applied_selection: appliedSelection };
     } catch (referenceError) {
@@ -254,16 +299,19 @@ export function useAnalysisWorkspace() {
         minimum_for_setup_conclusion: 2,
         strong_consensus_count: 3,
       };
-      if (selectedFileRef.current !== effectiveFilename) return fallback;
+      if (!current()) return null;
       setExternalReferenceStatus(fallback);
       setExternalReferences([]);
       if (autoSelect && !activeTrialRef.current) setSelectedExternalReferences([]);
       return fallback;
     }
-  }, [readDraft]);
+  }, [captureOwner, readDraft]);
 
-  const loadGarage61CollectorStatus = useCallback(async (filename = null) => {
+  const loadGarage61CollectorStatus = useCallback(async (filename = null, issuedOwner = null) => {
     const effectiveFilename = filename || selectedFileRef.current || '';
+    const owner = issuedOwner || captureOwner(), ticket = ++collectorStatusRequestRef.current;
+    const current = () => owner() && selectedFileRef.current === effectiveFilename && ticket === collectorStatusRequestRef.current;
+    if (!current()) return null;
     if (!effectiveFilename) {
       const empty = { health: null, job: null };
       setGarage61Collector(empty);
@@ -271,7 +319,7 @@ export function useAnalysisWorkspace() {
     }
     try {
       const payload = await requestJson(`/api/garage61/collector/status?filename=${encodeURIComponent(effectiveFilename)}`);
-      if (selectedFileRef.current !== effectiveFilename) return payload;
+      if (!current()) return null;
       setGarage61Collector(payload);
       return payload;
     } catch (collectorError) {
@@ -279,16 +327,18 @@ export function useAnalysisWorkspace() {
         health: null,
         job: { state: 'FAILED', message: collectorError.message, busy: false },
       };
-      if (selectedFileRef.current !== effectiveFilename) return fallback;
+      if (!current()) return null;
       setGarage61Collector(fallback);
       return fallback;
     }
-  }, []);
+  }, [captureOwner]);
 
-  const startGarage61Collection = useCallback(async (filename = null, force = false) => {
+  const startGarage61Collection = useCallback(async (filename = null, force = false, issuedOwner = null) => {
     if (!workspaceMounted.current) return null;
     const effectiveFilename = filename || selectedFileRef.current || '';
-    if (!effectiveFilename) return null;
+    const owner = issuedOwner || captureOwner();
+    const current = () => owner() && selectedFileRef.current === effectiveFilename;
+    if (!effectiveFilename || !current()) return null;
     setGarage61CollectorLoading(true);
     try {
       const payload = await requestJson('/api/garage61/collector/start', {
@@ -302,9 +352,11 @@ export function useAnalysisWorkspace() {
           collector_mode: 'AUTO',
         }),
       });
+      if (!current()) return null;
       setGarage61Collector(payload);
       return payload;
     } catch (collectorError) {
+      if (!current()) return null;
       setGarage61Collector((current) => ({
         ...(current || {}),
         health: current?.health || null,
@@ -312,9 +364,9 @@ export function useAnalysisWorkspace() {
       }));
       return null;
     } finally {
-      setGarage61CollectorLoading(false);
+      if (current()) setGarage61CollectorLoading(false);
     }
-  }, []);
+  }, [captureOwner]);
 
   const cancelGarage61Collection = useCallback(async () => {
     try {
@@ -331,23 +383,25 @@ export function useAnalysisWorkspace() {
     }
   }, []);
 
-  const maybeStartGarage61Collection = useCallback(async (filename, referencePayload = null) => {
-    if (!filename || !workspaceMounted.current || selectedFileRef.current !== filename) return null;
+  const maybeStartGarage61Collection = useCallback(async (filename, referencePayload = null, issuedOwner = null) => {
+    const owner = issuedOwner || captureOwner();
+    if (!filename || !owner() || selectedFileRef.current !== filename) return null;
     if (!isSelectableRecording(filesRef.current.find(file => file.name === filename))) return null;
-    const health = referencePayload?.collector_health || (await loadGarage61CollectorStatus(filename))?.health;
-    if (!workspaceMounted.current || selectedFileRef.current !== filename) return null;
+    const health = referencePayload?.collector_health || (await loadGarage61CollectorStatus(filename, owner))?.health;
+    if (!owner() || selectedFileRef.current !== filename) return null;
     if (!health?.enabled || !health?.needs_collection || health?.collection_policy?.api_token_configured === false) return null;
     const contextKey = health?.context?.context_key || `${filename}:unknown`;
     if (collectorAutoContextRef.current === contextKey) return null;
     collectorAutoContextRef.current = contextKey;
-    const result = await startGarage61Collection(filename, false);
+    const result = await startGarage61Collection(filename, false, owner);
+    if (!owner() || selectedFileRef.current !== filename) return null;
     const state = result?.job?.state;
     const returnedContext = result?.job?.context_key;
     if (state === 'FAILED' || (result?.job?.busy && returnedContext && returnedContext !== contextKey)) {
       collectorAutoContextRef.current = '';
     }
     return result;
-  }, [loadGarage61CollectorStatus, startGarage61Collection]);
+  }, [captureOwner, loadGarage61CollectorStatus, startGarage61Collection]);
 
   const runAnalysis = useCallback(
     async ({
@@ -365,7 +419,10 @@ export function useAnalysisWorkspace() {
       referenceFilenameOverride = undefined,
       referenceSelectionOverride = undefined,
       onFailure = null,
+      authorize = null,
     } = {}) => {
+      if (authorize && !authorize()) return null;
+      const owner = captureOwner();
       const effectiveFilename = filename || selectedFileRef.current || null;
       if (!effectiveFilename || effectiveFilename !== selectedFileRef.current) return null;
       const knownFile = filesRef.current.find((item) => item.name === effectiveFilename);
@@ -378,7 +435,9 @@ export function useAnalysisWorkspace() {
       const requestId = analysisRequestRef.current.id + 1;
       const controller = new AbortController();
       analysisRequestRef.current = { id: requestId, controller };
-      const isCurrent = () => !controller.signal.aborted && analysisRequestRef.current.id === requestId && selectedFileRef.current === effectiveFilename;
+      const issuedSignature = JSON.stringify(knownFile?.file_signature || knownFile?.signature || null);
+      const isCurrent = () => owner() && (!authorize || authorize()) && !controller.signal.aborted && analysisRequestRef.current.id === requestId && selectedFileRef.current === effectiveFilename
+        && JSON.stringify((filesRef.current.find(file => file.name === effectiveFilename)?.file_signature || filesRef.current.find(file => file.name === effectiveFilename)?.signature || null)) === issuedSignature;
       if (!quiet) setLoading(true);
       setError('');
       const progressId = beginProgress();
@@ -406,41 +465,79 @@ export function useAnalysisWorkspace() {
         const shouldPersist = persistMemory === null
           ? storedModes.includes(effectiveSessionMode)
           : Boolean(persistMemory);
-        const requestedTargetLap = targetLapOverride !== undefined ? targetLapOverride : forceAutoLaps
-          ? null
-          : (targetLapManual && targetLap ? Number(targetLap) : null);
-        const requestedReferenceLap = referenceLapOverride !== undefined ? referenceLapOverride : forceAutoLaps
-          ? null
-          : (referenceLapManual && referenceLap ? Number(referenceLap) : null);
-        const referenceFilename = referenceFilenameOverride ?? (!forceAutoLaps && analysisSnapshot?.filename === effectiveFilename ? analysisSnapshot.referenceFilename : undefined);
-        const referenceSelection = referenceSelectionOverride ?? (!forceAutoLaps && analysisSnapshot?.filename === effectiveFilename ? analysisSnapshot.referenceSelection : undefined);
-        const snapshot = { filename: effectiveFilename, ...effectiveFeedback,
-          referenceMode: effectiveMode, references: effectiveExternalReferences, targetLap: requestedTargetLap, referenceLap: requestedReferenceLap,
-          referenceSource: forceAutoLaps ? readDesktopReferenceSource(effectiveFilename) : analysisSnapshot?.filename === effectiveFilename ? analysisSnapshot.referenceSource : null,
-          ...(referenceFilename ? { referenceFilename } : {}),
-          ...(referenceSelection ? { referenceSelection } : {}) };
-
-        const payload = await requestJson('/api/analyze', {
-          signal: controller.signal,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            progress_id: progressId,
-            session_mode: effectiveSessionMode,
-            pit_rule: effectivePitRule,
-            user_feedback: effectiveFeedback.userFeedback,
-            feedback_phase: effectiveFeedback.feedbackPhase || null,
-            feedback_speed: effectiveFeedback.feedbackSpeed || null,
-            feedback_symptom: effectiveFeedback.feedbackSymptom || null,
-            setup_mode: effectiveFeedback.setupMode,
-            target_lap: requestedTargetLap,
-            reference_lap: referenceFilename && referenceFilename !== effectiveFilename ? null : requestedReferenceLap,
-            filename: effectiveFilename,
-            persist_memory: shouldPersist,
-            replace_existing_mode: Boolean(replaceMemoryMode),
-            external_reference_files: effectiveExternalReferences,
-          }),
-        });
+        const targetChoice = parseLapChoice(targetLapOverride !== undefined ? targetLapOverride : targetLap, analysis?.laps || []);
+        const localReference = !intentRef.current?.referenceFilename || canonicalSource(intentRef.current.referenceFilename) === canonicalSource(effectiveFilename);
+        const referenceChoice = parseLapChoice(referenceLapOverride !== undefined ? referenceLapOverride : referenceLap, localReference ? analysis?.laps || [] : []);
+        const requestedTargetLap = targetLapOverride !== undefined ? targetLapOverride : forceAutoLaps ? null : targetLapManual ? targetChoice.number : null;
+        const requestedReferenceLap = referenceLapOverride !== undefined ? referenceLapOverride : forceAutoLaps ? null : referenceLapManual ? referenceChoice.number : null;
+        const previousIntent = intentRef.current;
+        const pipeline = referenceFilenameOverride !== undefined || referenceSelectionOverride !== undefined || (!forceAutoLaps && previousIntent?.pipeline === 'workspace/comparison') ? 'workspace/comparison' : 'analyze';
+        const referenceSelection = referenceSelectionOverride || (requestedReferenceLap == null ? 'AUTO' : 'MANUAL');
+        const referenceFilename = referenceFilenameOverride ?? (pipeline === 'workspace/comparison' && referenceSelection !== 'AUTO' ? previousIntent?.referenceFilename || effectiveFilename : null);
+        let restoredRanges = null;
+        if (forceAutoLaps && targetLapOverride !== undefined) {
+          try {
+            const saved = JSON.parse(localStorage.getItem(LAST_SESSION_KEY) || 'null');
+            if (saved?.filename === effectiveFilename && saved.target_lap === requestedTargetLap) restoredRanges = saved;
+          } catch { /* An unavailable preference does not supply a segment identity. */ }
+        }
+        if ((requestedTargetLap != null && targetChoice.ambiguous && !sampleRange(restoredRanges?.target_sample_range)) ||
+          (requestedReferenceLap != null && referenceChoice.ambiguous && !sampleRange(restoredRanges?.reference_sample_range)) ||
+          (!forceAutoLaps && targetLapManual && targetLap && targetLapOverride === undefined && targetChoice.number == null) ||
+          (!forceAutoLaps && referenceLapManual && referenceLap && referenceLapOverride === undefined && referenceChoice.number == null)) {
+          throw new Error('같은 번호의 랩이 여러 구간에 있습니다. 파일·랩 선택에서 정확한 구간을 선택해 주세요.');
+        }
+        const targetSegment = requestedTargetLap == null ? {} : { ...(previousIntent?.targetLap === requestedTargetLap && (!targetChoice.range || JSON.stringify(targetChoice.range) === JSON.stringify(previousIntent.targetRange)) ? previousIntent.targetSegment : {}),
+          ...targetChoice.provenance, ...segmentProvenance(restoredRanges?.target_segment) };
+        const referenceSegment = referenceSelection === 'AUTO' ? {} : { ...(previousIntent?.referenceLap === requestedReferenceLap && (!referenceChoice.range || JSON.stringify(referenceChoice.range) === JSON.stringify(previousIntent.referenceRange)) ? previousIntent.referenceSegment : {}),
+          ...referenceChoice.provenance, ...segmentProvenance(restoredRanges?.reference_segment) };
+        requireSelectorBasis(game, targetSegment, referenceSegment);
+        const requestIntent = canonicalAnalysisIntent({ game: currentGameRef.current, provider: previousIntent?.provider || currentGameRef.current,
+          pipeline, filename: effectiveFilename, signature: fileEntry?.file_signature || fileEntry?.signature || null, ...effectiveFeedback,
+          referenceMode: effectiveMode, references: effectiveExternalReferences, targetLap: requestedTargetLap, targetSelection: requestedTargetLap == null ? 'AUTO' : 'MANUAL',
+          targetSegment, referenceSegment,
+          targetRange: requestedTargetLap == null ? null : sampleRange(restoredRanges?.target_sample_range) || targetChoice.range || (previousIntent?.targetLap === requestedTargetLap ? previousIntent.targetRange : null),
+          referenceLap: requestedReferenceLap, referenceRange: requestedReferenceLap == null ? null : (restoredRanges?.reference_lap === requestedReferenceLap ? sampleRange(restoredRanges.reference_sample_range) : null) || referenceChoice.range || (previousIntent?.referenceLap === requestedReferenceLap ? previousIntent.referenceRange : null),
+          referenceFilename, referenceSelection, referenceSignature: filesRef.current.find(file => canonicalSource(file.name) === canonicalSource(referenceFilename))?.file_signature || filesRef.current.find(file => canonicalSource(file.name) === canonicalSource(referenceFilename))?.signature || null,
+          referenceSource: pipeline === 'workspace/comparison' ? previousIntent?.referenceSource || readDesktopReferenceSource(effectiveFilename) : null,
+          sessionMode: effectiveSessionMode, pitRule: effectivePitRule, persistMemory: shouldPersist, replaceMemoryMode });
+        const body = { progress_id: progressId, session_mode: effectiveSessionMode, pit_rule: effectivePitRule,
+          user_feedback: effectiveFeedback.userFeedback, feedback_phase: effectiveFeedback.feedbackPhase || null,
+          feedback_speed: effectiveFeedback.feedbackSpeed || null, feedback_symptom: effectiveFeedback.feedbackSymptom || null,
+          setup_mode: effectiveFeedback.setupMode, target_lap: requestedTargetLap, reference_lap: requestedReferenceLap,
+          filename: effectiveFilename, persist_memory: shouldPersist, replace_existing_mode: Boolean(replaceMemoryMode),
+          external_reference_files: effectiveExternalReferences,
+          ...(requestIntent.targetRange ? { target_sample_range: requestIntent.targetRange } : {}),
+          ...(requestIntent.referenceRange ? { reference_sample_range: requestIntent.referenceRange } : {}),
+          ...(pipeline === 'workspace/comparison' ? { reference_selection: referenceSelection, reference_mode: effectiveMode,
+            ...(referenceSelection !== 'AUTO' && referenceFilename ? { reference_filename: referenceFilename } : {}) } : {}) };
+        if (!isCurrent() || (authorize && !authorize())) return null;
+        const response = await requestJson(pipeline === 'workspace/comparison' ? '/api/workspace/comparison' : '/api/analyze', {
+          signal: controller.signal, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const payload = pipeline === 'workspace/comparison' ? response.analysisResult : response;
+        if (!payload) throw new Error('비교 분석 결과를 확인할 수 없습니다. 다시 분석해 주세요.');
+        const resolvedTarget = response.target_lap ?? payload.comparison?.target_lap ?? payload.lap_selection?.target_lap;
+        const resolvedReference = response.reference_lap ?? payload.comparison?.reference_lap ?? payload.lap_selection?.reference_lap;
+        const resolvedFile = response.reference_filename || payload.comparison?.reference_filename || effectiveFilename;
+        const matchingRows = number => (payload.laps || []).filter(lap => lap.lap_number === number);
+        const resolvedRange = (number, explicit, local = true) => sampleRange(explicit) || (local && matchingRows(number).length === 1 ? sampleRange(matchingRows(number)[0].sample_range) : null);
+        const resolvedSelection = { filename: effectiveFilename, targetLap: resolvedTarget,
+          targetSegment: { ...targetSegment, ...(matchingRows(resolvedTarget).length === 1 ? segmentProvenance(matchingRows(resolvedTarget)[0]) : {}), ...comparisonSegment(payload.comparison, 'target'), ...comparisonSegment(response, 'target') },
+          referenceSegment: { ...referenceSegment, ...(canonicalSource(resolvedFile) === canonicalSource(effectiveFilename) && matchingRows(resolvedReference).length === 1 ? segmentProvenance(matchingRows(resolvedReference)[0]) : {}), ...comparisonSegment(payload.comparison, 'reference'), ...comparisonSegment(response, 'reference') },
+          targetRange: resolvedRange(resolvedTarget, response.target_sample_range || payload.comparison?.target_sample_range),
+          referenceLap: resolvedReference,
+          referenceRange: resolvedRange(resolvedReference, response.reference_sample_range || response.personalReference?.sample_range || payload.comparison?.reference_sample_range,
+            canonicalSource(resolvedFile) === canonicalSource(effectiveFilename)),
+          referenceFilename: resolvedFile, requiresExactTarget: matchingRows(resolvedTarget).length > 1,
+          requiresExactReference: canonicalSource(resolvedFile) === canonicalSource(effectiveFilename) ? matchingRows(resolvedReference).length > 1
+            : Boolean(analysisSnapshotRef.current?.resolvedSelection?.requiresExactReference) };
+        if ((requestIntent.targetRange && JSON.stringify(resolvedSelection.targetRange) !== JSON.stringify(requestIntent.targetRange)) ||
+          (requestIntent.referenceRange && JSON.stringify(resolvedSelection.referenceRange) !== JSON.stringify(requestIntent.referenceRange)) ||
+          (resolvedSelection.requiresExactTarget && !resolvedSelection.targetRange) || (resolvedSelection.requiresExactReference && !resolvedSelection.referenceRange)) {
+          throw new Error('요청한 랩 구간과 분석 결과의 구간을 확인할 수 없습니다. 현재 비교를 유지합니다.');
+        }
+        requireSelectorBasis(game, resolvedSelection.targetSegment, resolvedSelection.referenceSegment);
+        const snapshot = { ...requestIntent, filename: effectiveFilename, requestIntent, resolvedSelection };
         if (!isCurrent()) return null;
         if (forceAutoLaps && !isSelectableRecording(payload.data_quality)) {
           await loadFiles();
@@ -454,6 +551,7 @@ export function useAnalysisWorkspace() {
           throw unavailable;
         }
         setAnalysis(payload);
+        intentRef.current = requestIntent;
         setAnalysisSnapshot(snapshot);
         setDetail(null);
         detailRequestRef.current.controller?.abort();
@@ -461,9 +559,9 @@ export function useAnalysisWorkspace() {
         const validLaps = (payload.laps || []).filter((lap) => lap.status === 'VALID');
         const comparison = payload.comparison;
         if (comparison) {
-          setTargetLap(String(comparison.target_lap));
+          setTargetLap(resolvedSelection.targetRange ? lapChoice({...resolvedSelection.targetSegment, lap_number: comparison.target_lap, sample_range: resolvedSelection.targetRange}) : String(comparison.target_lap));
           if (comparison.reference_lap !== null && comparison.reference_lap !== undefined) {
-            setReferenceLap(String(comparison.reference_lap));
+            setReferenceLap(resolvedSelection.referenceRange ? lapChoice({...resolvedSelection.referenceSegment, lap_number: comparison.reference_lap, sample_range: resolvedSelection.referenceRange}) : String(comparison.reference_lap));
           } else {
             setReferenceLap('');
           }
@@ -472,9 +570,10 @@ export function useAnalysisWorkspace() {
           if (fastestValid) setTargetLap(String(fastestValid.lap_number));
         }
 
-        await loadFiles();
+        await loadFiles({ current: isCurrent });
+        if (!isCurrent()) return null;
         await loadMemory();
-        return payload;
+        return isCurrent() ? payload : null;
       } catch (requestError) {
         if (isCurrent() && requestError.name !== 'AbortError') { setError(requestError.message); onFailure?.(requestError); }
         return null;
@@ -483,7 +582,7 @@ export function useAnalysisWorkspace() {
         if (isCurrent()) setLoading(false);
       }
     },
-    [analysisSnapshot, beginProgress, endProgress, feedbackPhase, feedbackSpeed, feedbackSymptom, setupMode, loadFiles, loadMemory, pitRule, readDraft, referenceLap, referenceLapManual, selectedExternalReferences, sessionMode, targetLap, targetLapManual, userFeedback]
+    [analysis, captureOwner, beginProgress, endProgress, feedbackPhase, feedbackSpeed, feedbackSymptom, setupMode, loadFiles, loadMemory, pitRule, readDraft, referenceLap, referenceLapManual, selectedExternalReferences, sessionMode, targetLap, targetLapManual, userFeedback]
   );
 
   const handleExperimentStored = useCallback(async () => {
@@ -491,38 +590,55 @@ export function useAnalysisWorkspace() {
     await runAnalysis({ includeAI: false, quiet: true });
   }, [loadMemory, runAnalysis]);
 
-  useWorkspaceInitialization({ initializationAttempt, loadExternalReferences, loadFiles, loadGarage61ApiStatus, loadMemory, loadStatus, maybeStartGarage61Collection, restoreFileDraft, runAnalysisRef, selectedFileRef, setError, setInitialLoading, setPitRule, setSelectedFile, setSessionMode, activeTrialRef, setTargetLapManual, setReferenceLapManual, signatureRef, waitingFileRef });
+  useWorkspaceInitialization({ initializationAttempt, loadExternalReferences, loadFiles, loadGarage61ApiStatus, loadMemory, loadStatus, maybeStartGarage61Collection, restoreFileDraft, runAnalysisRef, selectedFileRef, setError, setInitialLoading, setPitRule, setSelectedFile, setSessionMode, activeTrialRef, setTargetLapManual, setReferenceLapManual, signatureRef, waitingFileRef, captureOwner });
 
   useEffect(() => {
     runAnalysisRef.current = runAnalysis;
   }, [runAnalysis]);
 
-  useTelemetryEvents({ initialLoading, activeTrialRef, analysisRequestRef, loadExternalReferences, loadFiles, loadStatus, maybeStartGarage61Collection, restoreFileDraft, runAnalysisRef, selectedFileRef, sessionMode, setAnalysis, setError, setLoading, setNewFileNotice, setPitRule, setReferenceLap, setReferenceLapManual, setSelectedFile, setSessionMode, setStatus, setTargetLap, setTargetLapManual, signatureRef, waitingFileRef });
+  useTelemetryEvents({ initialLoading, activeTrialRef, analysisRequestRef, loadExternalReferences, loadFiles, loadStatus, maybeStartGarage61Collection, restoreFileDraft, runAnalysisRef, selectedFileRef, sessionMode, setAnalysis, setError, setLoading, setNewFileNotice, setPitRule, setReferenceLap, setReferenceLapManual, setSelectedFile, setSessionMode, setStatus, setTargetLap, setTargetLapManual, signatureRef, waitingFileRef, captureOwner });
 
+  const indexPollOperationRef = useRef(null);
   useEffect(() => {
     if (fileIndex?.index_status !== 'SCANNING') return undefined;
-    let cancelled = false; let inFlight = false;
+    let scheduled = true;
     const timer = window.setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
+      if (!scheduled || indexPollOperationRef.current) return;
+      let owner = captureOwner();
+      const issuedAnalysisId = analysisRequestRef.current.id;
+      let analysisStarted = false;
+      const operation = {
+        current: () => owner() && indexPollOperationRef.current === operation
+          && (analysisStarted || analysisRequestRef.current.id === issuedAnalysisId),
+        adopt: () => { owner = captureOwner(); },
+      };
+      indexPollOperationRef.current = operation;
       try {
         const previous = selectedFileRef.current;
-        await loadFiles();
-        if (!cancelled && !previous && selectedFileRef.current) {
+        await loadFiles(operation);
+        if (operation.current() && !previous && selectedFileRef.current) {
           const filename = selectedFileRef.current;
-          const references = await loadExternalReferences(filename, true);
+          const references = await loadExternalReferences(filename, true, operation.current);
+          if (!operation.current() || !references) return;
+          // This synchronous handoff keeps the original owner predicate; the
+          // analysis request then owns its existing exact request-id checks.
+          analysisStarted = true;
           await runAnalysisRef.current?.({ filename, persistMemory: false, forceAutoLaps: true,
+            authorize: operation.current,
             externalReferencesOverride: references.applied_selection || references.recommended_selection || [] });
         }
       } catch { /* Metadata polling continues while the index has work. */ }
-      finally { inFlight = false; }
+      finally { if (indexPollOperationRef.current === operation) indexPollOperationRef.current = null; }
     }, 2000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [fileIndex?.index_status, fileIndex?.pending_count, loadExternalReferences, loadFiles]);
+    // Index metadata replaces only the scheduler, not its current issued work.
+    return () => { scheduled = false; window.clearInterval(timer); };
+  }, [captureOwner, fileIndex?.index_status, fileIndex?.pending_count, loadExternalReferences, loadFiles]);
 
-  useCollectorPolling({ collectorAutoContextRef, collectorHandledJobRef, collectorTerminalRetryRef, garage61Collector, loadExternalReferences, loadGarage61CollectorStatus, maybeStartGarage61Collection, pitRule, selectedFileRef, sessionMode, setPendingReferences });
+  useCollectorPolling({ captureOwner, collectorAutoContextRef, collectorHandledJobRef, collectorTerminalRetryRef, garage61Collector, loadExternalReferences, loadGarage61CollectorStatus, maybeStartGarage61Collection, pitRule, selectedFileRef, sessionMode, setPendingReferences });
 
   const handleTargetLapChange = (value) => {
+    ownerEpochRef.current += 1; promptRef.current = null;
+    setModeChangePrompt(null); analysisRequestRef.current.controller?.abort(); setLoading(false);
     setTargetLap(value);
     setTargetLapManual(true);
     if (referenceLap === value) {
@@ -532,6 +648,8 @@ export function useAnalysisWorkspace() {
   };
 
   const handleReferenceLapChange = (value) => {
+    ownerEpochRef.current += 1; promptRef.current = null;
+    setModeChangePrompt(null); analysisRequestRef.current.controller?.abort(); setLoading(false);
     setReferenceLap(value);
     setReferenceLapManual(true);
     if (targetLap === value) {
@@ -541,6 +659,7 @@ export function useAnalysisWorkspace() {
   };
 
   const resetAutoLapSelection = async () => {
+    ownerEpochRef.current += 1; promptRef.current = null; setModeChangePrompt(null);
     setTargetLap('');
     setReferenceLap('');
     setTargetLapManual(false);
@@ -551,6 +670,7 @@ export function useAnalysisWorkspace() {
   const handleFileChange = async (filename) => {
     const fileEntry = files.find((item) => item.name === filename);
     if (fileEntry && !isSelectableRecording(fileEntry)) return;
+    ownerEpochRef.current += 1; promptRef.current = null;
     analysisRequestRef.current.controller?.abort();
     setAnalysis(null);
     setLoading(true);
@@ -558,6 +678,7 @@ export function useAnalysisWorkspace() {
     const nextPitRule = nextMode === 'ENDURANCE' ? 'CONCURRENT' : 'NOT_APPLICABLE';
     setModeChangePrompt(null);
     setSelectedFile(filename);
+    const owner = captureOwner();
     selectedFileRef.current = filename;
     restoreFileDraft(filename);
     setNewFileNotice('');
@@ -567,8 +688,8 @@ export function useAnalysisWorkspace() {
     setReferenceLap('');
     setTargetLapManual(false);
     setReferenceLapManual(false);
-    const referencePayload = await loadExternalReferences(filename, true);
-    if (selectedFileRef.current !== filename) return;
+    const referencePayload = await loadExternalReferences(filename, true, owner);
+    if (!owner() || selectedFileRef.current !== filename || !referencePayload) return;
     const result = await runAnalysis({
       includeAI: false,
       filename,
@@ -576,65 +697,45 @@ export function useAnalysisWorkspace() {
       pitRuleOverride: nextPitRule,
       persistMemory: false,
       forceAutoLaps: true,
+      authorize: owner,
       externalReferencesOverride: (referencePayload.applied_selection || referencePayload.recommended_selection || []).slice(0, referencePayload.display_limit || referencePayload.max_selection || 9),
     });
-    if (result) void maybeStartGarage61Collection(filename, referencePayload);
+    if (!owner()) return;
+    setInitialLoading(false);
+    if (result) void maybeStartGarage61Collection(filename, referencePayload, owner);
   };
 
-  const commitSessionMode = async (nextMode, nextPitRule, replaceExistingMode = false) => {
-    setSessionMode(nextMode);
-    setPitRule(nextPitRule);
-    setTargetLap('');
-    setReferenceLap('');
-    setTargetLapManual(false);
-    setReferenceLapManual(false);
-    if (selectedFileRef.current) {
-      await runAnalysis({
-        includeAI: false,
-        sessionModeOverride: nextMode,
-        pitRuleOverride: nextPitRule,
-        persistMemory: true,
-        replaceMemoryMode: replaceExistingMode,
-        forceAutoLaps: true,
-      });
-    }
+  const commitSessionMode = async (nextMode, nextPitRule, approvedFilename, replaceExistingMode = false, approval = null) => {
+    if (selectedFileRef.current !== approvedFilename || (approval && !approval())) return;
+    setSessionMode(nextMode); setPitRule(nextPitRule);
+    setTargetLap(''); setReferenceLap(''); setTargetLapManual(false); setReferenceLapManual(false);
+    await runAnalysis({ filename: approvedFilename, sessionModeOverride: nextMode, pitRuleOverride: nextPitRule,
+      persistMemory: true, replaceMemoryMode: replaceExistingMode, forceAutoLaps: true, authorize: approval });
   };
-
-  const handleSessionModeChange = async (nextMode) => {
+  const handleSessionModeChange = async nextMode => {
     if (!selectedFileRef.current || loading) return;
-    const fileEntry = files.find((item) => item.name === selectedFileRef.current);
-    const currentModes = storedModesForFile(fileEntry);
-    const nextPitRule = nextMode === 'ENDURANCE'
-      ? (pitRule === 'NOT_APPLICABLE' ? 'CONCURRENT' : pitRule)
-      : 'NOT_APPLICABLE';
-    const requiresReplacement = currentModes.length > 1 || (
-      currentModes.length === 1 && !currentModes.includes(nextMode)
-    );
-
-    if (requiresReplacement) {
-      setModeChangePrompt({
-        filename: selectedFileRef.current,
-        currentModes,
-        nextMode,
-        nextPitRule,
-        returnFocus: document.activeElement,
-      });
-      return;
+    const filename = selectedFileRef.current, owner = captureOwner();
+    const currentModes = [...storedModesForFile(filesRef.current.find(item => item.name === filename))];
+    const nextPitRule = nextMode === 'ENDURANCE' ? (pitRule === 'NOT_APPLICABLE' ? 'CONCURRENT' : pitRule) : 'NOT_APPLICABLE';
+    if (currentModes.length > 1 || (currentModes.length === 1 && !currentModes.includes(nextMode))) {
+      const prompt = { filename, game: currentGameRef.current, currentModes, nextMode, nextPitRule, returnFocus: document.activeElement,
+        current: () => owner() && JSON.stringify(storedModesForFile(filesRef.current.find(item => item.name === filename))) === JSON.stringify(currentModes) };
+      promptRef.current = prompt; setModeChangePrompt(prompt); return;
     }
-
-    await commitSessionMode(nextMode, nextPitRule, false);
+    await commitSessionMode(nextMode, nextPitRule, filename, false, owner);
   };
-
   const confirmSessionModeChange = async () => {
-    const prompt = modeChangePrompt;
-    if (!prompt) return;
-    setModeChangePrompt(null);
-    await commitSessionMode(prompt.nextMode, prompt.nextPitRule, true);
+    const prompt = promptRef.current;
+    promptRef.current = null; setModeChangePrompt(null);
+    if (!prompt?.current()) return;
+    await commitSessionMode(prompt.nextMode, prompt.nextPitRule, prompt.filename, true, prompt.current);
   };
 
   const toggleExternalReference = (filename) => {
     if (activeTrial) return;
     if (externalReferences.find((file) => file.name === filename)?.usable === false) return;
+    ownerEpochRef.current += 1; promptRef.current = null;
+    setModeChangePrompt(null); analysisRequestRef.current.controller?.abort(); setLoading(false);
     const maxSelection = Number(externalReferenceStatus?.display_limit || externalReferenceStatus?.max_selection || 9);
     setSelectedExternalReferences((current) => {
       if (current.includes(filename)) return current.filter((name) => name !== filename);
@@ -643,9 +744,13 @@ export function useAnalysisWorkspace() {
     });
   };
 
-  const refreshExternalReferences = async () => {
-    const filename = selectedFileRef.current;
-    const payload = await loadExternalReferences(filename, false);
+  const refreshExternalReferences = async (issuedOwner = null, issuedFilename = null) => {
+    const filename = issuedFilename ?? selectedFileRef.current, owner = issuedOwner || captureOwner();
+    const ticket = ++referenceRefreshRequestRef.current;
+    const current = () => owner() && selectedFileRef.current === filename && ticket === referenceRefreshRequestRef.current;
+    if (!current()) return null;
+    const payload = await loadExternalReferences(filename, false, current);
+    if (!current() || !payload) return null;
     if (payload.error) {
       setError(payload.error);
       return payload;
@@ -656,9 +761,12 @@ export function useAnalysisWorkspace() {
   };
 
   const garage61Preference = useGarage61Preference(async () => {
+    const filename = selectedFileRef.current, owner = captureOwner();
+    if (!owner()) return;
     collectorAutoContextRef.current = '';
-    await refreshExternalReferences();
-    await loadGarage61CollectorStatus();
+    const references = await refreshExternalReferences(owner, filename);
+    if (!owner() || selectedFileRef.current !== filename || !references) return;
+    await loadGarage61CollectorStatus(filename, owner);
   }, !initialLoading);
 
   const applyExternalReferences = async () => {
@@ -688,10 +796,19 @@ export function useAnalysisWorkspace() {
   const selectedAssignedMode = assignedModeForFile(selectedFileEntry);
   const cleanSectionOnly = Boolean(analysis && !quality?.valid_laps && quality?.coaching_ready && quality?.analysis_scope === 'CLEAN_SEGMENTS_ONLY');
   const desiredReferences = referenceMode === 'LOCAL' ? [] : referenceMode === 'SINGLE' ? selectedExternalReferences.slice(0, 1) : selectedExternalReferences;
-  const desiredContext = { filename: selectedFile, feedbackPhase, feedbackSpeed, feedbackSymptom, setupMode, userFeedback,
-    referenceMode, references: desiredReferences, targetLap: targetLapManual && targetLap ? Number(targetLap) : null,
-    referenceLap: referenceLapManual && referenceLap ? Number(referenceLap) : null };
-  const analysisIsCurrent = Boolean(analysisSnapshot && analysisContextKey(analysisSnapshot) === analysisContextKey(desiredContext));
+  const activeIntent = intentRef.current;
+  const desiredTarget = parseLapChoice(targetLap, analysis?.laps || []), desiredReference = parseLapChoice(referenceLap);
+  const desiredContext = canonicalAnalysisIntent({ ...activeIntent, filename: selectedFile, game, provider: activeIntent?.provider || game,
+    targetSegment: targetLapManual ? { ...(activeIntent?.targetLap === desiredTarget.number && JSON.stringify(activeIntent?.targetRange) === JSON.stringify(desiredTarget.range) ? activeIntent.targetSegment : {}), ...desiredTarget.provenance } : {},
+    referenceSegment: referenceLapManual ? { ...(activeIntent?.referenceLap === desiredReference.number && JSON.stringify(activeIntent?.referenceRange) === JSON.stringify(desiredReference.range) ? activeIntent.referenceSegment : {}), ...desiredReference.provenance } : {},
+    signature: selectedFileEntry?.file_signature || selectedFileEntry?.signature || null,
+    referenceSignature: activeIntent?.referenceSelection === 'MANUAL' ? files.find(file => canonicalSource(file.name) === canonicalSource(activeIntent.referenceFilename))?.file_signature || files.find(file => canonicalSource(file.name) === canonicalSource(activeIntent.referenceFilename))?.signature || null : null,
+    feedbackPhase, feedbackSpeed, feedbackSymptom, setupMode, userFeedback, sessionMode, pitRule,
+    referenceMode: desiredReferences.length ? referenceMode : 'LOCAL', references: desiredReferences,
+    targetSelection: targetLapManual ? 'MANUAL' : 'AUTO', targetLap: targetLapManual ? desiredTarget.number : null, targetRange: targetLapManual ? (String(targetLap).includes('@') ? desiredTarget.range : activeIntent?.targetLap === desiredTarget.number ? activeIntent.targetRange : desiredTarget.range) : null,
+    referenceLap: referenceLapManual ? desiredReference.number : null, referenceRange: referenceLapManual ? desiredReference.range || (activeIntent?.referenceLap === desiredReference.number ? activeIntent.referenceRange : null) : null,
+    referenceSelection: referenceLapManual ? 'MANUAL' : 'AUTO' });
+  const analysisIsCurrent = Boolean(analysisSnapshot?.requestIntent && analysisSnapshot.verified !== false && analysisContextKey(analysisSnapshot.requestIntent) === analysisContextKey(desiredContext));
   const canStartTrial = Boolean(analysis && analysisIsCurrent && !loading && !activeTrial);
   const currentContext = { ...(selectedFileEntry || {}), ...(session || {}), name: selectedFile };
   const canAttachTrial = Boolean(activeTrial && selectedFile !== activeTrial.baseline_file && isSelectableRecording(selectedFileEntry)
@@ -725,39 +842,55 @@ export function useAnalysisWorkspace() {
 
   const detailContextRef = useRef(null);
   detailContextRef.current = analysisSnapshot;
-  const loadComparisonDetail = useCallback(async (range) => {
+  const requestDetail = useCallback(async (start, end, points, mode, signal) => {
+    const snapshot = analysisSnapshot, resolved = snapshot?.resolvedSelection;
+    if (!resolved || !analysisIsCurrent) throw new Error('현재 비교를 다시 분석해 주세요.');
+    requireSelectorBasis(game, resolved.targetSegment, resolved.referenceSegment);
+    if (!Number.isInteger(resolved.targetLap) || (mode === 'LOCAL' && resolved.referenceLap == null)) throw new Error('현재 비교의 정확한 랩 구간을 확인할 수 없어 상세 비교를 열 수 없습니다.');
+    const owner = captureOwner();
+    const otherFile = resolved.referenceFilename && canonicalSource(resolved.referenceFilename) !== canonicalSource(snapshot.filename);
+    const intent = snapshot.requestIntent;
+    const body = { filename: snapshot.filename, target_lap: resolved.targetLap, reference_lap: resolved.referenceLap,
+      target_sample_range: resolved.targetRange, reference_sample_range: resolved.referenceRange,
+      external_reference_files: mode === 'LOCAL' ? [] : snapshot.references, reference_mode: mode,
+      session_mode: intent.sessionMode, pit_rule: intent.pitRule, setup_mode: intent.setupMode,
+      user_feedback: intent.userFeedback, feedback_phase: intent.feedbackPhase || null,
+      feedback_speed: intent.feedbackSpeed || null, feedback_symptom: intent.feedbackSymptom || null,
+      persist_memory: false, replace_existing_mode: false,
+      start_pct: start, end_pct: end, points,
+      ...(otherFile ? { preview: true, reference_selection: 'MANUAL', reference_filename: resolved.referenceFilename } : {}) };
+    const payload = await requestJson(otherFile ? '/api/workspace/comparison' : '/api/comparison-detail', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal, body: JSON.stringify(body) });
+    if (!owner() || detailContextRef.current !== snapshot) throw new DOMException('Comparison changed', 'AbortError');
+    if ((resolved.requiresExactTarget && JSON.stringify(payload.target_sample_range) !== JSON.stringify(resolved.targetRange)) ||
+      (resolved.requiresExactReference && JSON.stringify(payload.reference_sample_range || payload.personalReference?.sample_range) !== JSON.stringify(resolved.referenceRange))) {
+      throw new Error('선택한 랩 구간의 상세 자료를 확인할 수 없습니다. 현재 비교를 유지합니다.');
+    }
+    return payload;
+  }, [analysisSnapshot, analysisIsCurrent, captureOwner]);
+  const loadComparisonDetail = useCallback(async range => {
     detailRequestRef.current.controller?.abort();
-    const id = detailRequestRef.current.id + 1;
-    const controller = new AbortController(); detailRequestRef.current = { id, controller };
+    const id = detailRequestRef.current.id + 1, controller = new AbortController();
+    detailRequestRef.current = { id, controller };
     if (!range || !analysisSnapshot) { setDetail(null); setDetailLoading(false); return; }
-    setDetail(null);
-    setDetailLoading(true);
-    const snapshotKey = analysisContextKey(analysisSnapshot);
-    const isCurrent = () => !controller.signal.aborted && selectedFileRef.current === analysisSnapshot.filename && detailRequestRef.current.id === id && detailContextRef.current && analysisContextKey(detailContextRef.current) === snapshotKey;
-    try {
-      const payload = await requestJson('/api/comparison-detail', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ filename: analysisSnapshot.filename, target_lap: comparison?.target_lap || null,
-          reference_lap: comparison?.reference_lap || null, external_reference_files: analysisSnapshot.references,
-          reference_mode: analysisSnapshot.referenceMode, start_pct: Array.isArray(range) ? range[0] : range.start_pct, end_pct: Array.isArray(range) ? range[1] : range.end_pct, points: 2400 }) });
-      if (isCurrent()) setDetail(payload);
-    } catch (requestError) { if (isCurrent() && requestError.name !== 'AbortError') setError(requestError.message); }
-    finally { if (isCurrent()) setDetailLoading(false); }
-  }, [analysisSnapshot, comparison?.target_lap, comparison?.reference_lap]);
-
-  // Dense trace of one corner window for the annotated corner graph (CornerTrace). The practice card
-  // reads the local corners, so it always asks for the local reference; the corner table follows the
-  // reference the table is showing.
-  const cornerWindowLoader = useCallback((mode) => (start, end) => requestJson('/api/comparison-detail', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ filename: analysisSnapshot?.filename, target_lap: comparison?.target_lap || null,
-      reference_lap: comparison?.reference_lap || null, external_reference_files: mode === 'LOCAL' ? [] : analysisSnapshot?.references || [],
-      reference_mode: mode, start_pct: start, end_pct: end, points: 800 }),
-  }).then((payload) => payload?.trace || []), [analysisSnapshot, comparison?.target_lap, comparison?.reference_lap]);
-  const localCornerLoader = useMemo(() => (analysisSnapshot ? cornerWindowLoader('LOCAL') : null), [analysisSnapshot, cornerWindowLoader]);
-  const overlayLoader = useCallback((body) => requestJson('/api/lap-overlay', {
+    const owner = captureOwner();
+    const current = () => owner() && !controller.signal.aborted && detailRequestRef.current.id === id;
+    setDetail(null); setDetailLoading(true);
+    try { const payload = await requestDetail(Array.isArray(range) ? range[0] : range.start_pct, Array.isArray(range) ? range[1] : range.end_pct,
+      2400, analysisSnapshot.referenceMode, controller.signal); if (current()) setDetail(payload); }
+    catch (e) { if (current() && e.name !== 'AbortError') setError(e.message); }
+    finally { if (current()) setDetailLoading(false); }
+  }, [analysisSnapshot, captureOwner, requestDetail]);
+  const cornerWindowLoader = useCallback(mode => (start, end) => requestDetail(start, end, 800, mode).then(payload => payload.trace || []), [requestDetail]);
+  const localCornerLoader = useMemo(() => analysisSnapshot ? cornerWindowLoader('LOCAL') : null, [analysisSnapshot, cornerWindowLoader]);
+  const overlayLoader = useCallback(async (body) => {
+    requireSelectorBasis(game, analysisSnapshot?.resolvedSelection?.targetSegment, analysisSnapshot?.resolvedSelection?.referenceSegment,
+      ...((body.extra_laps || body.extras || []).map(segmentProvenance)));
+    return requestJson('/api/lap-overlay', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ filename: analysisSnapshot?.filename, ...body }),
-  }), [analysisSnapshot]);
+    });
+  }, [analysisSnapshot]);
   // Expert view: other drive files of the same track and layout, usable Garage61 laps, and a file's lap list.
   const overlayFiles = useMemo(() => {
     const current = files.find((item) => item.name === analysisSnapshot?.filename);
@@ -786,6 +919,7 @@ export function useAnalysisWorkspace() {
   const adoptDesktopAnalysis = (sessionData, result) => {
     const payload = result.analysisResult || sessionData.analysisResult;
     if (!payload) return;
+    ownerEpochRef.current += 1; promptRef.current = null; setModeChangePrompt(null);
     const filename = sessionData.filename;
     const changedFile = filename !== selectedFileRef.current;
     const nextDraft = changedFile ? readDraft(filename) : null;
@@ -804,13 +938,37 @@ export function useAnalysisWorkspace() {
     setTargetLapManual(true); setReferenceLapManual(sessionData.reference_selection !== 'AUTO');
     setSessionMode(payload.session_policy?.session_mode || initialModeForFile(sessionData.session));
     setAnalysis(payload); setDetail(null); setLoading(false); setError(''); setNewFileNotice('');
-    setAnalysisSnapshot({ filename, ...nextFeedback,
-      referenceMode: mode, references: refs, targetLap: sessionData.defaultTarget, referenceLap: sessionData.defaultReference,
-      referenceSource: sessionData.reference_source,
-      referenceFilename: sessionData.reference_filename, referenceSelection: sessionData.reference_selection });
+    const suppliedIntent = sessionData.requestIntent || result.requestIntent;
+    const legacyEquivalent = !suppliedIntent && !sessionData.reference_filename && !sessionData.reference_selection
+      && !sessionData.reference_source && !changedFile && analysisSnapshot?.requestIntent?.pipeline === 'analyze';
+    const requestIntent = suppliedIntent ? canonicalAnalysisIntent(suppliedIntent) : legacyEquivalent ? canonicalAnalysisIntent({
+      ...analysisSnapshot.requestIntent, targetLap: sessionData.defaultTarget, targetSelection: 'MANUAL', referenceLap: sessionData.defaultReference,
+      targetRange: parseLapChoice(sessionData.defaultTarget, payload.laps || []).range,
+      referenceRange: parseLapChoice(sessionData.defaultReference, payload.laps || []).range,
+      targetSegment: parseLapChoice(sessionData.defaultTarget, payload.laps || []).provenance,
+      referenceSegment: parseLapChoice(sessionData.defaultReference, payload.laps || []).provenance,
+      referenceSelection: sessionData.defaultReference == null ? 'AUTO' : 'MANUAL', referenceFilename: null }) : null;
+    const resolvedSelection = { ...(sessionData.resolvedSelection || { filename, targetLap: sessionData.defaultTarget,
+      targetRange: sessionData.target_sample_range || payload.comparison?.target_sample_range,
+      referenceLap: sessionData.defaultReference, referenceRange: sessionData.reference_sample_range || sessionData.personalReference?.sample_range,
+      referenceFilename: sessionData.reference_filename || filename }) };
+    resolvedSelection.targetSegment = { ...selectionProvenance(sessionData, 'target'), ...comparisonSegment(result, 'target'), ...segmentProvenance(resolvedSelection.targetSegment) };
+    resolvedSelection.referenceSegment = { ...selectionProvenance(sessionData, 'reference'), ...comparisonSegment(result, 'reference'), ...segmentProvenance(resolvedSelection.referenceSegment) };
+    intentRef.current = requestIntent || null;
+    setAnalysisSnapshot({ ...(requestIntent || {}), filename, ...nextFeedback, referenceMode: mode, references: refs,
+      targetLap: requestIntent?.targetLap ?? sessionData.defaultTarget, referenceLap: requestIntent?.referenceLap ?? null,
+      referenceFilename: requestIntent?.referenceFilename, referenceSelection: requestIntent?.referenceSelection,
+      referenceSource: sessionData.reference_source, requestIntent, resolvedSelection, verified: Boolean(requestIntent)
+        && selectorSupports(game, resolvedSelection.targetSegment) && selectorSupports(game, resolvedSelection.referenceSegment) });
+    setTargetLap(resolvedSelection.targetRange ? lapChoice({ ...resolvedSelection.targetSegment, lap_number: resolvedSelection.targetLap, sample_range: resolvedSelection.targetRange }) : String(sessionData.defaultTarget));
+    setReferenceLap(resolvedSelection.referenceRange ? lapChoice({ ...resolvedSelection.referenceSegment, lap_number: resolvedSelection.referenceLap, sample_range: resolvedSelection.referenceRange }) : String(sessionData.defaultReference ?? ''));
+    setTargetLapManual(requestIntent ? requestIntent.targetLap != null : true);
+    setReferenceLapManual(requestIntent ? requestIntent.referenceSelection !== 'AUTO' : sessionData.reference_selection !== 'AUTO');
+    if (requestIntent) { setSessionMode(requestIntent.sessionMode); setPitRule(requestIntent.pitRule); }
     // Keep the accepted comparison visible while the normal collection policy
     // checks whether this recording needs more matching references.
-    void loadExternalReferences(filename, false).then(referencePayload => maybeStartGarage61Collection(filename, referencePayload));
+    const owner = captureOwner();
+    void loadExternalReferences(filename, false, owner).then(referencePayload => { if (owner() && referencePayload) return maybeStartGarage61Collection(filename, referencePayload, owner); });
   };
 
     return {
@@ -831,10 +989,10 @@ export function useAnalysisWorkspace() {
       quality, referenceLap, referenceLapManual, referenceMode, refreshExternalReferences,
       requestedCorner, resetAutoLapSelection, runAnalysis, selectTab, selectedAssignedMode,
       selectedExternalReferences, selectedFile, selectedFileEntry, selectedFileRef, selectedStoredModes,
-      session, sessionMode, setControlsExpanded, setError, setFeedbackPhase, setFeedbackSpeed,
-      setFeedbackSymptom, setGoal, setLapRange, setModeChangePrompt, setPendingReferences, setPitRule,
-      setReferenceLapManual, setReferenceMode, setSelectedExternalReferences, setSetupMode,
-      setTargetLapManual, setUserFeedback, setupMode, startGarage61Collection, status, tableCornerLoader,
+      session, sessionMode, setControlsExpanded, setError, setFeedbackPhase: ownedSetter(setFeedbackPhase), setFeedbackSpeed: ownedSetter(setFeedbackSpeed),
+      setFeedbackSymptom: ownedSetter(setFeedbackSymptom), setGoal, setLapRange, setModeChangePrompt: prompt => { if (!prompt) promptRef.current = null; setModeChangePrompt(prompt); }, setPendingReferences, setPitRule: ownedSetter(setPitRule),
+      setReferenceLapManual: ownedSetter(setReferenceLapManual), setReferenceMode: ownedSetter(setReferenceMode), setSelectedExternalReferences: ownedSetter(setSelectedExternalReferences), setSetupMode: ownedSetter(setSetupMode),
+      setTargetLapManual: ownedSetter(setTargetLapManual), setUserFeedback: ownedSetter(setUserFeedback), setupMode, startGarage61Collection, status, tableCornerLoader,
       targetLap, targetLapManual, toggleExternalReference, toggleHoverHelp, trialHistory, userFeedback,
       wantsExternalComparison, workflow
     };

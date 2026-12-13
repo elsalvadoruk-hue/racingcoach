@@ -110,11 +110,17 @@ class LmuSlipAudioPipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = Path(__file__).resolve().parents[1]
-        path = cls.root/'logs/slip-speech-ready-20261205/speech/audio-candidate-inventory.json'
-        if not path.is_file():
+        path = cls.root/'releases/voice-2.7.0.json'
+        text = '다음 코너. 진입 속도 조금 낮춰요.'
+        binding = json.dumps(['ko-KR-Chirp3-HD-Algenib', text], ensure_ascii=False)
+        clip = 'data/radio_audio/' + hashlib.sha256(binding.encode('utf-8')).hexdigest() + '.mp3'
+        if not path.is_file() or not (cls.root/clip).is_file():
             raise unittest.SkipTest('Approved local recording inventory is unavailable')
-        cls.recordings = {row['id']: row for row in json.loads(path.read_text(encoding='utf8'))['entries']
-                          if row['role'] == 'coach'}
+        released = json.loads(path.read_bytes())
+        expected = '97a47e5f48d3e1b5e12c86418979710fae773f14ff4a8b612140afcaf664185d'
+        if released['version'] != '2.7.0' or released['files'][clip] != expected:
+            raise ValueError('Unexpected released coach recording')
+        cls.recordings = {ACTION: dict(role='coach', text=text, path=clip, sha256=expected)}
 
     @contextmanager
     def fixture(self, *, traffic='SOLO', flaw=None, identity=None):

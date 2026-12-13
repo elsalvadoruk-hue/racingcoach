@@ -22,6 +22,8 @@ from workspace_summary import practice_summary
 from workspace_personal_reference import select_personal_reference, validate_personal_reference
 from analysis_numeric import format_lap_time
 from recording_selection import FILTER_POLICY, is_selectable_recording
+from analysis_lap_identity import resolve_lap, source_lap_key
+from personal_reference import default_sample_basis
 
 
 @dataclass(frozen=True)
@@ -65,10 +67,27 @@ def _recording(services, name, *, include_visibility=False):
     return (telemetry, visibility) if include_visibility else telemetry
 
 
+def _sample_basis(telemetry):
+    return default_sample_basis(str(telemetry.metadata.get('game') or 'IRACING').upper())
+
+
+def _validate_selector_basis(telemetry, body):
+    expected_basis = _sample_basis(telemetry)
+    for prefix in ('target','reference'):
+        if body.get(prefix+'_sample_range') is not None:
+            basis = body.get(prefix+'_sample_basis',body.get('sample_basis'))
+            end = body.get(prefix+'_range_end',body.get('range_end'))
+            if basis not in (None,expected_basis) or (end is not None and str(end).upper() != 'INCLUSIVE'):
+                raise ValueError('이 비교는 현재 기록의 포함형 표본 구간만 지원합니다. 네이티브 LMU 구간은 이 경로에서 선택할 수 없습니다.')
+
+
 def workspace_comparison(services, telemetry, body, *, remember_selection=False):
+    _validate_selector_basis(telemetry,body)
     request = ComparisonDetailRequest(**body)
     analyzer = services.get_telemetry_analyzer()(telemetry)
-    target, reference, _ = analyzer._select_laps(request.target_lap, request.reference_lap)
+    separate = bool(request.reference_filename and request.reference_filename != telemetry.path.name)
+    target, reference, _ = analyzer._select_laps(request.target_lap, None if separate else request.reference_lap,
+        request.target_sample_range, None if separate else request.reference_sample_range)
     if target is None:
         raise ValueError('비교할 수 있는 랩이 없습니다.')
     controls_api = SimpleNamespace(IBTReader=services.get_ibt_reader())
@@ -94,15 +113,17 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
                 'setupInfluence': (external.get('performance_diagnostics') or {}).get('setup_influence')}
     # An explicitly chosen self-comparison stays a zero baseline rather than
     # silently selecting a different lap as the legacy default selector does.
-    if target.valid and request.reference_lap == target.lap_number:
-        reference = target
+    if target.valid and request.reference_lap is not None and not separate:
+        explicit = resolve_lap([lap for lap in telemetry.laps if lap.valid and lap.complete],
+                               request.reference_lap, request.reference_sample_range)
+        if explicit is not None: reference = explicit
     if (body.get('personalReference') or {}).get('status') == 'UNAVAILABLE':
         reference = None
     reference_telemetry = telemetry
     if request.reference_filename and request.reference_filename != telemetry.path.name:
         reference_telemetry = _recording(services, request.reference_filename)
-        reference = next((lap for lap in reference_telemetry.laps
-                          if lap.lap_number == request.reference_lap and lap.valid and lap.complete), None)
+        reference = resolve_lap([lap for lap in reference_telemetry.laps if lap.valid and lap.complete],
+                                request.reference_lap, request.reference_sample_range)
         if reference is None:
             raise ValueError('선택한 파일에 기준 랩이 없습니다.')
     reference_match = (validate_personal_reference(telemetry, target, reference_telemetry, reference)
@@ -140,11 +161,19 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
         recordings = (telemetry, reference_telemetry) if reference_telemetry is not telemetry else (telemetry,)
         services.get_repository().select(*recordings)
     return {**detail, 'corners': corners, 'targetTime': own_time, 'referenceTime': base_time,
+            'target_sample_range': [target.start_idx,target.end_idx],
+            'reference_sample_range': [reference.start_idx,reference.end_idx] if reference else None,
+            'target_sample_basis': _sample_basis(telemetry),
+            'reference_sample_basis': _sample_basis(reference_telemetry),
+            'range_end': 'INCLUSIVE',
             'delta': own_time - base_time if own_time is not None and base_time is not None else None,
             'reference_filename': reference_telemetry.path.name if reference else None,
             'personalReference': ({'status': 'READY', 'filename': reference_telemetry.path.name, 'lap': reference.lap_number,
                 'lap_time_s': base_time, 'conditions': reference_match,
-                'same_lap': reference_telemetry is telemetry and reference.lap_number == target.lap_number} if reference else body.get('personalReference')),
+                'sample_range': [reference.start_idx,reference.end_idx],
+                'sample_basis': _sample_basis(reference_telemetry),
+                'range_end': 'INCLUSIVE',
+                'same_lap': source_lap_key(reference_telemetry.path,reference) == source_lap_key(telemetry.path,target)} if reference else body.get('personalReference')),
             'comparisonMetrics': metrics,
             'controlEvents': signals}
 
@@ -152,6 +181,11 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
 def _attach_practice(services, full, comparison, body):
     external = body.get('reference_mode', 'LOCAL') != 'LOCAL'
     if not external:
+        full['lap_selection'] = {**full.get('lap_selection', {}),
+            'target_lap': comparison.get('target_lap'), 'reference_lap': comparison.get('reference_lap'),
+            'target_sample_range': comparison.get('target_sample_range'),
+            'reference_sample_range': comparison.get('reference_sample_range'),
+            'reference_filename': comparison.get('reference_filename')}
         full['performance']['corners'] = comparison['corners']
         full['performance']['top_losses'] = sorted([corner for corner in comparison['corners'] if (corner.get('delta_s') or 0) > 0],
                                                   key=lambda corner: corner['delta_s'], reverse=True)
@@ -168,7 +202,7 @@ def _attach_practice(services, full, comparison, body):
         if not comparison.get('quality', {}).get('pace_eligible', True):
             full['comparison'].update(status='COACHING_ONLY', scope='CLEAN_SEGMENTS_ONLY',
                                       target_time_s=None, reference_time_s=None, delta_s=None, total_delta_s=None)
-        if body.get('target_lap') == body.get('reference_lap') or comparison.get('reference_filename') != body.get('filename'):
+        if (comparison.get('personalReference') or {}).get('same_lap') or comparison.get('reference_filename') != body.get('filename'):
             full['setup_recommendation'] = {}
     summary = practice_summary(services.build_closed_loop_coach, full, comparison['corners'], external)
     # The summary's displayed focus is addressable through the existing practice
@@ -245,7 +279,7 @@ def register_routes(app, services: WorkspaceRoutesServices):
                         catalog = {'files': []}
                     fields = ('name', 'driver_name', 'car_name', 'track_name', 'track_config', 'track_platform_id',
                               'lap_time_s', 'usable', 'compatible', 'compatibility_reason', 'condition_similarity', 'validation_error')
-                    personal = await asyncio.to_thread(select_personal_reference, services, telemetry, body.get('target_lap'))
+                    personal = await asyncio.to_thread(select_personal_reference, services, telemetry, body.get('target_lap'), body.get('target_sample_range'))
                     result = {'files': [{key: row.get(key) for key in fields} for row in catalog['files']],
                               'api_token_configured': catalog.get('api_token_configured'),
                               'effective_selection_mode': catalog.get('effective_selection_mode'),
@@ -259,6 +293,9 @@ def register_routes(app, services: WorkspaceRoutesServices):
                     result = await asyncio.to_thread(setup_plan, api, telemetry, body)
                 else:
                     body = dict(body)
+                    _validate_selector_basis(telemetry,body)
+                    if body.get('preview') and body.get('persist_memory'):
+                        raise ValueError('미리보기에서는 기억을 저장할 수 없습니다. 미리보기를 마친 뒤 저장해 주세요.')
                     if body.get('reference_mode') == 'SINGLE' and len(body.get('external_reference_files', [])) != 1:
                         raise ValueError('단일 비교에는 Garage61 랩 한 개를 선택하세요.')
                     if body.get('reference_mode', 'LOCAL') != 'LOCAL':
@@ -279,16 +316,33 @@ def register_routes(app, services: WorkspaceRoutesServices):
                     personal = None
                     if automatic:
                         analysis_progress.stage('reference')
-                        personal = await asyncio.to_thread(select_personal_reference, services, telemetry, body.get('target_lap'))
+                        personal = await asyncio.to_thread(select_personal_reference, services, telemetry, body.get('target_lap'), body.get('target_sample_range'))
                         body['personalReference'] = personal
                         body['reference_filename'] = personal.get('filename')
                         body['reference_lap'] = personal.get('lap')
+                        body['reference_sample_range'] = personal.get('sample_range')
+                        if personal.get('sample_range') is not None:
+                            body['reference_sample_basis'] = personal.get('sample_basis')
+                            body['reference_range_end'] = personal.get('range_end')
                     selection_request = ComparisonDetailRequest(**body)
                     if selection_request.reference_mode == 'SINGLE' and len(selection_request.external_reference_files) != 1:
                         raise ValueError('단일 비교에는 Garage61 랩 한 개를 선택하세요.')
+                    # Resolve a number-only local reference before analysis can substitute a peer.
+                    if (not automatic and selection_request.reference_mode == 'LOCAL'
+                            and (not selection_request.reference_filename or selection_request.reference_filename == body['filename'])
+                            and selection_request.reference_lap is not None
+                            and selection_request.target_lap in (None, selection_request.reference_lap)
+                            and selection_request.reference_sample_range is None):
+                        explicit = resolve_lap([lap for lap in telemetry.laps if lap.valid and lap.complete],
+                                               selection_request.reference_lap)
+                        if explicit is not None and explicit.lap_time_s:
+                            body['reference_sample_range'] = [explicit.start_idx, explicit.end_idx]
+                            _validate_selector_basis(telemetry, body)
                     request = AnalyzeRequest(
                         filename=body['filename'], session_mode=body.get('session_mode') or telemetry.metadata.get('suggested_session_mode') or 'BASELINE_3LAP',
                         target_lap=body.get('target_lap'), reference_lap=body.get('reference_lap') if not body.get('reference_filename') or body['reference_filename'] == body['filename'] else None,
+                        target_sample_range=body.get('target_sample_range'),
+                        reference_sample_range=body.get('reference_sample_range') if not body.get('reference_filename') or body['reference_filename'] == body['filename'] else None,
                         external_reference_files=body.get('external_reference_files', []) if body.get('reference_mode', 'LOCAL') != 'LOCAL' else [],
                         include_ai=False, persist_memory=body.get('persist_memory', False),
                         replace_existing_mode=body.get('replace_existing_mode', False),
@@ -311,7 +365,10 @@ def register_routes(app, services: WorkspaceRoutesServices):
                         target = next((corner.get('lap_number') for corner in clean_corners if corner.get('lap_number') is not None), None)
                     if target is None:
                         raise ValueError('비교할 랩을 찾지 못했습니다.')
-                    selection = {**body, 'target_lap': target, 'reference_lap': reference}
+                    selection = {**body, 'target_lap': target, 'reference_lap': reference,
+                        'target_sample_range': body.get('target_sample_range') or lap_selection.get('target_sample_range'),
+                        'reference_sample_range': body.get('reference_sample_range') or (lap_selection.get('reference_sample_range')
+                            if not body.get('reference_filename') or body['reference_filename'] == body['filename'] else None)}
                     analysis_progress.stage('comparison')
                     result = await asyncio.to_thread(workspace_comparison, services, telemetry, selection,
                                                      remember_selection=not body.get('preview', False))
@@ -327,6 +384,11 @@ def register_routes(app, services: WorkspaceRoutesServices):
                     if route == 'session':
                         initial = {key: value for key, value in result.items() if key not in ('analysisResult', 'practice', 'practiceFocuses')}
                         result = {'kind': 'LIVE_LOCAL', 'filename': body['filename'],
+                            'target_sample_range': result.get('target_sample_range'),
+                            'reference_sample_range': result.get('reference_sample_range'),
+                            'target_sample_basis': result.get('target_sample_basis'),
+                            'reference_sample_basis': result.get('reference_sample_basis'),
+                            'range_end': 'INCLUSIVE',
                             'defaultTarget': target, 'defaultReference': reference,
                             'defaultReferenceFile': result.get('reference_filename'), 'personalReference': result.get('personalReference'),
                             'reference_selection': 'AUTO' if automatic else 'MANUAL',

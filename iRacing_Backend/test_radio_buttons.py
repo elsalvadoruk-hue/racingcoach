@@ -1,3 +1,4 @@
+from test_radio_button_budget import InlineReader
 import asyncio
 import json
 from pathlib import Path
@@ -257,7 +258,7 @@ class ButtonSettingsTest(unittest.TestCase):
             def close(self):
                 pass
         with patch('radio_button_input.WindowsButtons', Native), patch.object(s, 'emit') as emit:
-            asyncio.run(s.pump())
+            asyncio.run(s.pump(InlineReader(s)))
         self.assertEqual(emit.call_count, 2)
 
     def test_unreadable_config_preserved_and_does_not_prevent_coach_start(self):
@@ -386,7 +387,8 @@ class ButtonSettingsTest(unittest.TestCase):
                 old, latest = press(), press()
                 self.assertEqual(play(old).status_code, 410)
                 sample['lap_last_s'] = 120
-                view['ahead'] = {'gap_estimate_s': 3.8}
+                view['ahead'] = {'gap_estimate_s': 3.8, 'rival_position_fresh': True,
+                                 'gap_reportable': True, 'on_pit_road': False}
                 answer = play(latest)
                 self.assertEqual(answer.status_code, 200)
                 spoken = answer.json()['spoken']

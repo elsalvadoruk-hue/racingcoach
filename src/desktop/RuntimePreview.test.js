@@ -11,6 +11,7 @@ const microphone = { kind: 'audioinput', deviceId: 'mic', label: 'USB 마이크'
 const originalMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
 const originalSink = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'setSinkId');
 let media;
+let statusFetch;
 
 test('voice settings expose the boost range in red and save normal-speed playback', async () => {
   render(<Controls />);
@@ -53,6 +54,18 @@ function Controls({ speechAvailable = false, armed = false, activeMicrophone = n
 
 beforeEach(() => {
   localStorage.clear();
+  // RuntimeControls reads the automatic log switch on mount. No other request is expected here.
+  statusFetch = jest.spyOn(global, 'fetch').mockImplementation((...args) => {
+    if (args.length !== 1 || args[0] !== '/api/session-logs/auto' ||
+        new URL(args[0], document.baseURI).href !== 'http://localhost/api/session-logs/auto') {
+      throw new Error('Unexpected request in RuntimePreview');
+    }
+    return Promise.resolve(new Response(JSON.stringify({
+      enabled: false, available: false, consent_version: 7, reconsent_required: false,
+      previous_consent_version: null, consent_changes: [], consented_at: null,
+      speech: {}, mappings: {}, sent: 0, recent: [],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  });
   media = new EventTarget();
   media.enumerateDevices = jest.fn(async () => [microphone, headset, speaker]);
   media.getUserMedia = jest.fn();
@@ -61,8 +74,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // The status hook catches request errors, so surface rejected calls here as well.
+  const unexpected = statusFetch.mock.results.filter(result => result.type === 'throw');
+  statusFetch.mockRestore();
   if (originalMedia) Object.defineProperty(navigator, 'mediaDevices', originalMedia); else delete navigator.mediaDevices;
   if (originalSink) Object.defineProperty(HTMLMediaElement.prototype, 'setSinkId', originalSink); else delete HTMLMediaElement.prototype.setSinkId;
+  expect(unexpected).toEqual([]);
 });
 
 test('header output works without speech API and stays in sync with detailed settings on unplug and reconnect', async () => {

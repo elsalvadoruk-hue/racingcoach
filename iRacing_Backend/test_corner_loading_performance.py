@@ -14,19 +14,25 @@ class _Subject(CornerAnalysis):
     track_length_m = 1000.
 
     def __init__(self, *, gap=None):
-        self.valid_laps = [SimpleNamespace(lap_number=i, lap_time_s=100. + i * .3)
+        self.valid_laps = [SimpleNamespace(lap_number=i, lap_time_s=100. + i * .3,
+                                           start_idx=(i-1)*101, end_idx=i*101-1)
                            for i in range(1, 7)]
+        self.telemetry = SimpleNamespace(laps=self.valid_laps)
         self.definitions = [{'entry': 10, 'apex': 20, 'exit': 30, 'id': 'C1'},
                             {'entry': 50, 'apex': 60, 'exit': 70, 'id': 'C2'}]
         self.grids = {}
+        self._grid_ids = {}
         self.detail_calls = 0
         for lap in self.valid_laps:
             axis = np.linspace(0, 1, 101)
             self.grids[lap.lap_number] = {
+                '_lap_number': lap.lap_number,
                 'distance_pct': axis, 'time_s': axis * lap.lap_time_s,
                 'speed_kph': np.full(101, 140.),
                 'inputs_usable': True, 'extra_steering': lap.lap_number > 1,
             }
+            grid = self.grids[lap.lap_number]
+            self._grid_ids[id(grid)] = (grid, ('lap', lap.lap_number, lap.start_idx, lap.end_idx))
         if gap == 'coverage':
             self.grids[4]['_coverage'] = np.ones(101, dtype=bool)
             self.grids[4]['_coverage'][20] = False

@@ -5,6 +5,7 @@ import math
 from overlay_session import session_panel
 from live_pit import COLD_TYRE_S, stall_estimate, tyre_advice
 from live_wheels import wheel_view
+from control_support import describe
 from race_engineer import numeric
 logger=logging.getLogger('iRacingLive')
 
@@ -61,9 +62,31 @@ class LiveViews:
         result['reason_codes'] = list(result['unknown_reasons'])
         return result
 
-    def _controls_view(self):
+    def _controls_view(self, latest=None):
         view = self.controls.view()
+        facts = describe(self.identity, latest)
+        if facts:
+            view['control_status'] = {k: v for k, v in facts.items() if self.radio.control_available(k)}
         view['advice'] = [a for a in view['advice'] if self.radio.control_available(a.get('control'))]
+        if facts and 'tc' in view.get('control_status', {}) and self.radio.allows('control_tc_exit'):
+            exit_view = self.tc_exit.view(latest, self.radio.metadata, self.clock())
+            if exit_view:
+                view['tc_exit'] = exit_view
+                view['ready'] = True
+                view['advice'] = [a for a in view['advice'] if a.get('control') != 'tc']
+                view['advice'].append(dict(control='tc', action='observe', call=None, screen_only=True,
+                                           text=exit_view['text'], answer_text=exit_view['answer_text']))
+        if facts and view.get('ready'):
+            by_control = {a['control']: a for a in view['advice']}
+            for control, status in view['control_status'].items():
+                if control in by_control:
+                    item = by_control[control]
+                    by_control[control] = dict(item, text=status + ' ' + item['text'],
+                                               answer_text=item.get('answer_text', item['text']))
+                else:
+                    by_control[control] = dict(control=control, action='status', screen_only=True,
+                                               call=None, text=status)
+            view['advice'] = list(by_control.values())
         return view
 
     def prepare_overlay(self, identity, sample, length):
@@ -171,7 +194,10 @@ class LiveViews:
         """Call under the live lock; every consumer uses the same freshness rule."""
         now = self.clock()
         latest = dict(self.samples[-1]) if self.samples else None
-        fresh = latest is not None and now - latest['wall_time'] < 2 and self.state == 'CONNECTED'
+        stamp = latest.get('wall_time') if latest is not None else None
+        fresh = (type(now) in (int, float) and math.isfinite(now)
+                 and type(stamp) in (int, float) and math.isfinite(stamp)
+                 and 0 <= now - stamp < 2 and self.state == 'CONNECTED')
         return now, latest if fresh else None
 
     def _recent_samples(self, now, latest):
@@ -211,7 +237,7 @@ class LiveViews:
                     'driving_learning': self.driving_learning.view(),
                     'slip_shadow': self.driving_learning.slip_shadow.view(),
                     **self.driving_learning.slip_shadow.question_context(),
-                    'controls': self._controls_view(),
+                    'controls': self._controls_view(latest),
                     'control_recommendation': self.corner_controls.view() or self.control_recommendations.view(),
                     'setup_controls': self.setup_advisor.view(latest),
                     'radio': {'briefing': self.radio.briefing(), 'capabilities': self.radio.capabilities(),
@@ -280,7 +306,7 @@ class LiveViews:
         stall = stall_estimate(fill, fuel_rate, change, rule) if fill is not None else None
         stalls = ([stall_estimate(fill, fuel_rate, True, r) for r in ('CONCURRENT', 'SEQUENTIAL')]
                   if fill is not None and fuel_rate and (change and rule is None or decision is None and ticked is None) else [])
-        if decision is None and ticked is None:
+        if fill is not None and decision is None and ticked is None:
             stalls.append(stall_estimate(fill, fuel_rate, False, rule))
             stall = None
         # These service constants were measured in iRacing. LMU pit_state alone

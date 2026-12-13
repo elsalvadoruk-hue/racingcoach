@@ -1,4 +1,5 @@
 """A native queue must catch up without delaying PTT or monopolizing ASGI."""
+from test_radio_button_budget import InlineReader
 import asyncio
 from types import SimpleNamespace
 import unittest
@@ -59,7 +60,7 @@ class PttInputLatencyTests(unittest.TestCase):
             with patch('radio_button_input.WindowsButtons', lambda:source.native), \
                  patch('radio_button_input.time', SimpleNamespace(monotonic=lambda:source.now)), \
                  patch('radio_buttons.asyncio.sleep', wait):
-                await service.pump()
+                await service.pump(InlineReader(service))
             self.assertEqual([down for down,_ in sent], [True,False])
             self.assertLess(sent[0][1]-PRESS_AT, .1, 'PTT waited behind synthetic axis reports')
             self.assertLess(sent[1][1]-RELEASE_AT, .1, 'PTT release waited behind synthetic axis reports')
@@ -82,7 +83,7 @@ class PttInputLatencyTests(unittest.TestCase):
                 service.clients.clear()
             with patch('radio_button_input.WindowsButtons', lambda:native), \
                  patch('radio_buttons.asyncio.sleep', wait):
-                await service.pump()
+                await service.pump(InlineReader(service))
             self.assertEqual(sleeps, [.016])
         asyncio.run(scenario())
 

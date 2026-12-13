@@ -14,6 +14,29 @@ from radio_button_input import Header, WindowsButtons
 from radio_buttons import ButtonRadio
 
 
+class InlineReader:
+    """Use the production state reducer with scripted, single-step clocks."""
+    def __init__(self, buttons):
+        from radio_button_input import WindowsButtons
+        from wheel_input import InputState
+        self.buttons = buttons
+        self.native = WindowsButtons()
+        self.state = InputState()
+        self.started = False
+
+    async def read(self, policy):
+        if self.started:
+            await asyncio.sleep(0 if getattr(self.native, 'backlogged', False) else .016)
+        self.started = True
+        if not self.buttons.clients:
+            return None
+        game = self.native.foreground_game()
+        return self.state.sample(self.native, game, self.buttons.input_policy())
+
+    async def close(self):
+        self.native.close()
+
+
 class NativeQueue:
     """Only raw-input bytes are simulated; production decoding/polling is used."""
     def __init__(self, reports=(), *, continuous=False):
@@ -88,7 +111,10 @@ class NativeBudgetTests(unittest.TestCase):
             with patch('radio_button_input.WindowsButtons', lambda: native):
                 task = asyncio.create_task(service.pump())
                 try:
-                    await asyncio.sleep(0)
+                    for _ in range(100):
+                        if queue.dispatched or task.done():
+                            break
+                        await asyncio.sleep(.005)
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
                         response = await client.get('/heartbeat')
                     self.assertEqual(response.status_code, 200)

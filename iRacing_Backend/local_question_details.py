@@ -2,6 +2,7 @@
 import math
 
 from instant_answers import number
+from race_engineer import rival_closing
 import local_question_audio as question_audio
 
 
@@ -98,9 +99,9 @@ def catching(context, side):
     car = pit.get(side) or {}
     gap, rate = number(car.get('gap_at_line_s')), number(car.get('gap_change_s_per_lap'))
     remaining = number(pit.get('remaining_laps'))
-    if (not pit.get('active') or car.get('on_pit_road') or car.get('track_surface') in (-1, 0)
-            or car.get('gap_trend') != 'closing' or gap is None or not 0 < gap <= 180
-            or rate is None or not -10 < rate < 0):
+    if (not pit.get('active') or not rival_closing(car)
+            or gap is None or gap > 180 or rate is None
+            or (side == 'ahead' and car['gap_estimate_s'] > 180)):
         return {}
     estimate = gap / -rate
     return {'basis': 'measured_gap_trend_continues', 'side': side, 'rival_idx': car.get('idx'),

@@ -62,8 +62,12 @@ class OverlaySample(OverlayRendering, OverlayCommands):
             self.window_lifetime.enter_context(self.native.block_activation(managed))
             self.initialize(scene, goal, autoplay, preferences_path, managed, hidden)
         except BaseException:
-            self.window_lifetime.close()
-            raise
+            with ExitStack() as cleanup:
+                cleanup.callback(self.window_lifetime.close)
+                if getattr(self, 'root', None) is not None:
+                    cleanup.callback(self.root.destroy)
+                cleanup.callback(self.native.close_image)
+                raise
 
     def initialize(self, scene, goal, autoplay, preferences_path, managed, hidden):
         self.preferences = PreferencesStore(preferences_path) if preferences_path is not None else None
@@ -616,20 +620,19 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         if self.closed:
             return
         self.closed = True
-        if self.timer is not None:
-            self.root.after_cancel(self.timer)
-        if self.animation_timer is not None:
-            self.root.after_cancel(self.animation_timer)
-        if self.control_timer is not None:
-            self.root.after_cancel(self.control_timer)
-        self.native.close_image()
-        try:
-            self.root.destroy()
-        finally:
-            self.window_lifetime.close()
+        with ExitStack() as cleanup:
+            cleanup.callback(self.window_lifetime.close)
+            cleanup.callback(self.root.destroy)
+            cleanup.callback(self.native.close_image)
+            for timer in reversed((self.timer, self.animation_timer, self.control_timer)):
+                if timer is not None:
+                    cleanup.callback(self.root.after_cancel, timer)
 
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.close()
 
 
 def main():

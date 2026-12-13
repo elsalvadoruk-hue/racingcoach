@@ -51,12 +51,31 @@ export function eventSound(event) {
   return BEEP_SHAPES[event.kind] ? event.kind : null;
 }
 
-export function playBeep(kind, { outputId = '', volume = 1, muted = false } = {}) {
+export function playBeep(kind, { outputId = '', volume = 1, muted = false, valid = () => true,
+  signal, startDeadline = Infinity, onDone } = {}) {
   const source = beepSource(kind);
-  if (!source || muted || typeof Audio === 'undefined') return null;
+  if (!source || muted || volume <= 0 || signal?.aborted || !valid() || Date.now() >= startDeadline || typeof Audio === 'undefined') {
+    onDone?.(); return null;
+  }
   const audio = new Audio(source);
   audio.volume = Math.max(0, Math.min(1, volume));
-  const start = () => audio.play().catch(() => {});
-  if (outputId && typeof audio.setSinkId === 'function') audio.setSinkId(outputId).then(start, start); else start();
+  let done = false, deadline;
+  const finish = () => {
+    if (done) return;
+    done = true; clearTimeout(deadline); signal?.removeEventListener('abort', cancel); onDone?.();
+  };
+  const cancel = () => { if (!done) { audio.pause(); finish(); } };
+  signal?.addEventListener('abort', cancel, { once: true });
+  audio.onended = finish; audio.onerror = cancel;
+  if (Number.isFinite(startDeadline)) deadline = setTimeout(cancel, Math.max(0, startDeadline - Date.now()));
+  const start = () => {
+    // A sink promise may settle after its host, run or event has been replaced.
+    if (done || signal?.aborted || !valid() || Date.now() >= startDeadline) { cancel(); return; }
+    try { Promise.resolve(audio.play()).catch(cancel); } catch { cancel(); }
+  };
+  try {
+    if (outputId && typeof audio.setSinkId === 'function') Promise.resolve(audio.setSinkId(outputId)).then(start, start);
+    else start();
+  } catch { start(); }
   return audio;
 }

@@ -40,10 +40,14 @@ class Session:
             # A slower corner: the clock keeps running while progress slows inside the segment.
             rate = (1 / 80.) * (8. / (8. + extra_seconds) if inside else 1.)
             sample = {'distance_pct': pct, 'session_time': self.clock, 'lap_number': self.lap_number,
-                      'speed_mps': corner_speed if inside else 60., 'brake': .8 if brake_at <= pct < .34 else 0.,
+                      # Entry speed is matched; the measured minimum differs later.
+                      'speed_mps': corner_speed if inside and pct > CORNER['entry_pct']+.005 else 60., 'brake': .8 if brake_at <= pct < .34 else 0.,
                       'throttle': 1. if pct < brake_at or pct >= throttle_at else 0.,
                       'traffic_context': 'SOLO', 'on_track': True, 'is_replay': False, 'on_pit_road': False, 'incidents': 0, 'session_flags': 0,
-                      'car_left_right': beside if inside and beside else 1, 'lap_last_s': 80.}
+                      'car_left_right': beside if inside and beside else 1, 'lap_last_s': 80.,
+                      'run_id':'synthetic-corner-run','tire_set_id':0,'fuel_l':30.,'track_temp_c':24.,
+                      'tire_compound':0,'track_wetness':1,'track_surface':3,'session_state':4,
+                      'comparison_traffic_context':'BLOCKED' if inside and beside else 'CLEAR'}
             if not (skip and skip[0] < pct < skip[1]):
                 self.sink(sample)
                 samples.append(sample)
@@ -85,7 +89,7 @@ class LiveCornerTests(unittest.TestCase):
         self.assertAlmostEqual(loss['brake_delta_m'], -20, delta=3)
         self.assertAlmostEqual(loss['min_speed_delta_kph'], -10.8, delta=.2)
         self.assertAlmostEqual(loss['throttle_delta_m'], 20, delta=3)
-        self.assertEqual(loss['cause'], 'brake_early')
+        self.assertEqual(loss['cause'], 'time')  # a measured difference is not a causal instruction
         answer = lap_answer(coach.view())
         for expected in ('3랩', '1번 구간', '제동을 약', '최저속도가 11킬로미터', '가속 시작이 약'):
             self.assertIn(expected, answer)
@@ -99,8 +103,10 @@ class LiveCornerTests(unittest.TestCase):
         run.lap(.5, beside=2)
         run.lap(.5, skip=(.33, .36))
         run.lap()
-        self.assertEqual(coach.review['lap'], 2)  # laps 3 and 4 produced no comparison
-        self.assertAlmostEqual(coach.best[coach.key]['C1']['duration_s'], best, places=6)  # never the 8.5s passes
+        self.assertIsNone(coach.review)  # a sample gap retires the comparison generation
+        self.assertEqual(coach.best.get(coach.key,{}), {})
+        run.lap()  # the post-gap clean pass becomes a new reference
+        self.assertAlmostEqual(coach.best[coach.key]['C1']['duration_s'], best, places=6)
         fresh = self.coach()
         session(fresh).lap(skip=(.33, .36))
         self.assertEqual(fresh.best.get(fresh.key, {}), {})
@@ -122,7 +128,7 @@ class LiveCornerTests(unittest.TestCase):
         run.lap()
         self.assertEqual(len(given), 1)
         pct, call = given[0]
-        self.assertEqual(call['cause'], 'min_speed')
+        self.assertEqual(call['cause'], 'time')
         self.assertTrue(6 <= (call['until_pct'] - pct) * 80 <= 12.5)
         self.assertIn('3랩 1번 구간', call['text'])
         run.lap()  # lap 4 was clean and level with the best: nothing left to mention
@@ -187,7 +193,7 @@ class LiveCornerTests(unittest.TestCase):
         run.lap()
         self.assertEqual(len(seen), 1)
         event = next(iter(seen.values()))
-        self.assertEqual((event['engineer'], event['speech_text']), ('coach', '다음 코너. 지난 랩에 0.4초 잃었습니다. 최저속도가 낮았습니다.'))
+        self.assertEqual((event['engineer'], event['speech_text']), ('coach', '다음 코너. 지난 랩에 0.4초 잃었습니다.'))
         # Withdrawn before the braking point, while there was still time to finish the sentence.
         self.assertLess(gone[0], .31)
         self.assertEqual(live.context()['corner_coach']['last_lap']['lap'], 3)
@@ -279,10 +285,10 @@ class CornerPauseTests(unittest.TestCase):
                   'traffic_context': 'SOLO', 'on_track': True, 'on_pit_road': False, 'is_replay': False,
                   'speed_mps': 0., 'brake': 1., 'throttle': 0., 'incidents': 0,
                   'session_num': 0, 'session_state': 4, 'session_flags': 0, 'steering_rad': 0.}
-        live.radio.corner_revision = live.corners.revision
+        live.radio.corner_revision = live.corners.speech_revision
         # Use the same condition as actual queued corner speech, with plenty
         # of lifetime left after the stop so expiry alone cannot pass the test.
-        event = {'condition': ('corner_ahead', (.31, .01, live.corners.revision)),
+        event = {'condition': ('corner_ahead', (.31, .01, live.corners.speech_revision)),
                  'expires_at': run.clock + 20, 'not_before': 0, 'session_num': 0,
                  'run_id': live.run_id, 'key': 'corner_focus'}
         live.radio.latest, live.radio.last_sample = sample, run.clock
@@ -294,7 +300,7 @@ class CornerPauseTests(unittest.TestCase):
         self.assertIsNone(live._corner_call[0])
         self.assertFalse(live.radio.valid(event, run.clock + 2.3))
         # It would still play with the current revision: only revocation blocks it.
-        event['condition'] = ('corner_ahead', (.31, .01, live.corners.revision))
+        event['condition'] = ('corner_ahead', (.31, .01, live.corners.speech_revision))
         self.assertTrue(live.radio.valid(event, run.clock + 2.3))
 
 
@@ -370,7 +376,8 @@ class CornerGeometryTests(unittest.TestCase):
         coach, run = self.baseline()
         original_key = coach.key
         self.refresh(coach, run, {**IDENTITY, 'car_id': 'other'})
-        self.assertIn(original_key, coach.best)
+        self.assertNotIn(original_key, coach.best)  # another run/layout cannot revive a reference
+        self.assertIn(original_key, coach.geometry)
         self.definitions = [{**CORNER, 'exit_pct': .42}]
         self.refresh(coach, run)
         self.assertNotIn(original_key, coach.best)
@@ -501,7 +508,7 @@ class ReviewAnswerTests(unittest.TestCase):
 def race(t, others):
     own = {'idx': 0, 'name': 'me', 'class_id': 1, 'lap_completed': 3, 'distance_pct': (.2 + t * .01) % 1,
            'last_lap_s': 100., 'track_surface': 3, 'on_pit_road': False}
-    return {'session_type': 'Race', 'player_idx': 0, 'cars': [own, *others]}
+    return {'session_type': 'Race', 'player_idx': 0, 'sample_time': t, 'cars': [own, *others]}
 
 
 def other(idx, pct, surface=3, **extra):
@@ -529,9 +536,9 @@ class HazardTests(unittest.TestCase):
         self.assertEqual(hairpin(fresh, 1, .2620), [])   # unknown stretch and not stopped: nothing is claimed
         learned = HazardWatch()
         for lap in range(10):   # ten cars seen through the hairpin at that pace
-            learned.ingest({'session_type': 'Race', 'player_idx': 0, 'cars': [
+            learned.ingest({'session_type': 'Race', 'player_idx': 0, 'sample_time': lap * 10., 'cars': [
                 {**race(0, [])['cars'][0], 'distance_pct': .7}, other(5, .2600)]}, lap * 10.)
-            learned.ingest({'session_type': 'Race', 'player_idx': 0, 'cars': [
+            learned.ingest({'session_type': 'Race', 'player_idx': 0, 'sample_time': lap * 10. + 1, 'cars': [
                 {**race(0, [])['cars'][0], 'distance_pct': .71}, other(5, .2620)]}, lap * 10. + 1)
         learned.reset()   # pit stops and cautions reset the tracking, not what was learned
         self.assertIsNotNone(learned.usual(.262))
@@ -559,6 +566,7 @@ class HazardTests(unittest.TestCase):
         crawling = HazardWatch()  # the player is slow too (start, own spin): relative speed says nothing
         for t in range(2):
             data = race(0, [other(1, .26)])
+            data['sample_time'] = float(t)
             data['cars'][0]['distance_pct'] = .2 + t * .001
             crawling.ingest(data, float(t))
         self.assertEqual(crawling.view(1.), [])

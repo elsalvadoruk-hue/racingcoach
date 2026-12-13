@@ -1,5 +1,6 @@
 """Resource regressions with synthetic buffers and disposable files only."""
 from collections import deque
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -103,11 +104,11 @@ class ReferenceIndexResourceTests(unittest.TestCase):
                 index.index_recording('LMU' if i == 4 else 'IRACING', path, {}, [], version='old' if i == 3 else 'current')
             paths[1].write_bytes(b'changed size')
             paths[2].unlink()
-            expected = {str(p.resolve()) for p in paths if index.has_recording('IRACING', p, 'current')}
+            expected = {os.path.normcase(os.path.realpath(p)) for p in paths if index.has_recording('IRACING', p, 'current')}
             with patch.object(index, '_connect', wraps=index._connect) as connect:
                 found = index.current_recordings('IRACING', paths, 'current')
             self.assertEqual(found, expected)
-            self.assertEqual(found, {str(paths[0].resolve())})
+            self.assertEqual(found, {os.path.normcase(os.path.realpath(paths[0]))})
             connect.assert_called_once()
 
 

@@ -34,6 +34,8 @@ class HistoryRefreshTests(unittest.TestCase):
         old = build_source_summary(self.telemetry, self.source_id)
         for item in old['observations']:
             item['metrics'].pop('calculation_version', None)
+            item['metrics'].pop('observation_contract_version', None)
+            item['metrics'].pop('support', None)
             item['metrics']['driving'] = dict(status='UNAVAILABLE', time_s=None, distance_m=None,
                                              intervals=[], reason_codes=['REPLAY_STATE_UNAVAILABLE'])
         self.store.record_source(old)
@@ -58,7 +60,7 @@ class HistoryRefreshTests(unittest.TestCase):
         snapshot = self.store.report_snapshot('iracing')
         self.assertEqual(snapshot['source_count'], 1)
         metrics = snapshot['drives'][0]['observations'][0]['metrics']
-        self.assertEqual(metrics['calculation_version'], 'observed-metrics-v4')
+        self.assertEqual(metrics['calculation_version'], 'observed-metrics-v5')
         self.assertEqual(metrics['driving']['replay_status'], 'UNKNOWN')
         self.assertGreater(metrics['driving']['time_s'], 0)
         self.assertEqual(original, self.telemetry.path.read_bytes())
@@ -111,6 +113,8 @@ class HistoryRefreshTests(unittest.TestCase):
         previous=build_source_summary(self.telemetry,self.source_id)
         for row in previous['observations']:
             row['metrics']['calculation_version']='observed-metrics-v3'
+            row['metrics'].pop('observation_contract_version', None)
+            row['metrics'].pop('support', None)
             row['metrics'].pop('lap_quality')
             row['metrics'].pop('incidents')
         self.store.record_source(previous)
@@ -118,7 +122,7 @@ class HistoryRefreshTests(unittest.TestCase):
         self.assertEqual(outdated_sources(self.store.report_snapshot('iracing')),{self.source_id})
         self.assertEqual(self.run_refresh()['updated'],1)
         metrics=self.store.report_snapshot('iracing')['drives'][0]['observations'][0]['metrics']
-        self.assertEqual(metrics['calculation_version'],'observed-metrics-v4')
+        self.assertEqual(metrics['calculation_version'],'observed-metrics-v5')
         self.assertEqual(metrics['incidents']['increase_points'],1)
         self.assertIn('lap_quality',metrics)
         self.assertEqual(outdated_sources(self.store.report_snapshot('iracing')),set())

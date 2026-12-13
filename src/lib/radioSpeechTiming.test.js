@@ -1,4 +1,4 @@
-import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate } from './radioSpeechTiming';
+import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate, straightSpeechFits } from './radioSpeechTiming';
 
 const timing = durations => ({ version: 1, basis: 'selected_audio_bytes',
   duration_s: durations.reduce((a, b) => a + b, 0), part_seconds: durations,
@@ -29,4 +29,20 @@ test('applied speed is clamped exactly like output and may be frozen through pen
 
 test.each([2, 3])('priority %s is exempt even when a very long selected payload has measured timing', priority => {
   expect(radioSpeechBudget({ ...info, priority }, { audio: 'long', audioTiming: timing([90]) }, {})).toBeNull();
+});
+
+test('straight briefs require whole selected timing, independent of permissive generic information policy', () => {
+  const brief = { ...info, key: 'straight_brief' };
+  expect(radioSpeechBudget(brief, undefined, {})).toBeUndefined();
+  expect(radioSpeechBudget(brief, { audio: ['number', 'label'], audioTiming: timing([2]) }, {})).toBeUndefined();
+  expect(straightSpeechFits({ workload_in_s: null, speech_hold_s: -1 }, 2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 3, corner_in_s: null }, 2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 3, source_age_s: .2 }, 2.5, .3)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 3, source_age_s: .1 }, 2.5, .2)).toBe(true);
+  expect(straightSpeechFits({ workload_in_s: 3, corner_in_s: 2.6, source_age_s: .1 }, 2.5, .2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 3, brief_workload_in_s: 30 }, 4)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 30 }, 2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 30, source_age_s: null }, 2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 30, source_age_s: NaN }, 2)).toBe(false);
+  expect(straightSpeechFits({ workload_in_s: 3, source_age_s: 0 }, 2)).toBe(true);
 });

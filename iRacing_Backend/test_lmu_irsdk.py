@@ -4,7 +4,12 @@ import os
 import tempfile
 import unittest
 
-os.environ.setdefault('IRACING_TUNER_DB_PATH', os.path.join(tempfile.mkdtemp(), 'lmu-irsdk.sqlite3'))
+if 'IRACING_TUNER_DB_PATH' not in os.environ:
+    import atexit
+    # Later modules may share the same imported backend until process exit.
+    _runtime = tempfile.TemporaryDirectory(prefix='lmu-irsdk-')
+    atexit.register(_runtime.cleanup)
+    os.environ.setdefault('IRACING_TUNER_DB_PATH', os.path.join(_runtime.name, 'lmu-irsdk.sqlite3'))
 
 from game_sdk import AutoGameSdk
 from lmu_irsdk import LmuIrsdk, nearby_traffic, session_type

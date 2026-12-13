@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 
-from launch_app import build_is_current
+from launch_app import build_is_current, build_production
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP_GUIDANCE = (
@@ -20,7 +20,7 @@ def install(check_only: bool = False) -> int:
     if not (ROOT / 'node_modules' / 'react-scripts').is_dir() and (ROOT / 'build' / 'index.html').is_file():
         print("Using the included screen. Node.js is not required.", flush=True)
         return 0
-    if build_is_current():
+    if build_is_current(ROOT, ROOT / 'build'):
         print("The screen build is already up to date.", flush=True)
         return 0
     # Python 3.12.0 can select npm's extensionless Unix script on Windows.
@@ -39,15 +39,18 @@ def install(check_only: bool = False) -> int:
     for args in ([npm, "ci"], [npm, "run", "build"]):
         print("Preparing the screen: npm " + " ".join(args[1:]), flush=True)
         try:
-            result = subprocess.run(args, cwd=ROOT, check=False)
-        except OSError as exc:
+            if args[1:] == ['run', 'build']:
+                code = build_production(args, ROOT)
+            else:
+                code = subprocess.run(args, cwd=ROOT, check=False).returncode
+        except (OSError, ValueError) as exc:
             print(f"Unable to start npm: {exc}\n" + SETUP_GUIDANCE + "\n"
                   "For a source installation, check Node.js LTS and npm.cmd on Windows.", flush=True)
             return 1
-        if result.returncode:
+        if code:
             print("Screen setup failed. Check the messages above and rerun the installer.", flush=True)
             return 1
-    if not build_is_current():
+    if not build_is_current(ROOT, ROOT / 'build'):
         print("The screen build is missing or out of date. Rerun the installer.", flush=True)
         return 1
     return 0

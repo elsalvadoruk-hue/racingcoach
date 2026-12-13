@@ -8,7 +8,7 @@ key and token on the screen (Settings tab); those land in the copy's own data/ f
 
     python scripts/make_share_copy.py                       # writes to share/iracing-coach
     python scripts/make_share_copy.py --out E:\\coach-share
-    python scripts/make_share_copy.py --no-audio            # without the 0.9 GB of voice clips
+    python scripts/make_share_copy.py --no-audio            # exclude downloaded caches; keep built-in fallback clips
     python scripts/make_share_copy.py --out share/iracing-coach-1.2.0 --zip   # also the full installer zip beside it
 
 Nothing is sent anywhere and this installation is not changed.
@@ -27,6 +27,8 @@ import shutil
 import stat
 import struct
 import sys
+import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "iRacing_Backend"))
@@ -45,7 +47,8 @@ SCRIPTS = ("launch_app.py", "install_ui.py", "serve_ui.py", "prepare_radio_audio
            "tire_overlay.py", "overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
            "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py",
            "overlay_slip_replay.py", "replay_slip_pipeline.py", "replay_slip_feedback.py",
-           "capture_slip_source.py", "check_slip_capture.py", "import_slip_passes.py", "review_slip_pair.py", "lmu_slip_test.py")
+           "capture_slip_source.py", "check_slip_capture.py", "import_slip_passes.py", "review_slip_pair.py", "lmu_slip_test.py",
+           "enrich_ibt_offline.py", "diagnose_signals_offline.py")
 REQUIRED_OVERLAY_SCRIPTS = ("overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
                             "overlay_native.py", "overlay_theme.py", "overlay_rendering.py", "overlay_commands.py", "overlay_race_result.py", "overlay_studio_view.py", "overlay_preview.py", "overlay_slip.py", "overlay_slip_live.py")
 DATA_FILES = ("corner-definitions.json", "pit-knowledge.json")
@@ -113,7 +116,7 @@ def copy_backend(root: Path, out: Path) -> None:
 
 
 def tire_reader_files(root: Path) -> list[str]:
-    """Only reviewed Python modules and the twelve official manual images."""
+    """Reviewed modules and thirteen pinned manual/dashboard reference images."""
     if not (root / 'iRacing_Backend/tire_overlay_control.py').is_file():
         return []
     package = root / 'iRacing_Backend/tire_reader'
@@ -125,8 +128,8 @@ def tire_reader_files(root: Path) -> list[str]:
         'pressure_floor', 'pressure_jump')]
     manifest = package / 'samples/gt3_dash/sources.json'
     listing = json.loads(manifest.read_text(encoding='utf-8'))
-    if len(listing.get('vehicles', [])) != 12:
-        raise ValueError('타이어 대시 기준 이미지 12개가 필요합니다.')
+    if len(listing.get('vehicles', [])) != 13:
+        raise ValueError('타이어 대시 기준 이미지 13개가 필요합니다.')
     names.append('samples/gt3_dash/sources.json')
     for row in listing['vehicles']:
         name = row['reference']
@@ -453,10 +456,40 @@ def zip_share(out: Path) -> Path:
     return target
 
 
+def share_source_state(root: Path, include_audio: bool = False) -> tuple[dict, dict]:
+    """Selected program bytes plus production-input metadata (no dotenv values)."""
+    from launch_app import production_inputs
+    from make_patch import digest, identity
+    names = {name for name in ROOT_FILES if (root / name).exists()}
+    for name in ROOT_FOLDERS:
+        names.update(path.relative_to(root).as_posix() for path in tree_files(root / name)
+                     if not is_race_audio(path.relative_to(root).as_posix()))
+    names.update(backend_files(root))
+    names.update('scripts/' + name for name in SCRIPTS)
+    names.add('scripts/assets/podium-trophies.png')
+    if include_audio:
+        from app_update import voice_lists
+        manifests = voice_lists(root)
+        if manifests:
+            names.add(manifests[-1][1].relative_to(root).as_posix())
+    files = {}
+    for name in sorted(names):
+        path = root / name
+        validate_source_file(path, root)
+        before = identity(path)
+        sha = digest(path)
+        if identity(path) != before:
+            raise ValueError('공유본 확인 중 원본이 변경되었습니다.')
+        files[name] = (before, sha)
+    metadata = {path.relative_to(root).as_posix(): identity(path) if path.exists() else None
+                for path in production_inputs(root)}
+    return files, metadata
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, default=ROOT / "share" / "iracing-coach")
-    parser.add_argument("--no-audio", action="store_true", help="받아 둔 음성을 넣지 않습니다")
+    parser.add_argument("--no-audio", action="store_true", help="다운로드한 음성 캐시는 제외합니다. 필수 내장 안내 음원은 포함합니다")
     parser.add_argument("--zip", action="store_true", help="처음 설치하는 사람에게 줄 전체 설치본 zip도 만듭니다")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
@@ -465,14 +498,15 @@ def main() -> int:
         out = args.out.resolve()
         for name in ROOT_FOLDERS:
             validate_tree_target(ROOT / name, out)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
         print(f'공유본을 만들 수 없습니다: {error}')
         return 1
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         print(f"이미 내용이 있는 폴더입니다: {out}\n비어 있는 폴더를 지정하거나 그 폴더를 직접 지운 뒤 다시 실행하세요.")
         return 1
-    if not (ROOT / "build" / "index.html").is_file():
-        print("빌드된 화면(build/)이 없습니다. 먼저 npm run build를 실행하세요.")
+    from launch_app import build_is_current
+    if not build_is_current(ROOT, ROOT / 'build'):
+        print("빌드 입력·성공 기록이 없거나 오래되었습니다. python scripts/launch_app.py --build-production으로 다시 빌드하세요.")
         return 1
     try:
         validate_share_inputs()
@@ -486,10 +520,29 @@ def main() -> int:
         for name in SCRIPTS:
             validate_source_file(ROOT / 'scripts' / name, ROOT)
         validate_source_file(ROOT / 'scripts/assets/podium-trophies.png', ROOT)
+        initial = share_source_state(ROOT, not args.no_audio)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"공유본을 만들 수 없습니다: {error}")
         return 1
-    out.mkdir(parents=True, exist_ok=True)
+    # Build and inspect privately. The requested output is published only after
+    # source/freshness/privacy checks and all optional ZIP/record writes succeed.
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.share-', dir=out.parent) as temporary:
+            stage = Path(temporary)
+            staged = stage / out.name
+            return prepare_share(staged, out, stage, args, initial)
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
+        print(f'공유본을 만들 수 없습니다: {error}')
+        from make_patch import report_publication_debt
+        report_publication_debt(getattr(error, 'publication_recovery_debt', []))
+        return 1
+
+
+def prepare_share(out: Path, published: Path, stage: Path, args, initial: tuple) -> int:
+    from launch_app import build_is_current
+    import make_patch
+    out.mkdir()
     for name in ROOT_FILES:
         if (ROOT / name).is_file():
             shutil.copy2(ROOT / name, out / name)
@@ -520,13 +573,17 @@ def main() -> int:
             'data/short_radio/': voice_data / 'short_radio',
             'data/reviewed_radio/': voice_data / 'reviewed_radio',
         })
-    import make_patch
-    audio_note = (f'이 공유본에 복사한 음성은 {clips:,}개입니다. 설정에 따라 추가 다운로드가 필요할 수 있습니다.'
-                  if clips else '이 공유본에는 무전 음원이 포함되어 있지 않습니다. 먼저 빠진 음성을 받으세요.')
+    fallbacks = sorted((out / 'iRacing_Backend/radio_fallbacks').glob('*.ogg'))
+    fallback_bytes = sum(path.stat().st_size for path in fallbacks)
+    accounting = {'downloaded_voice_cache_files': clips,
+                  'built_in_fallback_audio_files': len(fallbacks), 'built_in_fallback_audio_bytes': fallback_bytes}
+    (out / 'share-audio-accounting.json').write_text(json.dumps(accounting, indent=2), encoding='utf-8')
+    audio_note = (f'다운로드한 음성 캐시 {clips:,}개와 필수 내장 안내 음원 {len(fallbacks)}개 '
+                  f'({fallback_bytes:,}바이트)를 포함합니다. 설정에 따라 빠진 음성을 받아 주세요.')
     (out / "처음 실행.txt").write_text(FIRST_RUN.replace("{version}", make_patch.version_of(out)).replace("{audio_note}", audio_note), encoding="utf-8-sig")
 
     size = sum(path.stat().st_size for path in out.rglob("*") if path.is_file())
-    print(f"\n공유본: {out}\n크기 {size / 1e9:.2f} GB · 음성 {clips:,}개")
+    print(f"\n공유본: {published}\n크기 {size / 1e9:.2f} GB · 다운로드 음성 캐시 {clips:,}개 · 필수 내장 음원 {len(fallbacks)}개 ({fallback_bytes:,}바이트)")
     found = scan(out, personal_markers())
     if found:
         print("\n개인 정보로 보이는 내용이 남아 있습니다. 공유하기 전에 확인하세요:")
@@ -534,15 +591,40 @@ def main() -> int:
             print(f"  {path}: {name}")
         return 2
     print("개인 정보 검사: 사용자 이름, 데이터 폴더 경로, Google 프로젝트·계정·키 ID, Garage61 토큰이 들어 있는 파일이 없습니다.")
-    if not args.no_audio:
-        # What this version contains, so a later update can be a small patch (scripts/make_patch.py).
-        import make_patch
-        kept = make_patch.record(out)
-        print(f"버전 기록: {kept}" if kept else f"버전 기록은 처음 만든 것을 유지합니다: releases/{make_patch.version_of(out)}.json")
+    outputs = [(out, published)]
+    snapshot = make_patch.listing(out)
+    record_output = make_patch.stage_record(out, stage) if not args.no_audio else None
+    if record_output:
+        outputs.append(record_output)
     if args.zip:
         print("전체 설치본 압축 중...", flush=True)
         archive = zip_share(out)
-        print(f"전체 설치본: {archive} ({archive.stat().st_size / 1e9:.2f} GB)")
+        with zipfile.ZipFile(archive) as check:
+            if set(check.namelist()) != {out.name + '/' + name for name in snapshot}:
+                raise ValueError('설치본 압축 목록과 스냅샷이 다릅니다.')
+            for name, sha in snapshot.items():
+                if make_patch.archive_digest(check, out.name + '/' + name) != sha:
+                    raise ValueError('설치본 압축 파일과 스냅샷이 다릅니다.')
+        archive_sha = make_patch.digest(archive)
+        outputs.append((archive, published.with_name(published.name + '.zip')))
+    # Recheck at the actual publication boundary, including unchanged media and
+    # production config additions/removals. An extracted receiver has a different
+    # timestamp contract; its launcher fallback remains unchanged.
+    def verify_publication():
+        if not build_is_current(ROOT, ROOT / 'build') or share_source_state(ROOT, not args.no_audio) != initial:
+            raise ValueError('공유본 생성 중 원본 또는 빌드 입력이 변경되었습니다.')
+        if make_patch.listing(out) != snapshot:
+            raise ValueError('게시 전에 공유본 스냅샷이 변경되었습니다.')
+        if args.zip and make_patch.digest(archive) != archive_sha:
+            raise ValueError('게시 전에 설치본 압축 파일이 변경되었습니다.')
+        if not args.no_audio:
+            record_path = record_output[0] if record_output else make_patch.RELEASES / f'{make_patch.version_of(out)}.json'
+            if json.loads(record_path.read_text(encoding='utf-8')) != {'version': make_patch.version_of(out), 'files': snapshot}:
+                raise ValueError('게시 전에 공유본 버전 기록이 변경되었습니다.')
+        for name, (_, sha) in initial[0].items():
+            if snapshot.get(name) != sha:
+                raise ValueError('복사본과 확인한 원본 스냅샷이 다릅니다.')
+    make_patch.report_publication_debt(make_patch.publish_outputs(outputs, {record_output[1]} if record_output else set(), verify_publication))
     return 0
 
 

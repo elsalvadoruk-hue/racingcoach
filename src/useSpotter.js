@@ -3,18 +3,32 @@ import { useGame, useGameSettings } from './lib/gameContext';
 import { readGameItem, writeGameItem } from './lib/gameStorage';
 import { RESUMABLE, MAX_RESUMES, DEFAULT_RATE, informationFits, informationWindow } from './voiceAudio';
 import { eventSound, playBeep } from './drillBeeps';
-import useVoiceLibrary, { cleanVoiceSettings, voiceSelections } from './lib/voiceLibrary';
+import useVoiceLibrary, { cleanVoiceSettings, effectiveVoiceSettings, voiceSelectionKey, voiceSelections } from './lib/voiceLibrary';
 import { readAlerts, voiceEventAllowed } from './lib/voiceAlerts';
 import { banterObservation } from './banterObservation';
-import { createRadioAttempt, radioDiagnostic, createRadioWait, observeRadioWait, snapshotRadioWait, observeRadioPreparation, observeRadioWindow } from './lib/radioDiagnostics';
-import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate } from './lib/radioSpeechTiming';
+import { createRadioAttempt, radioDiagnostic, createRadioWait, observeRadioWait, snapshotRadioWait, observeRadioPreparation, observeRadioWindow, observeRadioMedia, observeRadioPath } from './lib/radioDiagnostics';
+import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate, straightSpeechFits } from './lib/radioSpeechTiming';
 import { lapAlreadyStarted, rememberLapStart } from './lib/lapDeliveryLedger';
+import { localTransportAge } from './lib/localTransportAge';
 import { safetyAudioClass } from './lib/safetyAudio';
+import { useVoiceMutationLane, VOICE_MUTATION_BUSY, VOICE_CONFIRMATION_DELAY, VOICE_CONFIRMATION_UNKNOWN } from './lib/voiceMutationLane';
+export { VOICE_SELECTION_TIMEOUT_MS } from './lib/voiceMutationLane';
 
 const SETTINGS_KEY = 'iracing.spotter.settings';
 export const RADIO_RENDER_TIMEOUT_MS = 8000;
+// Await the raw request. Only a received response permits the next mutation.
+async function selectionJson(lane, url, body) {
+  const response = await lane.request(url, { method: url.endsWith('/prepare') ? 'POST' : 'PUT',
+    headers: PREPARE_HEADERS, body: JSON.stringify(body) });
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result?.detail === 'string' ? result.detail : '음성팩을 적용하지 못했습니다.');
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('음성팩 적용 응답을 확인하지 못했습니다.');
+  return result;
+}
 const MAX_PLAYBACK_ATTEMPTS = 3;
+const MAX_RENDER_ATTEMPTS = 3;
 const FRAME_FRESH_MS = 600;
+const CURRENT_SIDE = new Map([[2, 'left'], [3, 'right'], [4, 'both'], [5, 'two_left'], [6, 'two_right']]);
 const CONNECTION_RECOVERY_MS = 3000;
 const CONNECTION_STABLE_MS = 3000;
 const CONNECTION_HEALTH_TIMEOUT_MS = 1000;
@@ -26,10 +40,12 @@ const DEFAULT_SETTINGS = { voice: 'Fenrir', formation_calls: 5, repeat_seconds: 
 const savedSettings = game => {
   try {
     const saved = JSON.parse(readGameItem(SETTINGS_KEY, game));
-    return { alerts: readAlerts('spotter', game, saved || {}), voice: SPOTTER_VOICES.some(([name]) => name === saved?.voice) ? saved.voice : 'Fenrir',
+    const alerts = readAlerts('spotter', game, saved || {});
+    const calls = saved?.formation_calls;
+    return { alerts, voice: SPOTTER_VOICES.some(([name]) => name === saved?.voice) ? saved.voice : 'Fenrir',
       voice_packs: saved?.voice_packs && typeof saved.voice_packs === 'object' && !Array.isArray(saved.voice_packs) ? voiceSelections(saved) : undefined,
       custom_pack: typeof saved?.custom_pack === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}@[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(saved.custom_pack) ? saved.custom_pack : null,
-      formation_calls: Number.isInteger(saved?.formation_calls) && saved.formation_calls >= 0 && saved.formation_calls <= 8 ? saved.formation_calls : 5,
+      formation_calls: Number.isInteger(calls) && calls >= (alerts.formation ? 1 : 0) && calls <= 8 ? calls : DEFAULT_SETTINGS.formation_calls,
       repeat_seconds: [2, 3, 5].includes(saved?.repeat_seconds) ? saved.repeat_seconds : 3,
       clear_delay: [.15, .3, .5].includes(saved?.clear_delay) ? saved.clear_delay : .15,
       traffic_enabled: saved?.traffic_enabled !== false, pit_box_enabled: saved?.pit_box_enabled === true };
@@ -37,6 +53,7 @@ const savedSettings = game => {
 };
 
 const storeSettings = (game, value) => writeGameItem(SETTINGS_KEY, game, JSON.stringify(value));
+const alertKey = value => value ? JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : '';
 
 const occupied = (frame, alerts) => frame.occupied && alerts?.overlap !== false;
 
@@ -73,10 +90,98 @@ const overlapClip = (clips, key, audioKey, variant, chooseReviewed) => {
 // The existing bumper threshold is .7s. Include the car ahead as well as behind.
 const closeBattle = frame => Boolean(frame.occupied) || (frame.radio?.traffic?.nearby || []).some(car => car.close === true
   || (typeof car.gap_estimate_s === 'number' && car.gap_estimate_s >= 0 && car.gap_estimate_s <= .7));
-const needsClearTraffic = event => event.immediate || event.deferred_lap || event.group === 'control_advice';
+const isLap = event => event.immediate || event.deferred_lap;
+const NUMERIC_LAP_KEYS = new Set(['lap_time', 'personal_best', 'lap_time_deferred', 'personal_best_deferred']);
+const NUMERIC_LAP_ENGINEERS = new Set(['spotter', 'coach', 'race', 'strategy']);
+const numericBriefLap = (event, radio) => NUMERIC_LAP_KEYS.has(event.key) && event.lap_content === 'numeric_only'
+  && radio?.lap_window?.basis === 'measured_numeric_brief' && radio.lap_window.traffic === 'CLEAR';
+// Explicit null is unknown; only legacy producers lacking the field fall back.
+const lapWindow = (radio, event) => radio?.lap_window?.basis === 'measured_numeric_brief' && !numericBriefLap(event, radio)
+  ? radio.workload_in_s : radio && Object.hasOwn(radio, 'lap_workload_in_s') ? radio.lap_workload_in_s : radio?.workload_in_s;
+const numericLapValue = text => {
+  if (typeof text !== 'string') return null;
+  const match = text.match(/(?:(\d+)\s*분\s*)?(\d+(?:\.\d+)?)\s*초(?:\s*(\d)(?!\d))?/);
+  return match ? Number(match[1] || 0) * 60 + Number(match[2]) + Number(match[3] || 0) / 10 : null;
+};
+const numericOnlyLap = event => event && NUMERIC_LAP_KEYS.has(event.key) && isLap(event) && event.lap_content === 'numeric_only';
+// A declared numeric request or policy basis must not fall through to the
+// unmarked legacy receipt path when its identity is incomplete.
+const markedNumericLap = (event, radio) => NUMERIC_LAP_KEYS.has(event.key) && event.lap_content === 'numeric_only'
+  && (Object.hasOwn(event, 'speech_text') || Object.hasOwn(radio?.lap_window || {}, 'basis'));
+const numericLapIdentity = event => {
+  const value = numericLapValue(event?.speech_text);
+  return numericOnlyLap(event)
+    && typeof event.id === 'string' && event.id && typeof event.run_id === 'string' && event.run_id
+    && Object.hasOwn(event, 'engineer') && typeof event.engineer === 'string' && NUMERIC_LAP_ENGINEERS.has(event.engineer)
+    && typeof event.lap_delivery_key === 'string' && event.lap_delivery_key && event.lap_delivery_key.length <= 200
+    && Number.isFinite(value) && value > 0
+    ? { id: event.id, run_id: event.run_id, key: event.key, engineer: event.engineer,
+      lap_delivery_key: event.lap_delivery_key, lap_content: event.lap_content, value } : null;
+};
+const sameNumericLap = (identity, event) => {
+  const current = numericLapIdentity(event);
+  return Boolean(identity && current && Object.keys(identity).every(key => identity[key] === current[key]));
+};
+const numericSource = source => source === 'prepared_numeric' || source === 'selected_sentence';
+const completeNumericResponse = (identity, result) => {
+  const audio = result.audio_parts?.length ? result.audio_parts : result.audio_base64;
+  const measured = selectedAudioTiming(result.audio_timing, audio);
+  const text = result.spoken_text ?? result.event?.spoken_text;
+  const spoken = numericLapValue(text);
+  if (result.event?.speech_source === 'selected_sentence') {
+    const e = result.event;
+    // Only the selected pack's single approved, measured same-number lap sentence.
+    const wording = typeof text === 'string' && text.replace(/(?:\d+분 )?\d+초 \d/, '{lap}');
+    if (typeof e.key !== 'string') return false;
+    const templates = e.key.startsWith('personal_best')
+      ? ['세션 베스트입니다. {lap}입니다.', '베스트 랩 나왔습니다. {lap}입니다.']
+      : ['{lap}입니다.', '랩타임. {lap}.', '이번 랩 {lap}입니다.', '방금 랩 {lap}입니다.', '{lap} 나왔습니다.', '랩타임은 {lap}입니다.'];
+    if (text !== e.spoken_text || text !== e.speech_text || !Array.isArray(e.speech_parts)
+      || e.speech_parts.length !== 1 || text !== e.speech_parts[0] || result.dropped_parts
+      || !templates.includes(wording)) return false;
+  }
+  return sameNumericLap(identity, result.event) && !result.audio_fallback_key
+    && numericSource(result.event.speech_source) && result.event.numeric_audio_missing === false
+    && (!Object.hasOwn(result, 'audio_parts') || Array.isArray(result.audio_parts))
+    && measured?.parts === 1 && Number.isFinite(spoken) && Math.abs(spoken - identity.value) <= .051;
+};
+// Only a fresh, single official numeric lap may start without a predicted straight.
+const immediateRoad = (event, frame) => {
+  const road = frame.radio?.lap_window;
+  if (event.immediate !== true || event.deferred_lap || event.priority !== 1 || frame.occupied
+    || !['lap_time', 'personal_best'].includes(event.key) || event.lap_content !== 'numeric_only'
+    || road?.basis !== 'measured_numeric_brief' || road.immediate_safe !== true) return false;
+  if (road.traffic === 'CLEAR') return !closeBattle(frame);
+  // Only the server's full-field check can distinguish proximity from overlap.
+  if (road.traffic === 'FRONT_NEAR') return (frame.radio.traffic?.nearby || []).every(car =>
+    car.side === 'ahead' || car.side === 'behind');
+  return road.traffic === 'REAR_ONLY' && (frame.radio.traffic?.nearby || []).every(car =>
+    car.side === 'behind' || (!car.close && car.gap_estimate_s > .7));
+};
+const immediateLap = (event, frame) => immediateRoad(event, frame) && Boolean(event.id)
+  && frame.radio.lap_window.immediate_id === event.id && frame.radio.run_id === event.run_id;
+const trafficAllowed = (event, frame) => isLap(event)
+  ? immediateLap(event, frame) || (!frame.occupied && (frame.radio?.lap_window?.basis === 'measured_numeric_brief' && !numericBriefLap(event, frame.radio)
+    ? frame.radio.lap_window.strict_safe : frame.radio?.lap_window?.safe) === true && ['CLEAR', 'REAR_ONLY'].includes(frame.radio.lap_window.traffic)
+    && (frame.radio.lap_window.traffic !== 'REAR_ONLY' || event.lap_content === 'numeric_only'))
+  : event.group !== 'control_advice' || !closeBattle(frame);
+// Only selected media can attest to spoken content. Keep this value local to
+// its invocation, so queue eviction and later selection changes cannot edit it.
+const renderedAudioReceipt = (audio, prepared) => {
+  const parts = Array.isArray(audio) ? audio : [audio];
+  if (typeof prepared?.spokenText !== 'string' || !parts.length || parts.length > 32
+    || parts.some(part => typeof part !== 'string' || !part)) return undefined;
+  return Object.freeze({ spoken_text: prepared.spokenText.slice(0, 2000),
+    ...(typeof prepared.speechSource === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(prepared.speechSource) ? { source: prepared.speechSource } : {}),
+    ...(typeof prepared.numericAudioMissing === 'boolean' ? { numeric_audio_missing: prepared.numericAudioMissing } : {}),
+    retained_parts: parts.length });
+};
 export default function useSpotter(apiBase, audioOutput, { busy = false, specialists = true, racePlanEnabled = false, level = 'all', wallAlerts: requestedWallAlerts, recordDelivery, classApproaches } = {}) {
-  const wallAlerts = useMemo(() => !requestedWallAlerts || specialists ? requestedWallAlerts
-    : Object.fromEntries(Object.keys(requestedWallAlerts).map(key => [key, key === 'race_tire_push' && requestedWallAlerts[key]])), [requestedWallAlerts, specialists]);
+  const requestedWallKey = alertKey(requestedWallAlerts);
+  const wallAlerts = useMemo(() => {
+    const entries = requestedWallKey ? JSON.parse(requestedWallKey) : null;
+    return entries ? Object.fromEntries(entries.map(([key, value]) => [key, specialists ? value : key === 'race_tire_push' && value])) : undefined;
+  }, [requestedWallKey, specialists]);
   const { selectedGame, activeGame } = useGame();
   const { play, setPriorityGate, cancelPriority, audioBusy, preparePitEntry } = audioOutput;
   const { muted, volume, outputId } = audioOutput.applied || audioOutput;
@@ -85,39 +190,53 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
   const volumeRef = useRef(volume); volumeRef.current = volume ?? 1;
   const mutedRef = useRef(muted); mutedRef.current = Boolean(muted);
   const [enabled, setEnabled] = useState(false);
+  const enabledNow = useRef(enabled); enabledNow.current = enabled;
   const [preparing, setPreparing] = useState(false);
   const planOnly = !enabled && !preparing && racePlanEnabled && specialists;
   const [view, setView] = useState(null);
   const [error, setError] = useState('');
-  const [storedSettings, setSettings, storedApplied] = useGameSettings(savedSettings, storeSettings);
-  const library = useVoiceLibrary(apiBase);
-  const trackSelection = library.trackSelection;
-  const settings = cleanVoiceSettings(storedSettings), appliedSettings = cleanVoiceSettings(storedApplied);
+  const [storedSettings, setSettings, storedApplied, transformSettingsMemory] = useGameSettings(savedSettings, storeSettings);
+  const localApplied = useRef(storedApplied); localApplied.current = storedApplied;
+  const library = useVoiceLibrary(apiBase, () => transformSettingsMemory(cleanVoiceSettings));
+  const [lane, mutation] = useVoiceMutationLane(apiBase);
+  // Remember removal canonicalization in memory, without migrating stored values.
+  // Reinstalling a removed key must not resurrect an old hook snapshot.
+  const canonical = useRef({});
+  const canonicalSettings = (game, value) => {
+    const previous = canonical.current[game];
+    const clean = cleanVoiceSettings(previous?.source === value ? previous.value : value);
+    canonical.current[game] = { source: value, value: clean };
+    return clean;
+  };
+  const settings = canonicalSettings(selectedGame, storedSettings);
+  const appliedSettings = canonicalSettings(activeGame, storedApplied);
   const applied = useRef(appliedSettings); applied.current = appliedSettings;
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [confirmation, setConfirmation] = useState(null);
+  const [syncError, setSyncError] = useState('');
+  const selectionTransaction = useRef(null), selectionGeneration = useRef(0);
+  const owner = useRef({}), startIntent = useRef(false), lastRequested = useRef(null);
+  const desired = useRef(null);
+  const syncRequest = useRef(null);
   const [readyGame, setReadyGame] = useState(activeGame);
-  const previousGame = useRef(activeGame);
+  const previousGame = useRef(activeGame), previousApi = useRef(apiBase), previousRemoval = useRef(library.removalRevision);
   const [voice, setVoice] = useState(settings.custom_pack || settings.voice);
-  const overlapPending = useRef(null);
-  const clips = useRef(null), clipsRevision = useRef(null), epoch = useRef(0), mounted = useRef(true);
-  // A download/list refresh must not remove the active safety clips. Apply the
-  // new library at the next explicit start; voice edits still replace it immediately.
-  useEffect(() => {
-    const choices = voiceSelections(applied.current);
-    if (!Object.keys(choices).length) return undefined;
-    const controller = new AbortController(); setSettingsBusy(true);
-    // Strict Mode replays mount effects. Let its discarded setup cancel before
-    // starting a shared selection operation or sending a settings request.
-    Promise.resolve().then(() => controller.signal.aborted ? undefined : trackSelection(() => fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...applied.current, voice_packs: choices }) })
-      .then(async response => { const v = await response.json(); if (!response.ok) throw Error(typeof v.detail === 'string' ? v.detail : '저장한 목소리를 적용하지 못했습니다.'); })
-    ))
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
-      .finally(() => { if (!controller.signal.aborted) setSettingsBusy(false); });
-    return () => controller.abort();
-  }, [apiBase, trackSelection]);
+  const overlapPending = useRef(null), frameDeadline = useRef(0);
+  const clips = useRef(null), clipsRevision = useRef(null), clipsIdentity = useRef(null), epoch = useRef(0), mounted = useRef(true);
+  const hasUsableClips = key => Boolean(clips.current?.test?.audio_base64 && clipsIdentity.current === key);
+  const activeVoiceKey = voiceSelectionKey(activeGame, appliedSettings);
+  const selectedVoiceKey = voiceSelectionKey(selectedGame, settings);
   const state = useRef({ active: false }), lastFrame = useRef(0), release = useRef(null);
+  const lapApproach = useRef(null);
   const standby = Boolean(audioOutput.standby);
+  const toneOwner = useRef(null), tones = useRef(new Set());
+  const toneOwnerKey = JSON.stringify([standby, activeGame, enabled, outputId]);
+  if (toneOwner.current?.key !== toneOwnerKey) toneOwner.current = { key: toneOwnerKey };
+  const cancelTones = useCallback(() => {
+    for (const controller of tones.current) controller.abort();
+    tones.current.clear();
+  }, []);
+  useEffect(() => { cancelTones(); return cancelTones; }, [standby, activeGame, enabled, outputId, muted, volume, cancelTones]);
   const preparePitEntryClips = useCallback(() => {
     const clip = clips.current?.pit_enter;
     const takes = clip?.variants?.length ? clip.variants : [clip];
@@ -130,27 +249,58 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
   }, [enabled, standby, readyGame, activeGame, preparePitEntryClips, preparePitEntry]);
   const output = useRef(null);
   output.current = { play, muted, volume, busy, specialists, racePlanEnabled, audioBusy, canStartLap: audioOutput.canStartLap, level, wallAlerts, recordDelivery, classApproaches, standby, activeGame,
-    playback: audioOutput.applied || audioOutput };
+    playback: audioOutput.applied || audioOutput, isPriorityBlocked: audioOutput.isPriorityBlocked };
+  const briefRate = speechPlaybackRate({}, ['one', 'two'], output.current.playback);
+  const briefSpotterRate = speechPlaybackRate({ engineer: 'spotter' }, 'one', output.current.playback);
+  const briefPitwallRate = speechPlaybackRate({ engineer: 'race' }, 'one', output.current.playback);
+  const briefPlayback = useRef(null);
+  briefPlayback.current = { rate: briefRate, spotterRate: briefSpotterRate, pitwallRate: briefPitwallRate };
+  const previousBriefRate = useRef(`${briefRate}:${briefSpotterRate}:${briefPitwallRate}`);
+  useEffect(() => {
+    const signature = `${briefRate}:${briefSpotterRate}:${briefPitwallRate}`;
+    if (previousBriefRate.current === signature) return undefined;
+    previousBriefRate.current = signature;
+    if (!enabled || standby || readyGame !== activeGame) return undefined;
+    const controller = new AbortController();
+    fetch(`${apiBase}/api/live-coach/spotter/brief-playback`, { method: 'PUT', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(briefPlayback.current) }).catch(() => {});
+    return () => controller.abort();
+  }, [apiBase, enabled, standby, readyGame, activeGame, briefRate, briefSpotterRate, briefPitwallRate]);
   const alertRevision = useRef(0);
   const reentryStarted = useRef({ run: null, cars: new Map() });
   const rendered = useRef(new Map()), lastView = useRef(0);
+  const pathObservations = useRef({});
+  const recordPath = useCallback(reason => {
+    const run = state.current.radio?.run_id || '';
+    const generation = `${epoch.current}:${alertRevision.current}:${run}`;
+    if (pathObservations.current.generation !== generation) pathObservations.current = { generation };
+    const observation = observeRadioPath(pathObservations.current, reason);
+    if (!observation) return;
+    const attempt = createRadioAttempt(output.current.activeGame, epoch.current);
+    output.current.recordDelivery?.observePath?.({ event_id: attempt.attempt_id, run_id: run, key: 'radio_path_observation',
+      observation: { ...observation, game: output.current.activeGame, generation: epoch.current, selection_generation: alertRevision.current },
+      session_time: state.current.radio?.session_time ?? null }, reason);
+  }, []);
   const startedLaps = useRef(new Map());
-  const logEvent = useCallback((event, status, reason = '', droppedParts, playback) => {
+  const logEvent = useCallback((event, status, reason = '', droppedParts, playback, renderedAudio) => {
     rememberLapStart(startedLaps.current, event, status);
     const radio = state.current.radio || {};
-    const omitted = droppedParts ?? rendered.current.get(event.id)?.droppedParts;
     const waiting = snapshotRadioWait(event.queueWait);
     output.current.recordDelivery?.({ event_id: event.id, run_id: event.run_id || '', key: event.key,
+      ...(event.lap_delivery_key ? { lap_delivery_key: event.lap_delivery_key } : {}),
       backend_version: event.backend_version || null,
-      engineer: event.engineer || 'spotter', text: rendered.current.get(event.id)?.spokenText ?? event.spoken_text ?? event.text ?? '', session_time: radio.session_time,
+      engineer: event.engineer || 'spotter', text: renderedAudio?.spoken_text ?? event.spoken_text ?? event.text ?? '', session_time: radio.session_time,
       lap_number: radio.lap_number, distance_pct: radio.distance_pct,
       ...(playback ? { playback } : {}),
+      ...(renderedAudio ? { rendered_audio: renderedAudio } : {}),
       ...(event.connection ? { connection: event.connection } : {}),
       ...(waiting ? { waiting } : {}),
-      ...(Number.isInteger(omitted) && omitted >= 0 ? { dropped_parts: omitted } : {}) }, status, reason);
+      ...(Number.isInteger(droppedParts) && droppedParts >= 0 ? { dropped_parts: droppedParts } : {}) }, status, reason);
   }, []);
   const radioQueue = useRef(new Map()), heard = useRef(new Set()), rendering = useRef(null), processing = useRef(new Set()), lastCall = useRef(0), resumed = useRef(new Map());
   const playbackFailures = useRef(new Map());
+  const missingAudio = useRef(new Set());
   const pendingPlayback = useRef(new Map());
   const takeCursors = useRef(new Map()), eventTakes = useRef(new Map());
   const chooseReviewed = useCallback((key, clip, id) => {
@@ -176,7 +326,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       for (const pending of pendingPlayback.current.values()) {
         if (pending.cancelled) continue;
         pending.cancelled = true; pending.controller.abort();
-        logEvent(pending.event, 'cancelled', reason, undefined, pending.playback);
+        logEvent(pending.event, 'cancelled', reason, pending.droppedParts, pending.playback, pending.renderedAudio);
         pending.logged = true;
       }
     }
@@ -195,135 +345,227 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       }
     }
     if (applied.current.alerts?.overlap === false) { cancelPriority?.(3); setPriorityGate?.(false); }
-    if (!wallChanged || !(enabled || planOnly) || readyGame !== activeGame) return;
-    let cancelled = false;
-    fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...applied.current, wall_alerts: wallAlerts }) })
-      .then(response => { if (!response.ok) throw new Error('음성 안내 설정을 적용하지 못했습니다.'); })
-      .catch(failure => { if (!cancelled && mounted.current) setError(failure.message); });
-    return () => { cancelled = true; };
+    if (!wallChanged || !(enabled || planOnly || startIntent.current)) return;
+    syncRequest.current?.({ mode: 'settings' });
     // Enabling and a game transition apply all values in their existing handlers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedSettings.alerts, wallAlerts]);
   const disable = useCallback(() => {
+    recordPath('disabled');
     epoch.current += 1;
+    if (selectionTransaction.current) selectionGeneration.current += 1;
+    startIntent.current = false; lastRequested.current = null; desired.current = null;
+    lane.release(owner.current); selectionTransaction.current = null; setSettingsBusy(false);
     cancelRender('spotter_disabled');
     state.current = { active: false };
     overlapPending.current = null;
     for (const event of radioQueue.current.values()) if (!output.current.standby && !heard.current.has(event.id)
-      && !pendingPlayback.current.get(event.id)?.logged) logEvent(event, 'cancelled', 'spotter_disabled');
+      && !pendingPlayback.current.get(event.id)?.logged) {
+      const prepared = rendered.current.get(event.id);
+      logEvent(event, 'cancelled', 'spotter_disabled', prepared?.droppedParts, undefined, renderedAudioReceipt(prepared?.audio, prepared));
+    }
     radioQueue.current.clear(); heard.current.clear(); rendered.current.clear(); playbackFailures.current.clear();
     clearTimeout(release.current);
-    cancelPriority?.();
-    setEnabled(false); setPreparing(false); setView(null);
-  }, [cancelPriority, logEvent, cancelRender]);
+    cancelPriority?.(1, owner.current);
+    enabledNow.current = false; setEnabled(false); setPreparing(false); setView(null);
+  }, [cancelPriority, logEvent, cancelRender, recordPath, lane]);
+  const lifecycle = useRef(null); lifecycle.current = { cancelRender, cancelPriority };
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; epoch.current += 1; cancelRender('page_closed'); overlapPending.current = null; clearTimeout(release.current); cancelPriority?.(); };
-  }, [cancelPriority, cancelRender]);
-  const enable = async () => {
-    if (enabled || preparing) { disable(); return; }
-    const ticket = ++epoch.current;
-    setError(''); setPreparing(true);
-    try {
-      if (!clips.current || clipsRevision.current !== library.revision) {
-        const response = await fetch(`${apiBase}/api/live-coach/spotter/prepare`, { method: 'POST',
-          headers: PREPARE_HEADERS, body: JSON.stringify({ ...applied.current, wall_alerts: output.current.wallAlerts }) });
-        const manifest = restorePreparedClips(await response.json());
-        if (!response.ok) throw new Error(manifest.detail || '스포터 음성 준비 실패');
-        if (!manifest.clips?.test?.audio_base64) throw new Error('스포터 음성을 확인하지 못했습니다.');
-        if (!mounted.current || ticket !== epoch.current) return;
-        clips.current = manifest.clips;
-        clipsRevision.current = library.revision;
-        setVoice((manifest.voice || 'Fenrir').replace('ko-KR-Chirp3-HD-', ''));
-      } else {
-        const response = await fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...applied.current, wall_alerts: output.current.wallAlerts }) });
-        if (!response.ok) throw new Error('스포터 설정을 적용하지 못했습니다.');
-        if (!mounted.current || ticket !== epoch.current) return;
-      }
-      if (mounted.current && ticket === epoch.current) { setReadyGame(activeGame); setEnabled(true); setPreparing(false); }
-    } catch (failure) {
-      if (mounted.current && ticket === epoch.current) { setError(failure.message); setPreparing(false); }
-    }
-  };
-  const changeSettings = async (patch) => {
-    const next = { ...settings, ...patch }, ticket = epoch.current;
-    setSettings(next);
-    if (selectedGame !== activeGame) return;
-    applied.current = next;
-    setSettingsBusy(true);
-    try {
-      if (('voice' in patch && patch.voice !== settings.voice) || ('custom_pack' in patch && patch.custom_pack !== settings.custom_pack) || ('voice_packs' in patch && JSON.stringify(patch.voice_packs) !== JSON.stringify(settings.voice_packs))) {
-        // A changed voice/pack owns different bytes and durations. In-flight
-        // old responses must lose ownership even if alert settings are equal.
-        alertRevision.current += 1;
-        cancelRender('voice_changed'); rendered.current.clear();
-        // Another voice is another set of clips: fetched now when the spotter is on, at the next start otherwise.
-        await library.trackSelection(async () => {
-        if (enabled) {
-          const response = await fetch(`${apiBase}/api/live-coach/spotter/prepare`, { method: 'POST',
-            headers: PREPARE_HEADERS, body: JSON.stringify({ ...next, wall_alerts: output.current.wallAlerts }) });
-          const manifest = restorePreparedClips(await response.json());
-          if (!response.ok || !manifest.clips?.test?.audio_base64) throw new Error(manifest.detail || '이 목소리의 스포터 음성을 준비하지 못했습니다.');
-          if (!mounted.current || ticket !== epoch.current) return;
-          clips.current = manifest.clips;
-          clipsRevision.current = library.revision;
-          if (!output.current.standby) preparePitEntryClips();
-        } else {
-          clips.current = null;
-          const response = await fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...next, wall_alerts: output.current.wallAlerts }) });
-          const result = await response.json();
-          if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '목소리 선택을 적용하지 못했습니다.');
-        }
-        });
-        setVoice(next.custom_pack || next.voice);
-      } else if (enabled) {
-        const response = await fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...next, wall_alerts: output.current.wallAlerts }) });
-        if (!response.ok) throw new Error('스포터 설정을 적용하지 못했습니다.');
-      }
-      if (!mounted.current || ticket !== epoch.current) return;
-      setSettings(next); setError('');
-    } catch (failure) {
-      if (mounted.current && ticket === epoch.current) { setSettings(settings); setError(failure.message); }
-    }
-    finally { if (mounted.current) setSettingsBusy(false); }
-  };
-  useEffect(() => {
-    if (previousGame.current === activeGame) return;
-    previousGame.current = activeGame;
-    cancelRender('game_changed');
-    const ticket = ++epoch.current;
-    setReadyGame(null); clips.current = null; state.current = { active: false };
-    overlapPending.current = null; radioQueue.current.clear(); heard.current.clear(); rendered.current.clear(); playbackFailures.current.clear();
-    clearTimeout(release.current); cancelPriority?.(); setView(null);
-    const apply = async () => {
-      setSettingsBusy(true);
-      try {
-        const response = await library.trackSelection(() => fetch(`${apiBase}/api/live-coach/spotter/settings`, { method: 'PUT',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...applied.current, wall_alerts: output.current.wallAlerts }) }));
-        if (!response.ok) throw new Error('스포터 설정을 적용하지 못했습니다.');
-        if (!mounted.current || ticket !== epoch.current) return;
-        if (enabled) {
-          const prepared = await fetch(`${apiBase}/api/live-coach/spotter/prepare`, { method: 'POST',
-            headers: PREPARE_HEADERS, body: JSON.stringify({ ...applied.current, wall_alerts: output.current.wallAlerts }) });
-          const manifest = restorePreparedClips(await prepared.json());
-          if (!prepared.ok || !manifest.clips?.test?.audio_base64) throw new Error('스포터 음성을 확인하지 못했습니다.');
-          if (!mounted.current || ticket !== epoch.current) return;
-          clips.current = manifest.clips;
-          clipsRevision.current = library.revision;
-        }
-        if (mounted.current && ticket === epoch.current) { setVoice(applied.current.custom_pack || applied.current.voice); setReadyGame(activeGame); setError(''); }
-      } catch (failure) {
-        if (mounted.current && ticket === epoch.current) { setError(failure.message); setEnabled(false); }
-      } finally { if (mounted.current && ticket === epoch.current) { setSettingsBusy(false); setPreparing(false); } }
+    mounted.current = true; owner.current = {}; lastRequested.current = null; desired.current = null;
+    const currentOwner = owner.current;
+    return () => {
+      mounted.current = false; epoch.current += 1; selectionGeneration.current += 1;
+      lane.release(currentOwner); selectionTransaction.current = null;
+      lifecycle.current.cancelRender('page_closed'); overlapPending.current = null; clearTimeout(release.current); lifecycle.current.cancelPriority?.();
     };
-    apply();
-    // Enabling and edits use their own explicit handlers; this effect resends only on a game transition.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeGame, apiBase, cancelPriority]);
-  const announce = useCallback(async (key, valid, variant = null, onStatus, audioKey = null, source = state.current, connection = null) => {
+  }, [lane]);
+
+  const requestSelection = ({ value, mode = 'sync', save, rollback, explicit = false } = {}) => {
+    if (explicit && lane.snapshot().busy) { setError(VOICE_MUTATION_BUSY); return Promise.resolve(false); }
+    const prior = desired.current?.game === activeGame ? desired.current : null;
+    value = value || prior?.value || applied.current;
+    // Automatic alert updates retain the user's pending voice and its writer.
+    // Only the latest generation may commit either settings or prepared clips.
+    if (prior && !explicit) {
+      save = save || prior.save;
+      if (prior.mode === 'edit') mode = 'edit';
+    }
+    const currentOwner = owner.current, generation = ++selectionGeneration.current, ticket = epoch.current, game = activeGame;
+    const task = { accepted: lane.snapshot().busy && lane.snapshot().operation?.kind !== 'install' }; selectionTransaction.current = task;
+    const target = effectiveVoiceSettings(value);
+    desired.current = { value: target, mode, save, rollback, game, generation };
+    lastRequested.current = { owner: currentOwner, key: voiceSelectionKey(game, target) };
+    const owns = () => mounted.current && owner.current === currentOwner && generation === selectionGeneration.current
+      && ticket === epoch.current && output.current.activeGame === game;
+    setConfirmation(null); setSyncError(''); setSettingsBusy(true);
+    const execute = async () => {
+      if (!owns()) return;
+      task.accepted = true;
+      // Removal may finish while this latest target waits behind its raw request.
+      const current = effectiveVoiceSettings(target);
+      const key = voiceSelectionKey(game, current);
+      const body = { ...current, wall_alerts: output.current.wallAlerts, brief_playback: briefPlayback.current };
+      const wantsStart = startIntent.current;
+      const wasEnabled = enabledNow.current;
+      // Coalescing can replace a transition with a settings-only request, but
+      // cannot discard its missing-media requirement. A list revision alone
+      // does not invalidate usable active safety clips of the same identity.
+      const needsClips = wantsStart || (wasEnabled && (mode !== 'settings' || !hasUsableClips(key)));
+      const prepared = async val => {
+        const result = await selectionJson(lane, `${apiBase}/api/live-coach/spotter/prepare`, val);
+        const manifest = restorePreparedClips(result);
+        if (!manifest.clips?.test?.audio_base64) throw new Error('스포터 음성을 확인하지 못했습니다.');
+        return manifest;
+      };
+      const commit = (val, manifest, writer, fulfillStart = false) => {
+        if (!owns()) return;
+        const confirmedKey = voiceSelectionKey(game, val);
+        if (manifest) {
+          clips.current = manifest.clips; clipsRevision.current = library.revision; clipsIdentity.current = confirmedKey;
+          if (!output.current.standby) preparePitEntryClips();
+        }
+        // Check before publishing readiness. Rollback cannot fulfill a start;
+        // successful enabled commits must have media for the current target.
+        if (fulfillStart && (enabledNow.current || wantsStart)
+          && (!hasUsableClips(key) || (wantsStart && clipsRevision.current !== library.revision))) {
+          throw new Error('스포터 음성을 확인하지 못했습니다. 다시 켜서 준비해 주세요.');
+        }
+        if (writer) { applied.current = val; writer(val); }
+        setVoice(val.custom_pack || val.voice);
+        setConfirmation({ key: confirmedKey, game, generation, owner: currentOwner, apiBase, version: lane.snapshot().selectionVersion });
+        setReadyGame(game);
+        if (fulfillStart && wantsStart) {
+          startIntent.current = false; enabledNow.current = true; setEnabled(true);
+        }
+      };
+      if (mode === 'edit') {
+        alertRevision.current += 1; cancelRender('voice_changed'); rendered.current.clear();
+      }
+      try {
+        let manifest = null;
+        const cachedStart = mode === 'start' && hasUsableClips(key) && clipsRevision.current === library.revision;
+        if (needsClips && (mode === 'edit' || mode === 'start') && !cachedStart) manifest = await prepared(body);
+        else {
+          await selectionJson(lane, `${apiBase}/api/live-coach/spotter/settings`, body);
+          if (!owns()) return;
+          if (needsClips && !cachedStart) manifest = await prepared(body);
+        }
+        if (!owns()) return;
+        commit(current, manifest, save, true);
+        if (mode === 'edit') {
+          for (const id of missingAudio.current) heard.current.delete(id);
+          missingAudio.current.clear(); rendered.current.clear();
+          for (const event of radioQueue.current.values()) {
+            event.queueWait = createRadioWait(event.key, Date.now(), event.speech_required_s, !event.cached);
+            event.prepareAfter = 0; playbackFailures.current.delete(event.id);
+          }
+        }
+        setError('');
+      } catch (failure) {
+        if (!owns()) return;
+        // Preserve the existing single rollback for a rejected explicit edit.
+        // A lost transport cannot be undone by assuming that it stopped.
+        if (rollback && mode !== 'edit' && localApplied.current === rollback.expected) {
+          // Ordinary settings failure restores only local preferences. A failed
+          // server rollback must never silence usable same-game safety clips.
+          applied.current = rollback.value; localApplied.current = rollback.value; rollback.save(rollback.value);
+        }
+        if (mode === 'edit' && !lane.snapshot().uncertain) {
+          const old = effectiveVoiceSettings(rollback?.value || applied.current);
+          const oldBody = { ...old, wall_alerts: output.current.wallAlerts, brief_playback: briefPlayback.current };
+          try {
+            const manifest = wasEnabled ? await prepared(oldBody)
+              : (await selectionJson(lane, `${apiBase}/api/live-coach/spotter/settings`, oldBody), null);
+            commit(old, manifest, rollback?.save);
+          } catch {
+            if (owns()) { setSyncError(failure.message); setError('목소리 적용 상태를 확인하지 못했습니다. 스포터를 다시 켜서 준비해 주세요.'); disable(); }
+          }
+        }
+        throw failure;
+      }
+    };
+    const promise = explicit ? lane.run('selection', execute) : lane.schedule(currentOwner, execute);
+    return promise.catch(failure => {
+      if (owns()) {
+        setConfirmation(null); setSyncError(failure.message); startIntent.current = false;
+        if (enabledNow.current && !hasUsableClips(voiceSelectionKey(game, applied.current))) {
+          // A failed transition/removal cannot leave ON with missing or stale
+          // target media. Keep usable same-game safety and the separate plan toggle.
+          enabledNow.current = false; setEnabled(false); setReadyGame(null); setView(null);
+          setError('스포터 음성을 준비하지 못해 꺼졌습니다. 다시 켜서 준비해 주세요.');
+        } else setError(failure.message);
+      }
+      return false;
+    }).finally(() => {
+      if (owns()) { desired.current = null; selectionTransaction.current = null; setSettingsBusy(false); setPreparing(false); }
+    });
+  };
+  syncRequest.current = requestSelection;
+  const enable = () => {
+    if (enabled || startIntent.current) { disable(); return Promise.resolve(); }
+    startIntent.current = true; setPreparing(true); setError('');
+    return requestSelection({ mode: 'start' });
+  };
+  const changeSettings = patch => {
+    const pending = desired.current?.game === activeGame ? desired.current : null;
+    const previous = selectedGame === activeGame ? pending?.value || applied.current : settings;
+    const next = { ...previous, ...patch };
+    if (selectedGame !== activeGame) { setSettings(next); return Promise.resolve(); }
+    const voiceChanged = voiceSelectionKey(activeGame, next) !== voiceSelectionKey(activeGame, previous);
+    if (voiceChanged) return requestSelection({ value: next, mode: 'edit', save: setSettings, explicit: true });
+    if (pending?.mode === 'edit') return requestSelection({ value: next, mode: 'edit', save: pending.save });
+    const unchanged = Object.keys(patch).every(key => key === 'alerts' ? alertKey(next.alerts) === alertKey(previous.alerts)
+      : ['voice_packs', 'custom_pack'].includes(key) ? true : next[key] === previous[key]);
+    setSettings(next); applied.current = next; localApplied.current = next;
+    if (unchanged) return Promise.resolve();
+    return requestSelection({ value: next, mode: 'settings', rollback: { value: previous, expected: next, save: setSettings } });
+  };
+  const retrySelection = () => {
+    if (lane.snapshot().busy || lane.snapshot().uncertain) return Promise.resolve();
+    return requestSelection();
+  };
+  const retryStream = () => {
+    if (lane.snapshot().busy || readyGame === activeGame || !racePlanEnabled || !specialists) return Promise.resolve();
+    return requestSelection({ mode: 'settings' });
+  };
+  useEffect(() => {
+    const gameChanged = previousGame.current !== activeGame || previousApi.current !== apiBase;
+    const removalChanged = previousRemoval.current !== library.removalRevision;
+    previousRemoval.current = library.removalRevision;
+    previousGame.current = activeGame; previousApi.current = apiBase;
+    if (gameChanged) {
+      desired.current = null;
+      lifecycle.current.cancelRender('game_changed'); epoch.current += 1;
+      setReadyGame(null); clips.current = null; clipsIdentity.current = null; state.current = { active: false };
+      overlapPending.current = null; radioQueue.current.clear(); heard.current.clear(); rendered.current.clear(); playbackFailures.current.clear();
+      clearTimeout(release.current); lifecycle.current.cancelPriority?.(); setView(null);
+    }
+    if (!gameChanged && !removalChanged && lastRequested.current?.owner === owner.current && lastRequested.current.key === activeVoiceKey) return;
+    const unchangedTarget = lastRequested.current?.owner === owner.current && lastRequested.current.key === activeVoiceKey;
+    syncRequest.current({ mode: removalChanged && !gameChanged && unchangedTarget ? 'settings' : 'sync' });
+    // Identity changes and completed removals reconcile once through the same
+    // coalescing lane. Errors/list rerenders never schedule automatic retries.
+  }, [activeGame, apiBase, activeVoiceKey, library.removalRevision]);
+
+  const activeVoiceSelectionReady = !mutation.busy && !mutation.uncertain && !settingsBusy && !preparing
+    && confirmation?.owner === owner.current && confirmation.apiBase === apiBase && confirmation.game === activeGame
+    && confirmation.key === activeVoiceKey
+    && confirmation.generation === selectionGeneration.current && confirmation.version === mutation.selectionVersion;
+  const voiceSelectionReady = selectedGame === activeGame && activeVoiceSelectionReady
+    && confirmation.key === selectedVoiceKey;
+  const selectionStatus = mutation.uncertain ? 'unknown' : mutation.delayed ? 'delayed'
+    : settingsBusy || mutation.busy || preparing ? 'pending' : syncError ? 'error' : voiceSelectionReady ? 'ready' : 'unconfirmed';
+  const selectionSync = { status: selectionStatus, generation: confirmation?.generation ?? 0,
+    message: mutation.uncertain ? VOICE_CONFIRMATION_UNKNOWN : mutation.delayed ? VOICE_CONFIRMATION_DELAY
+      : selectionStatus === 'pending' ? '선택한 목소리를 적용·확인하고 있습니다.'
+        : selectionStatus === 'error' ? '목소리 적용을 확인하지 못했습니다. 다시 적용해 주세요.'
+          : selectionStatus === 'unconfirmed' ? '미리듣기 전에 선택한 목소리를 다시 적용해 주세요.' : '',
+    canRetry: !mutation.busy && !mutation.uncertain && ['error', 'unconfirmed'].includes(selectionStatus) };
+  const streamSync = racePlanEnabled && specialists && readyGame !== activeGame ? {
+    message: settingsBusy || mutation.busy ? '기본 보고 연결을 준비하고 있습니다.' : '기본 보고 연결을 준비하지 못했습니다. 다시 준비해 주세요.',
+    canRetry: !settingsBusy && !mutation.busy,
+  } : null;
+  const announce = useCallback(async (key, valid, variant = null, onStatus, audioKey = null, startDeadline, source = state.current, connection = null) => {
     // Link loss is recorded silently. Never play a cached/older connection notice.
     if (key === 'unavailable') return false;
     if (output.current.standby) return false;
@@ -335,13 +577,14 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     const event = { id: `${run || 'local'}:overlap:${Date.now()}:${key}`, run_id: run,
       backend_version: source.backend_version, key, text: selected?.text, ...(connection ? { connection } : {}) };
     const diagnostics = createRadioAttempt(output.current.activeGame, epoch.current);
+    const renderedAudio = renderedAudioReceipt(audio, { spokenText: selected?.spoken ?? selected?.text, speechSource: 'client_cached' });
     const status = (value, reason, playback) => {
-      logEvent(event, value, reason, undefined, playback || radioDiagnostic(diagnostics, 'preparation'));
+      logEvent(event, value, reason, undefined, playback || radioDiagnostic(diagnostics, 'preparation'), renderedAudio);
       onStatus?.(value, reason);
     };
     if (audio && !settings.muted && settings.volume > 0) {
       try { return await settings.play(audio, 'audio/mpeg', { priority: 3, interrupt: true,
-        safety: safetyAudioClass({ key, priority: 3 }), channel: 'spotter', valid, onStatus: status, diagnostics }); }
+        safety: safetyAudioClass({ key, priority: 3 }), channel: 'spotter', valid, startDeadline, onStatus: status, diagnostics }); }
       catch { status('failed', 'playback_error'); return false; }
     }
     if (!audio && mounted.current && valid()) {
@@ -374,7 +617,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       if (status === 'completed' || status === 'started') pending.delivered = true;
       else if (['interrupted', 'failed', 'cancelled'].includes(status)) retry();
       setView((v) => ({ ...v, delivery_status: status }));
-    }, pending.audioKey).then((started) => {
+    }, pending.audioKey, pending.expires).then((started) => {
       if (overlapPending.current !== pending || !mounted.current) return;
       pending.inFlight = false;
       if (started && !['failed', 'cancelled', 'interrupted'].includes(pending.status)) {
@@ -386,7 +629,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
   const pumpRadio = useCallback(async () => {
     const settings = output.current, current = state.current;
     // A standby tab neither renders nor acknowledges: the speaking tab owns every call.
-    if (settings.standby) return;
+    if (settings.standby) { recordPath('standby_skip'); return; }
     const workloadFor = (e) => e.brief ? (state.current.radio?.brief_quiet ?? state.current.radio?.quiet) : state.current.radio?.quiet;
     // The server applies the driver's hold (no start while braking/steering or shortly before it).
     const cachedTiming = e => {
@@ -401,24 +644,69 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     };
     const requiredFor = (e, rate) => radioSpeechBudget(e,
       rendered.current.get(e.id) || (e.cached ? cachedTiming(e) : undefined), output.current.playback, rate);
-    const fits = (e, rate) => informationFits(state.current.radio, requiredFor(e, rate), e.brief === true);
-    const observeWindow = (e) => observeRadioWindow(e.queueWait, e.immediate ? 'immediate' : e.brief ? 'brief' : 'strict',
-      requiredFor(e), informationWindow(state.current.radio, e.brief === true), state.current.radio?.speech_learned_laps);
-    const quietFor = (e, rate) => e.immediate || (workloadFor(e) && fits(e, rate));
+    const fits = (e, rate) => e.key === 'straight_brief'
+      ? straightSpeechFits(state.current.radio, requiredFor(e, rate), (Date.now() - lastFrame.current) / 1000)
+      : informationFits(state.current.radio, requiredFor(e, rate), e.brief === true);
+    const observeWindow = (e) => observeRadioWindow(e.queueWait, e.key === 'straight_brief' ? 'strict' : e.immediate ? 'immediate' : e.brief ? 'brief' : 'strict',
+      requiredFor(e), isLap(e) ? lapWindow(state.current.radio, e) : informationWindow(state.current.radio, e.key !== 'straight_brief' && e.brief === true), state.current.radio?.speech_learned_laps);
+    const canPrepareLap = e => {
+      const live = state.current.radio, approach = lapApproach.current;
+      const received = (Date.now() - approach?.receivedAt) / 1000;
+      return isLap(e) && numericBriefLap(e, live) && live.lap_window.preparable === true
+        && [live.source_age_s, approach?.transportAge, received].every(Number.isFinite)
+        && live.source_age_s >= 0 && approach.transportAge >= 0 && received >= 0
+        && live.source_age_s + approach.transportAge + received < .5;
+    };
+    const quietFor = (e, rate) => {
+      if (e.key === 'straight_brief') return state.current.radio?.quiet
+        && (output.current.muted || output.current.volume === 0 || fits(e, rate));
+      if (!isLap(e)) return workloadFor(e) && fits(e, rate);
+      const prepared = rendered.current.get(e.id) || (e.cached ? cachedTiming(e) : undefined);
+      const measured = selectedAudioTiming(prepared?.audioTiming, prepared?.audio);
+      const live = state.current.radio;
+      const available = lapWindow(live, e);
+      const atLine = immediateLap(e, state.current);
+      const boundedNumeric = atLine || numericBriefLap(e, live) || (live?.lap_window?.basis !== 'measured_numeric_brief' && live?.lap_window?.single_lap === true);
+      let age = (Date.now() - lastFrame.current) / 1000;
+      let required = requiredFor(e, rate);
+      if (boundedNumeric) {
+        const approach = lapApproach.current;
+        const sourceAge = live.source_age_s, transportAge = approach?.transportAge;
+        const receivedAge = (Date.now() - approach?.receivedAt) / 1000;
+        const hold = live.speech_hold_s;
+        const spoken = numericLapValue(prepared?.spokenText), requested = numericLapValue(e.speech_text);
+        if (!approach?.advancing || approach.run !== live.run_id || approach.at !== live.session_time
+          || ![sourceAge, transportAge, receivedAge, required, hold].every(Number.isFinite)
+          || sourceAge < 0 || transportAge < 0 || receivedAge < 0 || sourceAge + transportAge + receivedAge >= .5
+          || measured?.parts !== 1 || prepared?.numericAudioMissing !== false || prepared?.lapContent !== 'numeric_only'
+          || e.lap_content !== 'numeric_only' || spoken === null || requested === null || Math.abs(spoken - requested) > .051) return false;
+        if (atLine && measured.duration <= 4 && numericLapIdentity(e)
+          && e.run_id === live.run_id && numericSource(prepared.speechSource)) return true;
+        if (live.lap_window.traffic === 'FRONT_NEAR') return false;
+        age = sourceAge + transportAge + receivedAge;
+        required += Math.max(0, hold);
+      }
+      return trafficAllowed(e, state.current) && measured && Number.isFinite(available)
+        && Number.isFinite(age) && age >= 0 && available - age >= required
+        && (state.current.radio.lap_window.traffic !== 'REAR_ONLY' || (measured.parts === 1 && prepared.lapContent === 'numeric_only' && !prepared.numericAudioMissing));
+    };
     // Reuse each queue entry's bounded summary across fresh frames. No additional
     // state updates, timers, delivery rows or requests are made for observations.
     const observeQueue = (selected, globalReason) => {
       const now = Date.now();
       for (const e of radioQueue.current.values()) {
         if (!e.queueWait || heard.current.has(e.id) || now >= e.local_expires) continue;
-        observeWindow(e);
+        if (e.priority < 2) observeWindow(e);
         let reason = globalReason;
         if (!reason) {
           if (processing.current.has(e.id)) reason = pendingPlayback.current.has(e.id) ? 'playback_pending'
             : (e.immediate ? lapRendering : rendering).current?.event.id === e.id ? 'preparing_audio' : 'processing';
-          else if (now < (playbackFailures.current.get(e.id)?.retryAt || 0)) reason = 'retry_backoff';
+          else if (now < Math.max(playbackFailures.current.get(e.id)?.retryAt || 0, e.prepareAfter || 0)) reason = 'retry_backoff';
           else if (!voiceEventAllowed(e, applied.current.alerts, settings.wallAlerts)) reason = 'alerts_disabled';
-          else if (needsClearTraffic(e) && closeBattle(current)) reason = 'close_battle';
+          else if (!trafficAllowed(e, current)) reason = isLap(e)
+            ? !current.radio?.lap_window || current.radio.lap_window.traffic === 'UNKNOWN' ? 'lap_traffic_unknown'
+              : !current.radio.lap_window.safe ? 'lap_safety_hold' : 'close_battle'
+            : 'close_battle';
           else if (!settings.wallAlerts && !e.key?.startsWith('drill_') && settings.level !== 'all'
             && ['pace_detail', 'incident_coaching', 'corner_focus', 'straight_brief'].includes(e.key)) reason = 'level_filtered';
           else if (!settings.wallAlerts && !settings.specialists && e.engineer !== 'spotter' && !e.key?.startsWith('drill_')) reason = 'specialists_disabled';
@@ -434,15 +722,22 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     };
     const globalReason = !current.radio?.connected ? 'radio_disconnected'
       : occupied(current, applied.current.alerts) ? 'overlap'
-        : Date.now() - lastFrame.current > 600 ? 'stale_frame' : null;
-    if (globalReason) { observeQueue(null, globalReason); return; }
+        : Date.now() >= frameDeadline.current ? 'stale_frame' : null;
+    if (globalReason) {
+      recordPath(globalReason === 'overlap' ? 'safety_hold' : globalReason === 'radio_disconnected' ? 'disconnected' : 'stale_frame');
+      observeQueue(null, globalReason); return;
+    }
+    recordPath(radioQueue.current.size ? 'candidate' : 'no_candidate');
     const events = [...radioQueue.current.values()].filter((event) => !heard.current.has(event.id)
-      && !lapAlreadyStarted(startedLaps.current, event)
+      && (!selectionTransaction.current?.accepted || (event.priority >= 2 && event.cached))
+      && !lapAlreadyStarted(startedLaps.current, event, true)
       && !processing.current.has(event.id) && Date.now() < event.local_expires
       && Date.now() >= (playbackFailures.current.get(event.id)?.retryAt || 0)
+      && Date.now() >= (event.prepareAfter || 0)
       && voiceEventAllowed(event, applied.current.alerts, settings.wallAlerts)
+      && (!markedNumericLap(event, current.radio) || numericLapIdentity(event))
       && (event.key === 'blue' || event.group === 'race_plan' || !settings.classApproaches?.heard(event.run_id, event.class_notice))
-      && (!needsClearTraffic(event) || !closeBattle(current))
+      && (trafficAllowed(event, current) || canPrepareLap(event))
       // The corner drill's warm-up voice is part of a drill the driver started: always played.
       && (settings.wallAlerts || event.key?.startsWith('drill_') || settings.level === 'all' || !['pace_detail', 'incident_coaching', 'corner_focus', 'straight_brief'].includes(event.key))
       && (settings.wallAlerts || settings.specialists || event.engineer === 'spotter' || event.key?.startsWith('drill_')))
@@ -450,7 +745,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         || Number(Boolean(b.immediate)) - Number(Boolean(a.immediate)) || a.serial - b.serial);
     // Prepare a short call before its driving window; cloud latency must not
     // consume the only quiet moment after crossing the line.
-    const readyEvent = events.find((e) => (e.cached || rendered.current.has(e.id) || !(e.immediate ? lapRendering : rendering).current)
+    const readyEvent = events.find((e) => trafficAllowed(e, current) && (e.cached || rendered.current.has(e.id) || !(e.immediate ? lapRendering : rendering).current)
       && (e.priority >= 2 || (!settings.busy && (!settings.audioBusy?.() || (e.immediate && settings.canStartLap?.()))
       && ((!e.cached && !rendered.current.has(e.id)) || quietFor(e)) && (e.immediate || Date.now() - lastCall.current > 1200))));
     // Read prepared clips while another call owns playback. The server's
@@ -461,13 +756,32 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     const preparingOnly = Boolean(event && !readyEvent);
     observeQueue(event);
     if (!event) return;
+    const minimalPath = isLap(event) || event.key === 'straight_brief';
     const renderSlot = event.immediate ? lapRendering : rendering;
     const ticket = epoch.current;
     const revision = alertRevision.current;
+    const numericIdentity = rendered.current.get(event.id)?.lapIdentity
+      || numericLapIdentity(event);
+    const selectionTicket = selectionGeneration.current, selectedClips = clipsIdentity.current, selectedRevision = clipsRevision.current;
+    // Completed immutable media belongs to the request and canonical queue,
+    // independently of a temporary current driving/preparation hold.
+    const ownsNumericResponse = () => {
+      const canonical = radioQueue.current.get(event.id), now = Date.now();
+      return Boolean(numericIdentity && Number.isSafeInteger(now) && now >= 0 && mounted.current && enabledNow.current && !output.current.standby
+        && ticket === epoch.current && revision === alertRevision.current
+        && selectionTicket === selectionGeneration.current && !selectionTransaction.current?.accepted
+        && typeof selectedClips === 'string' && selectedClips === clipsIdentity.current && selectedRevision === clipsRevision.current
+        && output.current.activeGame === settings.activeGame && state.current.radio?.run_id === event.run_id
+        && sameNumericLap(numericIdentity, canonical)
+        && Number.isFinite(event.local_expires) && now < event.local_expires
+        && Number.isFinite(canonical.local_expires) && now < canonical.local_expires
+        && voiceEventAllowed(canonical, applied.current.alerts, output.current.wallAlerts)
+        && !lapAlreadyStarted(startedLaps.current, event) && !lapAlreadyStarted(startedLaps.current, canonical));
+    };
     const reentry = event.key === 'reentry_approach';
     const rival = event.key === 'class_pass_rival';
-    const routineStrategy = event.group === 'race_plan'
-      && (event.key.startsWith('pit_cycle_') || event.key.startsWith('fuel_defence'));
+    const routineStrategy = event.key === 'position' || (event.group === 'race_plan'
+      && (event.key.startsWith('pit_cycle_') || event.key.startsWith('fuel_defence')));
     const arrivalSeconds = () => ((radioQueue.current.get(event.id)?.local_expires || 0) - Date.now()) / 1000;
     const rivalSeconds = () => {
       const live = state.current.radio;
@@ -487,16 +801,26 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         }))))
       && (event.key === 'blue' || event.group === 'race_plan' || !output.current.classApproaches?.heard(event.run_id, event.class_notice))
       && (event.group !== 'race_plan' || output.current.racePlanEnabled)
+      && (!selectionTransaction.current?.accepted || (event.priority >= 2 && event.cached))
       && revision === alertRevision.current && voiceEventAllowed(event, applied.current.alerts, output.current.wallAlerts)
       && state.current.radio.run_id === event.run_id && !occupied(state.current, applied.current.alerts)
       && (!rival || state.current.raw_state === 1)
-      && (!needsClearTraffic(event) || !closeBattle(state.current))
+      && (trafficAllowed(event, state.current) || (preparingOnly && canPrepareLap(event)))
       && (output.current.wallAlerts || output.current.specialists || event.engineer === 'spotter' || event.key?.startsWith('drill_'))
       && (preparingOnly || event.priority >= 2 || !output.current.busy)
-      && radioQueue.current.has(event.id) && Date.now() < event.local_expires && Date.now() - lastFrame.current < 600;
+      && (!numericIdentity || ownsNumericResponse())
+      && Date.now() < event.local_expires && Date.now() < radioQueue.current.get(event.id)?.local_expires
+      && Date.now() < frameDeadline.current;
     processing.current.add(event.id);
     const diagnostics = createRadioAttempt(settings.activeGame, ticket);
     const preparation = () => radioDiagnostic(diagnostics, 'preparation', false, { ended_at: Date.now() / 1000 });
+    const retryPreparation = reason => {
+      const queued = radioQueue.current.get(event.id);
+      if (!queued || !valid()) return;
+      if (!minimalPath || (event.queueWait?.preparation?.requests || 0) >= MAX_RENDER_ATTEMPTS) {
+        logEvent(event, 'failed', reason, pending?.droppedParts, pending?.playback ?? preparation(), pending?.renderedAudio); heard.current.add(event.id);
+      } else queued.prepareAfter = Date.now() + 500 * 2 ** Math.max(0, (event.queueWait?.preparation?.requests || 1) - 1);
+    };
     let flight, pending;
     try {
       let audio, droppedParts, mime = 'audio/mpeg', text = event.text;
@@ -514,14 +838,19 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           }
           return;
         }
-        rendered.current.set(event.id, { audio, audioTiming: variant?.audio_timing });
+        rendered.current.set(event.id, { audio, audioTiming: variant?.audio_timing,
+          spokenText: variant?.spoken ?? variant?.text, speechSource: 'client_cached' });
       } else if (rendered.current.has(event.id)) {
         ({ audio, mime, droppedParts } = rendered.current.get(event.id));
       } else if (!settings.muted && settings.volume > 0) {
+        if (minimalPath && (event.queueWait?.preparation?.requests || 0) >= MAX_RENDER_ATTEMPTS) {
+          logEvent(event, 'failed', 'render_attempts_exhausted', undefined, preparation()); heard.current.add(event.id); return;
+        }
         const remaining = Math.max(0, event.local_expires - Date.now());
         const deadlineLimited = remaining <= RADIO_RENDER_TIMEOUT_MS;
         const budget = Math.min(RADIO_RENDER_TIMEOUT_MS, remaining);
         const preparationDetails = { deadline_remaining_ms: Math.min(120000, remaining), budget_ms: budget,
+          render_attempt_id: diagnostics.attempt_id, selection_generation: revision,
           limit: deadlineLimited ? 'event_deadline' : 'request_timeout',
           server_expires_in_ms: Number.isFinite(event.expires_in_ms) ? Math.max(0, Math.min(120000, event.expires_in_ms)) : null,
           frame_age_ms: Math.max(0, Math.min(120000, Date.now() - lastFrame.current)),
@@ -532,8 +861,11 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
             heard.current.add(event.id);
           }
         };
-        // A nearly exhausted event cannot benefit from another HTTP request.
-        if (remaining < 250) {
+        // A first local-only numeric read can still fit inside the final
+        // quarter-second. Reserve two 30 Hz frames and never extend expiry.
+        const tightLap = numericIdentity && !preparingOnly && immediateLap(event, state.current)
+          && !event.queueWait?.preparation?.requests && lapApproach.current?.advancing;
+        if (remaining < (tightLap ? 2000 / 30 : 250)) {
           observeRadioPreparation(event.queueWait, 'deadline_expired', Date.now(), preparationDetails);
           expirePreparation(); return;
         }
@@ -556,7 +888,8 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
             { http_status: Number.isInteger(response.status) ? response.status : null });
           const result = await response.json();
           if (!controller.signal.aborted) observeRadioPreparation(event.queueWait,
-            !response.ok ? 'error' : result.busy ? 'deferred' : !result.event ? 'unavailable' : 'ready');
+            !response.ok ? 'error' : result.missing_custom_audio ? 'missing_custom' : result.missing_prepared_audio ? 'missing_prepared'
+              : result.busy ? 'deferred' : result.pending ? 'pending' : !result.event ? 'unavailable' : 'ready');
           return { response, result };
         };
         let renderedResponse;
@@ -565,25 +898,41 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         if (renderedResponse.cancelled) {
           if (renderedResponse.cancelled === 'event_deadline') expirePreparation();
           else if (renderedResponse.cancelled === 'request_timeout' && valid()) {
-            logEvent(event, 'failed', 'audio_preparation_timeout', undefined, preparation()); heard.current.add(event.id);
-            setError('음성 준비 응답이 지연되어 이번 안내를 건너뛰었습니다. 다음 안내는 다시 시도합니다.');
+            retryPreparation('audio_preparation_timeout');
           }
           return;
         }
-        if (!valid()) return;
         const { response, result } = renderedResponse;
-        if (!response.ok) throw new Error(result.detail || '경기 안내 음성 준비 실패');
-        if (result.missing_prepared_audio) {
-          logEvent(event, 'cancelled', 'missing_prepared_audio', undefined, preparation()); heard.current.add(event.id); return;
+        const readyNumeric = numericIdentity && response.ok && result.event && !result.busy && !result.pending
+          && !result.missing_prepared_audio && !result.missing_custom_audio
+          && (result.audio_parts?.length || result.audio_base64);
+        if (readyNumeric) {
+          if (controller.signal.aborted || renderSlot.current !== flight || !ownsNumericResponse()) return;
+          if (response.status !== 200 || !completeNumericResponse(numericIdentity, result)) {
+            retryPreparation('render_numeric_invalid'); return;
+          }
+        } else if (!valid()) return;
+        if (!response.ok) {
+          if (minimalPath) { retryPreparation('audio_preparation_http_error'); return; }
+          throw new Error(result.detail || '경기 안내 음성 준비 실패');
         }
-        if (result.busy || !result.event) {
-          if (preparingOnly && radioQueue.current.has(event.id)) radioQueue.current.get(event.id).prepareAfter = Date.now() + 2000;
-          observeRadioWait(event.queueWait, 'render_deferred'); return;
+        if (result.missing_prepared_audio || result.missing_custom_audio) {
+          missingAudio.current.add(event.id);
+          if (missingAudio.current.size > 256) missingAudio.current.delete(missingAudio.current.values().next().value);
+          logEvent(event, 'cancelled', result.missing_custom_audio ? 'missing_custom_audio' : 'missing_prepared_audio', undefined, preparation()); heard.current.add(event.id); return;
+        }
+        if (result.busy || (numericIdentity && result.pending) || !result.event) {
+          observeRadioWait(event.queueWait, 'render_deferred');
+          if (minimalPath) retryPreparation(result.busy ? 'render_busy_exhausted' : result.pending ? 'render_pending_exhausted' : 'render_unavailable');
+          else if (preparingOnly && radioQueue.current.has(event.id)) radioQueue.current.get(event.id).prepareAfter = Date.now() + 2000;
+          return;
         }
         // Only retained whole sentences count toward the multipart playback rate.
         audio = result.audio_parts?.length ? result.audio_parts : result.audio_base64; mime = result.audio_mime || 'audio/mpeg';
         droppedParts = result.dropped_parts;
-        let spokenText = result.spoken_text ?? result.event.spoken_text ?? result.event.speech_text;
+        // speech_text is a requested candidate on legacy responses, not a receipt.
+        let spokenText = result.spoken_text ?? result.event.spoken_text;
+        let speechSource = result.event.speech_source;
         if (['mandatory_repair', 'optional_repair'].includes(result.audio_fallback_key)) {
           const clip = clips.current?.[result.audio_fallback_key];
           if (!clip?.audio_base64) {
@@ -591,9 +940,20 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
             heard.current.add(event.id); setError(MISSING_SPOTTER_AUDIO); return;
           }
           audio = [clip.audio_base64, ...(result.audio_parts || [])];
-          spokenText = [clip.text, result.spoken_text].filter(Boolean).join(' ');
+          const prefix = clip.spoken ?? clip.text;
+          // An unknown retained tail cannot be represented as prefix-only speech.
+          spokenText = typeof prefix === 'string' && (!(result.audio_parts?.length) || typeof spokenText === 'string')
+            ? [prefix, ...(result.audio_parts?.length ? [spokenText] : [])].join(' ') : undefined;
+          speechSource = 'client_combined';
         }
-        if (audio) rendered.current.set(event.id, { audio, mime, droppedParts, spokenText,
+        if (!audio && minimalPath) {
+          observeRadioPreparation(event.queueWait, 'pending'); retryPreparation('render_pending_exhausted'); return;
+        }
+        if (audio) rendered.current.set(event.id, { audio, mime, droppedParts, spokenText, speechSource,
+          ...(numericIdentity ? { lapIdentity: numericIdentity, lapExpires: event.local_expires,
+            lapSelection: selectionTicket, lapClips: selectedClips, lapClipsRevision: selectedRevision } : {}),
+          numericAudioMissing: typeof result.event.numeric_audio_missing === 'boolean' ? result.event.numeric_audio_missing : undefined,
+          lapContent: result.event.lap_content,
           // A client-prepended fallback is not the server's measured payload.
           // Retain the estimate unless every selected part is accounted for.
           audioTiming: result.audio_fallback_key ? undefined : result.audio_timing,
@@ -603,20 +963,27 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       // media element must not relabel a ready HTTP response as preparation failure.
       if (flight && renderSlot.current === flight) renderSlot.current = null;
       if (!valid() || preparingOnly) return;
-      observeWindow(event);
+      if (event.priority < 2) observeWindow(event);
       if (event.priority < 2 && (output.current.busy || !quietFor(event))) {
         observeRadioWait(event.queueWait, output.current.busy ? 'coach_busy' : fits(event) ? 'workload' : 'short_window'); return;
       }
       const silent = output.current.muted || output.current.volume === 0;
       if (!silent && !audio) { observeRadioWait(event.queueWait, 'audio_unavailable'); return; }
-      const acknowledge = () => fetch(`${apiBase}/api/live-coach/spotter/radio/${encodeURIComponent(event.id)}/ack`, { method: 'POST' }).catch(() => {});
+      const acknowledge = (status, playback) => fetch(`${apiBase}/api/live-coach/spotter/radio/${encodeURIComponent(event.id)}/ack`, {
+        method: 'POST', ...(event.key === 'straight_brief' ? { headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status, ...(playback ? { playback } : {}) }) } : {}),
+      }).catch(() => {});
       let began = false;
-      pending = { controller: new AbortController(), cancelled: false, event };
+      const renderedAudio = renderedAudioReceipt(audio, rendered.current.get(event.id));
+      const showPlayback = () => setView(v => ({ ...v, last_text: text,
+        last_spoken_text: renderedAudio?.spoken_text ?? null, last_engineer: event.engineer }));
+      pending = { controller: new AbortController(), cancelled: false, event, renderedAudio, droppedParts };
       pendingPlayback.current.set(event.id, pending);
       observeRadioWait(event.queueWait, 'playback_pending');
       const measuredTiming = selectedAudioTiming(rendered.current.get(event.id)?.audioTiming, audio);
       const playbackRate = event.key === 'formation_brief' ? DEFAULT_RATE
         : measuredTiming ? speechPlaybackRate(event, audio, output.current.playback) : undefined;
+      if (!silent) observeRadioMedia(event.queueWait, diagnostics, revision);
       const started = silent || await output.current.play(audio, mime, {
         diagnostics,
         confirmAudible: reentry || rival || ['race_plan', 'control_advice', 'rain_advice'].includes(event.group) || Boolean(event.class_notice),
@@ -627,12 +994,16 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         // Keep the formation briefing at the pace chosen by listening.
         rate: playbackRate,
         priority: routineStrategy ? 0 : reentry ? 1.5 : event.priority, routineReport: routineStrategy,
+        // Position yields to immediate laps but still belongs to the spotter toggle.
+        cancelOwner: event.key === 'position' ? owner.current : undefined,
         interrupt: event.priority >= 2 || Boolean(event.immediate && output.current.canStartLap?.()),
         safety: safetyAudioClass(event),
         valid: () => valid() && (event.priority >= 2 || quietFor(event, playbackRate)),
         windowSeconds: reentry ? arrivalSeconds : rival ? rivalSeconds : undefined,
         startDeadline: event.local_expires,
-        workloadValid: event.immediate ? undefined : event.key.startsWith('pit_box_') || event.key.startsWith('traffic_') ? valid : event.priority < 2 ? () => workloadFor(event) && !occupied(state.current, applied.current.alerts)
+        workloadValid: isLap(event) ? () => (trafficAllowed(event, state.current)
+          || (began && immediateRoad(event, state.current))) && !occupied(state.current, applied.current.alerts)
+          && Date.now() - lastFrame.current < 600 : event.key.startsWith('pit_box_') || event.key.startsWith('traffic_') ? valid : event.priority < 2 ? () => workloadFor(event) && !occupied(state.current, applied.current.alerts)
           && Date.now() - lastFrame.current < 600 : undefined,
         // Expiry alone never cuts a started sentence. A newer pit distance can
         // replace the older distance; other calls retain their existing priorities.
@@ -642,8 +1013,9 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
           if (status === 'completed' && !droppedParts && !output.current.muted && output.current.volume > 0) {
             output.current.classApproaches?.remember(event.run_id, event.class_notice);
           }
-          logEvent(event, status, reason, droppedParts, playback);
+          logEvent(event, status, reason, droppedParts, playback, renderedAudio);
           if (status === 'started') {
+            showPlayback();
             began = true; pendingPlayback.current.delete(event.id); playbackFailures.current.delete(event.id);
             if (reentry) {
               if (reentryStarted.current.run !== event.run_id) reentryStarted.current = { run: event.run_id, cars: new Map() };
@@ -668,39 +1040,46 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
             if (attempts >= MAX_PLAYBACK_ATTEMPTS) {
               heard.current.add(event.id);
               if (heard.current.size > 256) heard.current.delete(heard.current.values().next().value);
-              acknowledge();
+              acknowledge(status, playback);
             }
           }
           if (!began || !['completed', 'interrupted', 'failed', 'muted'].includes(status)) return;
           const resumes = resumed.current.get(event.id) || 0;
-          if (!event.immediate && status === 'interrupted' && RESUMABLE.includes(reason) && resumes < MAX_RESUMES) {
+          if (!isLap(event) && event.key !== 'position' && status === 'interrupted' && RESUMABLE.includes(reason) && resumes < MAX_RESUMES) {
             // Cut off by a more urgent call or by the driving: keep it pending on the server
             // and say it again from the start, if its condition still holds by then.
             resumed.current.set(event.id, resumes + 1);
             heard.current.delete(event.id);
             if (resumed.current.size > 64) resumed.current.delete(resumed.current.keys().next().value);
-          } else acknowledge();
+          } else acknowledge(status, playback);
         },
       });
       if (!started) { observeRadioWait(event.queueWait, 'playback_declined'); return; }
       if (!valid()) return;
       heard.current.add(event.id);
-      if (silent) logEvent(event, 'muted', 'volume_or_mute', droppedParts);
+      if (silent) logEvent(event, 'muted', 'volume_or_mute', droppedParts,
+        radioDiagnostic(diagnostics, 'preparation', false), renderedAudio);
       if (heard.current.size > 256) heard.current.delete(heard.current.values().next().value);
       lastCall.current = Date.now();
-      setView((v) => ({ ...v, last_text: text, last_spoken_text: rendered.current.get(event.id)?.spokenText ?? event.spoken_text ?? text, last_engineer: event.engineer }));
-      if (silent) acknowledge();
+      if (!began) showPlayback();
+      // A silent brief is locally consumed, but its original server TTL remains.
+      // No media started and no consume ACK may cancel a later owner's guard.
+      if (silent && event.key !== 'straight_brief') acknowledge('muted');
     } catch (failure) {
       if (valid()) {
-        logEvent(event, 'failed', 'audio_preparation', undefined, preparation());
-        setError(failure.message); heard.current.add(event.id);
-        setView((v) => ({ ...v, last_text: event.text, last_spoken_text: null, last_engineer: event.engineer }));
+        observeRadioPreparation(event.queueWait, 'network_error');
+        if (minimalPath) retryPreparation('audio_preparation_network_error');
+        else {
+          logEvent(event, 'failed', 'audio_preparation', pending?.droppedParts, pending?.playback ?? preparation(), pending?.renderedAudio); heard.current.add(event.id);
+          setError(failure.message);
+          setView((v) => ({ ...v, last_text: event.text, last_spoken_text: pending?.renderedAudio?.spoken_text ?? null, last_engineer: event.engineer }));
+        }
       }
     } finally {
       if (pendingPlayback.current.get(event.id) === pending) pendingPlayback.current.delete(event.id);
       processing.current.delete(event.id); if (flight && renderSlot.current === flight) renderSlot.current = null;
     }
-  }, [apiBase, logEvent, chooseReviewed]);
+  }, [apiBase, logEvent, chooseReviewed, recordPath]);
   useEffect(() => {
     if (!(enabled || planOnly) || readyGame !== activeGame) return undefined;
     let socket, retry, closeWait, stopped = false;
@@ -708,6 +1087,7 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     let serverOffset = null;
     let lastSerial = -1;
     let drillSerial = null;                 // the corner drill's beeps (live_drill): only those newer than the first frame
+    let drillGeneration = 0;
     let outage = null, stableSince = null, lossChecked = false, transportStale = false, closing = false, healthProbe = null;
     let frameLag = null, connections = 0, lastObservedFrame = null, lastConnectAt = null;
     const bounded = value => Math.max(0, Math.min(120000, Number.isFinite(value) ? value : 0));
@@ -808,7 +1188,10 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       state.current = { active: false };
       overlapPending.current = null;
       for (const event of radioQueue.current.values()) if (!output.current.standby && !heard.current.has(event.id)
-        && !pendingPlayback.current.get(event.id)?.logged) logEvent(event, 'cancelled', 'connection_lost');
+        && !pendingPlayback.current.get(event.id)?.logged) {
+        const prepared = rendered.current.get(event.id);
+        logEvent(event, 'cancelled', 'connection_lost', prepared?.droppedParts, undefined, renderedAudioReceipt(prepared?.audio, prepared));
+      }
       radioQueue.current.clear(); rendered.current.clear();
       // Side-by-side calls stop with the data; a sentence already being spoken (the race result
       // as the driver leaves the car) is allowed to finish.
@@ -836,11 +1219,11 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
       const url = new URL(`${apiBase}/api/live-coach/spotter/events`);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       url.searchParams.set('compact', '1');
-      let compact = false, previousFrame = null;
+      let compact = false, previousFrame = null, recoverSide = false;
       const currentSocket = new WebSocket(url.href);
       connections+=1;lastConnectAt=Date.now();
       socket = currentSocket; closing = false; retry = null;
-      lastFrame.current = Date.now(); serverOffset = null; lastSerial = -1; frameLag = null;
+      lastFrame.current = Date.now(); lapApproach.current = null; serverOffset = null; lastSerial = -1; frameLag = null;
       socket.onmessage = ({ data }) => {
         if (stopped || closing || socket !== currentSocket || ticket !== epoch.current) return;
         let frame;
@@ -859,15 +1242,52 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         if (frame.radio) frame = { ...frame, radio: { ...frame.radio, events: radioEvents } };
         if (planOnly) frame = { ...frame, events: [], drill: null, banter_shadow: [], oval_shadow: [] };
         const now = Date.now();
-        if (typeof frame.sent_at === 'number') {
+        const transportAge = localTransportAge(frame.sent_at, now);
+        // Missing timestamps are legacy. Invalid timestamps cannot establish an
+        // offset or authorize a start. Keep prepared lap media for a valid frame.
+        if (Object.hasOwn(frame, 'sent_at') && transportAge == null) {
+          frameDeadline.current = 0;
+          recoverSide = true;
+          overlapPending.current = null;
+          cancelPriority?.(3);
+          cancelTones();
+          return;
+        }
+        if (transportAge != null) {
           const offset = now - frame.sent_at * 1000;
           serverOffset = serverOffset == null ? offset : Math.min(serverOffset, offset);
           frameLag=offset-serverOffset;
-          if (frameLag > 500) { lost('frame_delayed'); return; }
+          if (frameLag > 500 || transportAge * 1000 >= FRAME_FRESH_MS) {
+            frameLag = Math.max(frameLag, transportAge * 1000);
+            lost('frame_delayed'); return;
+          }
         }
         lastFrame.current = now;
+        const sentAt = now - (transportAge ?? 0) * 1000;
+        frameDeadline.current = sentAt + FRAME_FRESH_MS;
+        const recovering = transportStale || recoverSide || frame.type === 'ready';
+        // Raw state can settle one frame after transport recovers. Keep the
+        // opportunity only while the server still explicitly reports overlap.
+        recoverSide = recovering && frame.active && frame.occupied && frame.state > 1;
         lastObservedFrame=now;
+        const road = frame.radio, approach = lapApproach.current;
+        // This local app's sender and browser use the same machine wall clock.
+        // The general relative-lag baseline can absorb a constant delivery delay;
+        // all start deadlines must debit the actual sent timestamp instead.
+        if (!approach || approach.run !== road?.run_id || approach.at !== road?.session_time) {
+          const dt = road?.session_time - approach?.at, delta = road?.distance_pct - approach?.pct;
+          lapApproach.current = { run: road?.run_id, at: road?.session_time, pct: road?.distance_pct,
+            lap: road?.lap_number, receivedAt: now, transportAge,
+            advancing: Boolean(approach && approach.run === road?.run_id && road?.lap_number === approach.lap
+              && [road?.session_time, road?.distance_pct, road?.lap_number, approach.at, approach.pct, approach.lap].every(Number.isFinite)
+              && Number.isFinite(dt) && dt > 0 && dt <= .5 && Number.isFinite(delta) && delta > 0 && delta < .05) };
+        }
         const previous = state.current;
+        if (previous.run_id !== frame.run_id || previous.radio?.run_id !== frame.radio?.run_id || !frame.drill || frame.drill.active === false
+          || (drillSerial != null && frame.drill.serial < drillSerial)) {
+          cancelTones(); drillGeneration += 1;
+          if ((previous.run_id && previous.run_id !== frame.run_id) || frame.drill?.serial < drillSerial) drillSerial = null;
+        }
         transportStale = false;
         if (['REPLAY', 'OFF_TRACK'].includes(frame.link_state)) {
           // An explicit end-of-drive observation is not a connection failure.
@@ -929,12 +1349,12 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         }
         const nextQueue = new Map((frame.radio?.events || []).map((event) => [event.id, { ...event,
           backend_version: event.backend_version || frame.backend_version || null,
-          queueWait: radioQueue.current.get(event.id)?.run_id === event.run_id
+          queueWait: radioQueue.current.has(event.id) && radioQueue.current.get(event.id).run_id === event.run_id
             ? radioQueue.current.get(event.id).queueWait : createRadioWait(event.key, now, event.speech_required_s, !event.cached),
           prepareAfter: radioQueue.current.get(event.id)?.prepareAfter || 0,
-          transport_age_ms: typeof frame.sent_at === 'number' ? Math.min(120000, Math.max(0, now - frame.sent_at * 1000 - serverOffset)) : null,
+          transport_age_ms: transportAge == null ? null : Math.min(120000, Math.round(transportAge * 1000)),
           local_expires: Math.min(radioQueue.current.get(event.id)?.local_expires ?? Infinity,
-            now + Math.min(120000, event.expires_in_ms) - (typeof frame.sent_at === 'number' ? Math.max(0, now - frame.sent_at * 1000 - serverOffset) : 0)) }]));
+            sentAt + Math.min(120000, event.expires_in_ms)) }]));
         for (const slot of [rendering, lapRendering]) {
           if (slot.current && !nextQueue.has(slot.current.event.id)) {
             const event = radioQueue.current.get(slot.current.event.id) || slot.current.event;
@@ -947,13 +1367,22 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
             if (pending) { pending.cancelled = true; pending.controller.abort(); pendingPlayback.current.delete(event.id); }
             const expired = now >= event.local_expires;
             const preparationExpired = expired && event.queueWait?.preparation?.status === 'deadline_expired';
+            const prepared = rendered.current.get(event.id);
             if (!pending?.logged) logEvent(event, expired ? 'expired' : 'cancelled',
-              preparationExpired ? 'event_deadline_expired' : expired ? 'no_playback_window' : 'condition_or_session_changed', undefined, pending?.playback);
+              preparationExpired ? 'event_deadline_expired' : expired ? 'no_playback_window' : 'condition_or_session_changed',
+              pending ? pending.droppedParts : prepared?.droppedParts, pending?.playback,
+              pending ? pending.renderedAudio : renderedAudioReceipt(prepared?.audio, prepared));
             if (preparationExpired) heard.current.add(event.id);
           }
         }
         radioQueue.current = nextQueue;
-        for (const id of rendered.current.keys()) if (!radioQueue.current.has(id)) rendered.current.delete(id);
+        for (const [id, prepared] of rendered.current) {
+          const canonical = radioQueue.current.get(id);
+          if (!canonical || (prepared.lapIdentity && (!sameNumericLap(prepared.lapIdentity, canonical)
+            || prepared.lapSelection !== selectionGeneration.current || prepared.lapClips !== clipsIdentity.current
+            || prepared.lapClipsRevision !== clipsRevision.current
+            || now >= prepared.lapExpires || now >= canonical.local_expires))) rendered.current.delete(id);
+        }
         for (const id of playbackFailures.current.keys()) if (!radioQueue.current.has(id)) playbackFailures.current.delete(id);
         clearTimeout(release.current);
         if (occupied(frame, applied.current.alerts)) setPriorityGate?.(true);
@@ -964,9 +1393,26 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         if (planOnly) return;
         if (frame.drill) {
           if (drillSerial != null && frame.drill.serial > drillSerial) {
+            cancelTones();
+            const drillTicket = ++drillGeneration, host = toneOwner.current;
+            const run = frame.run_id, radioRun = frame.radio?.run_id, game = activeGame;
+            const generationCurrent = () => !stopped && drillTicket === drillGeneration;
             for (const event of frame.drill.events || []) {
               const sound = event.serial > drillSerial ? eventSound(event) : null;
-              if (sound) playBeep(sound, { outputId: outputRef.current, volume: volumeRef.current, muted: mutedRef.current });
+              const expires = now + Math.max(0, Math.min(600, event.expires_in_ms ?? 600) - (transportAge ?? 0) * 1000);
+              const valid = () => generationCurrent() && mounted.current && enabledNow.current && ticket === epoch.current
+                && toneOwner.current === host && !output.current.standby && output.current.activeGame === game
+                && state.current.run_id === run && state.current.radio?.run_id === radioRun
+                && state.current.active
+                && state.current.drill?.active !== false && state.current.drill?.serial >= event.serial && Date.now() < expires
+                && Date.now() - lastFrame.current < 600 && !mutedRef.current && volumeRef.current > 0
+                && !occupied(state.current, applied.current.alerts) && !output.current.isPriorityBlocked?.()
+                && !output.current.audioBusy?.();
+              if (sound && valid()) {
+                const controller = new AbortController(); tones.current.add(controller);
+                playBeep(sound, { outputId: outputRef.current, volume: volumeRef.current, muted: mutedRef.current,
+                  signal: controller.signal, startDeadline: expires, valid, onDone: () => tones.current.delete(controller) });
+              }
             }
           }
           drillSerial = frame.drill.serial ?? drillSerial;
@@ -974,24 +1420,45 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         if (!frame.active) {
           return;
         }
-        const events = (frame.type === 'ready' && frame.current_key
-          ? [{ key: frame.current_key, audio_key: frame.current_audio_key, state: frame.state, run_id: frame.run_id, expires_in_ms: 600 }]
-          : (frame.events || []).filter((event) => event.serial > lastSerial))
-          .filter((event) => event.key !== 'unavailable');
+        const events = (frame.events || []).filter(event => event.serial > lastSerial && event.key !== 'unavailable');
+        const prior = overlapPending.current;
+        // A fresh snapshot can replace a missed side call, never an inferred clear.
+        // Prefer the explicit event and its shorter deadline when present.
+        const retrySide = prior && !prior.delivered && !prior.inFlight && now >= prior.expires && now >= prior.retryAt;
+        if (!frame.events?.length && (recovering || retrySide)
+          && frame.occupied && frame.run_id && frame.current_key && CURRENT_SIDE.get(frame.state) === frame.current_key
+          && frame.raw_state === frame.state) {
+          events.push({ key: frame.current_key, audio_key: frame.current_audio_key, state: frame.state,
+            run_id: frame.run_id, expires_in_ms: FRAME_FRESH_MS });
+        }
+        // Legacy streams only confirm a continuing side via raw and confirmed state.
+        if (prior?.legacy && prior.inFlight && transportAge == null && frame.state > 1 && frame.raw_state === frame.state
+          && now < (prior.confirmedUntil ?? prior.expires)) prior.confirmedUntil = frameDeadline.current;
         lastSerial = Math.max(lastSerial, frame.serial ?? -1);
         // The newest authoritative state replaces pending/playing old calls.
         const event = events.at(-1);
         if (!event || !voiceEventAllowed(event, applied.current.alerts) || event.state !== frame.raw_state || event.state !== frame.state
           || event.run_id !== frame.run_id || !(event.expires_in_ms > 0)) { pumpOverlap(); return; }
-        const expires = now + Math.min(600, event.expires_in_ms);
+        // The server's TTL already includes event age. Independently cap it by
+        // the sample age so a fresh snapshot cannot renew stale side evidence.
+        const sampleAge = frame.radio?.run_id === frame.run_id ? frame.radio?.source_age_s : undefined;
+        const sampleMs = sampleAge === undefined ? 0
+          : Number.isFinite(sampleAge) && sampleAge >= 0 ? Math.ceil(sampleAge * 1000) : Infinity;
+        const expires = sentAt + Math.min(FRAME_FRESH_MS - sampleMs, event.expires_in_ms);
+        if (now >= expires) {
+          recoverSide = event.state > 1 && !prior?.delivered;
+          return;
+        }
         setView((current) => ({ ...current, last_text: overlapClip(clips.current, event.key, event.audio_key, event.variant)?.text || event.text, last_spoken_text: null, last_engineer: 'spotter' }));
-        const pending = { key: event.key, audioKey: event.audio_key, variant: event.variant, delivered: false, inFlight: false,
+        recoverSide = false;
+        const pending = { expires, legacy: transportAge == null, key: event.key, audioKey: event.audio_key, variant: event.variant, delivered: false, inFlight: false,
           retryAt: 0, attempts: 0, valid: () => overlapPending.current === pending && !stopped && ticket === epoch.current && state.current.active
             && voiceEventAllowed(event, applied.current.alerts)
             && state.current.state === event.state && state.current.run_id === event.run_id
             && state.current.profile === frame.profile
             && (state.current.raw_state === event.state || (event.state > 1 && state.current.raw_state === 1))
-            && (event.state > 1 || Date.now() < expires) && Date.now() - lastFrame.current < 600 };
+            && Date.now() < (pending.inFlight ? pending.confirmedUntil ?? expires : expires)
+            && Date.now() < frameDeadline.current };
         overlapPending.current = pending;
         pumpOverlap();
       };
@@ -1020,8 +1487,8 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
         verifySource(pending);
       }
     }, 100);
-    return () => { stopped = true; healthProbe?.cancel(); cancelRender('connection_closed'); overlapPending.current = null; clearTimeout(retry); clearTimeout(closeWait); clearTimeout(release.current); clearInterval(watchdog); socket?.close(); cancelPriority?.(); };
-  }, [enabled, planOnly, readyGame, activeGame, apiBase, announce, cancelPriority, setPriorityGate, pumpRadio, pumpOverlap, logEvent, cancelRender]);
+    return () => { stopped = true; cancelTones(); healthProbe?.cancel(); cancelRender('connection_closed'); overlapPending.current = null; clearTimeout(retry); clearTimeout(closeWait); clearTimeout(release.current); clearInterval(watchdog); socket?.close(); cancelPriority?.(); };
+  }, [enabled, planOnly, readyGame, activeGame, apiBase, announce, cancelPriority, setPriorityGate, pumpRadio, pumpOverlap, logEvent, cancelRender, cancelTones]);
   const test = () => {
     if (!state.current.occupied) announce('test', () => !state.current.occupied);
   };
@@ -1033,5 +1500,6 @@ export default function useSpotter(apiBase, audioOutput, { busy = false, special
     return () => window.removeEventListener('beforeunload', ask);
   }, [enabled, readyGame, activeGame]);
 
-  return { enabled, preparing, view, error, voice, settings, settingsBusy, library, changeSettings, toggle: enable, test };
+  return { enabled, preparing, startPending: startIntent.current, view, error, voice, settings,
+    settingsBusy: settingsBusy && !mutation.delayed, selectionSync, streamSync, voiceSelectionReady, activeVoiceSelectionReady, activeVoiceSettings: appliedSettings, retrySelection, retryStream, library, changeSettings, toggle: enable, test };
 }

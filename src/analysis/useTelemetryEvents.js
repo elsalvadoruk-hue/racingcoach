@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect } from 'react';
 import { initialModeForFile } from './analysisShared';
 import { API_BASE } from './analysisClient';
 import { isSelectableRecording } from '../lib/recordingFiles';
@@ -8,117 +8,92 @@ export function useTelemetryEvents({
   maybeStartGarage61Collection, restoreFileDraft, runAnalysisRef, selectedFileRef, sessionMode,
   setAnalysis, setError, setLoading, setNewFileNotice, setPitRule, setReferenceLap,
   setReferenceLapManual, setSelectedFile, setSessionMode, setStatus, setTargetLap, setTargetLapManual,
-  signatureRef, waitingFileRef
+  signatureRef, waitingFileRef, captureOwner
 }) {
   useEffect(() => {
-    let eventSource = null;
-    let polling = null;
-    let cancelled = false;
-    let eventGeneration = 0;
-
-    const handleStatus = async (payload) => {
-      if (cancelled) return;
+    let eventSource = null, polling = null, cancelled = false, generation = 0, inFlight = false;
+    const controllers = new Set();
+    const issue = () => {
+      const ticket = ++generation, controller = new AbortController();
+      let owner = captureOwner?.();
+      const selected = selectedFileRef.current;
+      controllers.add(controller);
+      return { signal: controller.signal,
+        current: () => !cancelled && !controller.signal.aborted && ticket === generation && (owner ? owner() : selectedFileRef.current === selected),
+        adopt: () => { owner = captureOwner?.() || (() => true); },
+        close: () => controllers.delete(controller) };
+    };
+    const handleStatus = async (payload, operation) => {
+      if (!operation.current()) return;
       const telemetry = payload?.telemetry;
       if (!telemetry) return;
       setStatus(payload);
-      // Initialization owns restoration. A fresh SSE subscription announces
-      // the latest file again after that restoration has finished.
       if (initialLoading) return;
       if (telemetry.retryable) {
         waitingFileRef.current = telemetry.file_name;
-        await loadFiles();
-        return;
+        await loadFiles(operation); return;
       }
       const unlocked = waitingFileRef.current === telemetry.file_name;
       waitingFileRef.current = '';
       const signature = JSON.stringify(telemetry.file_signature || []);
-      if (unlocked || (signatureRef.current ? signature !== signatureRef.current : telemetry.file_name !== selectedFileRef.current)) {
-        signatureRef.current = signature;
-        const generation = ++eventGeneration;
-        const previousFile = selectedFileRef.current;
-        const refreshedFiles = await loadFiles();
-        const fileEntry = refreshedFiles.find((item) => item.name === telemetry.file_name);
-        const selectedByRefresh = !previousFile && selectedFileRef.current === telemetry.file_name;
-        if (cancelled || generation !== eventGeneration || (selectedFileRef.current !== previousFile && !selectedByRefresh)) return;
-        // An empty/out/locked recording must never erase the last usable run.
-        if ((fileEntry && !isSelectableRecording(fileEntry)) || !isSelectableRecording(telemetry)) return;
-        if (activeTrialRef.current) {
-          setNewFileNotice(telemetry.file_name);
-          return;
-        }
-        analysisRequestRef.current.controller?.abort();
-        setLoading(true);
-        setSelectedFile(telemetry.file_name);
-        selectedFileRef.current = telemetry.file_name;
-        restoreFileDraft(telemetry.file_name);
-        const nextMode = initialModeForFile(fileEntry);
-        const nextPitRule = nextMode === 'ENDURANCE' ? 'CONCURRENT' : 'NOT_APPLICABLE';
-        const referencePayload = await loadExternalReferences(telemetry.file_name, true);
-        if (cancelled || generation !== eventGeneration || selectedFileRef.current !== telemetry.file_name) return;
-        const runner = runAnalysisRef.current;
-        if (runner) {
-          const result = await runner({
-            includeAI: false,
-            quiet: true,
-            filename: telemetry.file_name,
-            sessionModeOverride: nextMode,
-            pitRuleOverride: nextPitRule,
-            persistMemory: false,
-            forceAutoLaps: true,
-            externalReferencesOverride: (referencePayload.applied_selection || referencePayload.recommended_selection || []).slice(0, referencePayload.display_limit || referencePayload.max_selection || 9),
-          });
-          if (cancelled || generation !== eventGeneration || selectedFileRef.current !== telemetry.file_name) return;
-          if (!result) {
-            selectedFileRef.current = previousFile;
-            setSelectedFile(previousFile);
-            restoreFileDraft(previousFile);
-            return;
-          }
-          setSessionMode(nextMode);
-          setPitRule(nextPitRule);
-          setTargetLapManual(false);
-          setReferenceLapManual(false);
-        }
-        void maybeStartGarage61Collection(telemetry.file_name, referencePayload);
-      } else if (!signatureRef.current) {
-        signatureRef.current = signature;
+      if (!(unlocked || (signatureRef.current ? signature !== signatureRef.current : telemetry.file_name !== selectedFileRef.current))) {
+        if (!signatureRef.current) signatureRef.current = signature;
+        return;
       }
+      const previousFile = selectedFileRef.current;
+      const refreshedFiles = await loadFiles(operation);
+      if (!operation.current()) return;
+      const fileEntry = refreshedFiles.find(item => item.name === telemetry.file_name);
+      if ((fileEntry && !isSelectableRecording(fileEntry)) || !isSelectableRecording(telemetry)) return;
+      signatureRef.current = signature;
+      if (activeTrialRef.current) { setNewFileNotice(telemetry.file_name); return; }
+      analysisRequestRef.current.controller?.abort();
+      setLoading(true); setSelectedFile(telemetry.file_name); selectedFileRef.current = telemetry.file_name;
+      operation.adopt();
+      restoreFileDraft(telemetry.file_name);
+      const nextMode = initialModeForFile(fileEntry), nextPitRule = nextMode === 'ENDURANCE' ? 'CONCURRENT' : 'NOT_APPLICABLE';
+      const references = await loadExternalReferences(telemetry.file_name, true);
+      if (!operation.current()) return;
+      const runner = runAnalysisRef.current;
+      if (runner) {
+        const result = await runner({ includeAI: false, quiet: true, filename: telemetry.file_name,
+          sessionModeOverride: nextMode, pitRuleOverride: nextPitRule, persistMemory: false, forceAutoLaps: true,
+          authorize: operation.current,
+          externalReferencesOverride: (references.applied_selection || references.recommended_selection || []).slice(0, references.display_limit || references.max_selection || 9) });
+        if (!operation.current()) return;
+        if (!result) { setSelectedFile(previousFile); selectedFileRef.current = previousFile; restoreFileDraft(previousFile); return; }
+        setSessionMode(nextMode); setPitRule(nextPitRule); setTargetLapManual(false); setReferenceLapManual(false);
+      }
+      if (operation.current()) void maybeStartGarage61Collection(telemetry.file_name, references);
     };
-
+    const poll = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      const operation = issue();
+      try {
+        const payload = await loadStatus(operation);
+        if (operation.current()) await handleStatus(payload, operation);
+      } catch { /* Preserve the last valid state and retry the current poll. */ }
+      finally { operation.close(); inFlight = false; }
+    };
+    const startPolling = () => { if (!cancelled && !polling) polling = window.setInterval(poll, 10000); };
     try {
       eventSource = new EventSource(`${API_BASE}/api/events`);
-      eventSource.onmessage = (event) => {
-        try {
-          void handleStatus(JSON.parse(event.data)).catch(() => {});
-        } catch {
-          // Ignore malformed keepalive/event payloads.
-        }
+      eventSource.onmessage = event => {
+        let payload;
+        try { payload = JSON.parse(event.data); } catch { return; }
+        const operation = issue();
+        void handleStatus(payload, operation).catch(() => {}).finally(operation.close);
       };
-      eventSource.onerror = () => {
-        if (cancelled) return;
-        eventSource?.close();
-        if (!polling) {
-          polling = window.setInterval(async () => {
-            try {
-              const payload = await loadStatus();
-              await handleStatus(payload);
-            } catch {
-              // Keep the last valid UI state during a temporary backend outage.
-            }
-          }, 10000);
-        }
-      };
-    } catch {
-      polling = window.setInterval(loadStatus, 10000);
-    }
-
+      eventSource.onerror = () => { eventSource?.close(); startPolling(); };
+    } catch { startPolling(); }
     return () => {
-      cancelled = true;
-      eventSource?.close();
+      cancelled = true; generation += 1; eventSource?.close();
+      controllers.forEach(controller => controller.abort()); controllers.clear();
       if (polling) window.clearInterval(polling);
     };
   }, [initialLoading, loadExternalReferences, loadFiles, loadStatus, maybeStartGarage61Collection, restoreFileDraft, sessionMode,
     activeTrialRef, analysisRequestRef, runAnalysisRef, selectedFileRef, setAnalysis, setError, setLoading,
     setNewFileNotice, setPitRule, setReferenceLap, setReferenceLapManual, setSelectedFile, setSessionMode,
-    setStatus, setTargetLap, setTargetLapManual, signatureRef, waitingFileRef]);
+    setStatus, setTargetLap, setTargetLapManual, signatureRef, waitingFileRef, captureOwner]);
 }

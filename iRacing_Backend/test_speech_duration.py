@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import wave
 
 from voice_coach import VoiceCoach, register_voice_routes
+from radio_audio import RadioAudioCache
 from radio_policy import report_speech_budget
 from speech_timing import prepared_audio_timing, prepared_clip_seconds, timed_spotter_manifest
 
@@ -27,10 +28,13 @@ class SelectedAudioDurationTests(unittest.TestCase):
                       'speech_text': 'selected', 'speech_required_s': 9.}
         self.audio = {'selected': pcm(2.6)}
         self.coach = VoiceCoach.__new__(VoiceCoach)
-        self.coach.custom_packs = SimpleNamespace(has_selection=lambda role: False)
+        self.coach.custom_packs = SimpleNamespace(selected=None, selections={}, generation=0,
+            has_selection=lambda role: False, has_binding=lambda role, text: False)
         self.coach.cloud_lock = asyncio.Lock()
         self.coach.fixed_audio = SimpleNamespace(cached=lambda role, text: text in self.audio,
             phrase=lambda role, text: self.audio[text], read_prepared=lambda role, text: self.audio[text])
+        self.coach.fixed_audio.custom_packs = self.coach.custom_packs
+        self.coach.fixed_audio.rendition = RadioAudioCache.rendition.__get__(self.coach.fixed_audio)
         self.coach.speech = MagicMock()
         self.coach.live = SimpleNamespace(lock=threading.RLock(), clock=lambda: 1.,
                                           radio=SimpleNamespace(get=lambda *args: self.event))

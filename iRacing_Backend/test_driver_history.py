@@ -278,13 +278,14 @@ class DriverHistoryStoreTests(unittest.TestCase):
         row = value['observations'][0]
         row['metrics'] = build_observation_metrics(sample, row)
         checked = _metrics(row['metrics'])
-        self.assertEqual(checked['calculation_version'], 'observed-metrics-v4')
+        self.assertEqual(checked['calculation_version'], 'observed-metrics-v5')
         self.assertEqual(checked['laps'][0]['inputs']['brake_steer']['event_count'], 3)
         self.store.record_source(value)
         restored = self.store.get_drive(identity('drive'))['observations'][0]['metrics']
         self.assertEqual(restored['laps'][0]['inputs'], checked['laps'][0]['inputs'])
         legacy = deepcopy(value)
         legacy['observations'][0]['metrics']['calculation_version'] = 'observed-metrics-v2'
+        legacy['observations'][0]['metrics'].pop('observation_contract_version')
         legacy['observations'][0]['metrics']['laps'][0].pop('inputs')
         self.store.record_source(legacy)
         restored = self.store.get_drive(identity('drive'))['observations'][0]['metrics']

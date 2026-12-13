@@ -148,14 +148,28 @@ def unpack(archive: Path, target: Path) -> dict[str, str]:
     hashes = {}
     with zipfile.ZipFile(archive) as source:
         names = [info for info in source.infolist() if not info.is_dir()]
-        tops = {info.filename.split("/", 1)[0] for info in names}
-        strip = len(tops) == 1 and all("/" in info.filename for info in names)
+        paths = [validated_path(info.filename) for info in names]
+        tops = {name.split("/", 1)[0] for name in paths}
+        strip = len(tops) == 1 and all("/" in name for name in paths)
         base = target.resolve()
-        for info in names:
-            name = info.filename.split("/", 1)[1] if strip else info.filename
+        planned, seen = [], set()
+        for info, full in zip(names, paths):
+            name = full.split("/", 1)[1] if strip else full
+            name = validated_path(name)
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode not in (0, 0o100000):
+                raise ValueError('압축 파일의 링크·특수 파일은 허용하지 않습니다.')
+            if _kept(name):
+                continue
+            canonical = canonical_path(name)
+            if canonical in seen or any(canonical.startswith(p + '/') or p.startswith(canonical + '/') for p in seen):
+                raise ValueError('압축 파일에 중복 경로 별칭이 있습니다.')
+            seen.add(canonical)
             destination = (target / name).resolve()
             if not name or base not in destination.parents:
                 raise ValueError(f"압축 파일에 잘못된 경로가 있습니다: {info.filename}")
+            planned.append((info, name, destination))
+        for info, name, destination in planned:
             destination.parent.mkdir(parents=True, exist_ok=True)
             sha = hashlib.sha256()
             with source.open(info) as reader, destination.open("wb") as writer:
@@ -215,11 +229,26 @@ def stage_app(release: dict, root: Path = ROOT, progress: Callable[[int], None] 
     return pending
 
 
+def validated_path(relative: str) -> str:
+    """Validate Windows path identity before any archive/stage/apply writes."""
+    name = relative.replace('\\', '/')
+    parts = name.split('/')
+    reserved = {'con', 'prn', 'aux', 'nul', *(f'com{i}' for i in range(1, 10)), *(f'lpt{i}' for i in range(1, 10))}
+    if any(not p or p in ('.', '..') or p.endswith((' ', '.')) or
+           any(ord(c) < 32 or c in ':*?"<>|' for c in p) or
+           p.split('.')[0].casefold() in reserved for p in parts):
+        raise ValueError('압축 파일에 잘못된 경로가 있습니다.')
+    return name
+
+
+def canonical_path(relative: str) -> str:
+    return validated_path(relative).casefold()
+
+
 def _kept(relative: str) -> bool:
-    # ZIP paths are case-sensitive, but the installed Windows filesystem is not.
-    if relative.replace('\\', '/').casefold() == 'runtime' or relative.replace('\\', '/').casefold().startswith('runtime/'):
-        return True
-    return relative.startswith(KEEP) or "__pycache__" in relative.split("/")
+    name = canonical_path(relative)
+    return (any(name == prefix.rstrip('/') or name.startswith(prefix) for prefix in KEEP)
+            or '__pycache__' in name.split('/'))
 
 
 def _same(staged: Path, target: Path, sha: str | None, known: list | None) -> bool:
@@ -255,11 +284,22 @@ def apply_staged(root: Path = ROOT, log: Callable[[str], None] = print) -> dict 
     before = _requirements(root)
     hashes, unchanged = pending.get("files") or {}, pending.get("unchanged") or {}
     written = 0
+    paths, seen = [], set()
     for path in sorted(tree.rglob("*")):
         relative = path.relative_to(tree).as_posix()
+        if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+            raise ValueError('업데이트의 링크는 허용하지 않습니다.')
+        canonical = canonical_path(relative)
         if not path.is_file() or _kept(relative):
             continue
+        if canonical in seen:
+            raise ValueError('업데이트에 중복 경로 별칭이 있습니다.')
+        seen.add(canonical)
         target = root / relative
+        if not target.resolve().is_relative_to(root.resolve()):
+            raise ValueError('업데이트 경로가 설치 폴더 밖을 가리킵니다.')
+        paths.append((path, relative, target))
+    for path, relative, target in paths:
         if _same(path, target, hashes.get(relative), unchanged.get(relative)):
             continue
         target.parent.mkdir(parents=True, exist_ok=True)

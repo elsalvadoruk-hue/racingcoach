@@ -1,6 +1,6 @@
 """Independent U11: actual prepared callbacks and slip radio policy boundaries.
 
-Uses read-only copies of the eight approved local recordings when available.
+Uses isolated copies of eight public fixed recordings from the 2.7.0 release when available.
 No SDK startup, microphone, synthesis, physical playback or product writes.
 """
 import base64
@@ -28,14 +28,51 @@ from voice_coach import VoiceCoach
 class SlipCompletionRadioEdgesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.audio_root=Path(__file__).resolve().parents[1]/'logs/slip-completion-20261204/audio'
-        manifest=cls.audio_root/'recordings.json'
-        if not manifest.is_file():raise unittest.SkipTest('Local approved recordings are unavailable.')
-        cls.recordings={row['key']:row for row in json.loads(manifest.read_text(encoding='utf-8'))['rows']}
+        root = Path(__file__).resolve().parents[1]
+        manifest = root / 'releases/voice-2.7.0.json'
+        if not manifest.is_file():
+            raise unittest.SkipTest('Local approved recordings are unavailable.')
+        if manifest.resolve(strict=True) != manifest:
+            raise ValueError('Unexpected release location')
+        inventory = manifest.read_bytes()
+        if hashlib.sha256(inventory).hexdigest() != 'e2f99f35eff789984158d0b7557741d8a4363c6aa939b152305ad24e1ff181fa':
+            raise ValueError('Unexpected voice release')
+        released = json.loads(inventory)['files']
+        # Independent duration expectations from the original replacement test.
+        seconds = {'slip_turnin_brake_lower': 3.504, 'slip_entry_speed_lower': 3.888}
         cls.actions=('slip_turnin_brake_lower','slip_entry_speed_lower')
-        if any(key not in cls.recordings or not (cls.audio_root/'provider-audio'/cls.recordings[key]['filename']).is_file()
-               for key in LINES):
-            raise unittest.SkipTest('The complete local approved recording fixture is unavailable.')
+        cls.audio_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='slip-release-')))
+        copies = cls.audio_root / 'provider-audio'
+        copies.mkdir()
+        cls.recordings = {}
+        if set(LINES) != {
+            'slip_recent_observation',
+            'slip_recent_above',
+            'slip_recent_within',
+            'slip_recent_below',
+            'slip_reference_review',
+            'slip_recent_unavailable',
+            'slip_turnin_brake_lower',
+            'slip_entry_speed_lower',
+        }:
+            raise AssertionError('Unexpected slip catalog')
+        for key, (role, text) in LINES.items():
+            if role != 'coach':
+                raise AssertionError(key)
+            binding = json.dumps(['ko-KR-Chirp3-HD-Algenib', text], ensure_ascii=False)
+            name = hashlib.sha256(binding.encode()).hexdigest() + '.mp3'
+            relative = 'data/radio_audio/' + name
+            digest = released[relative]
+            source = root / relative
+            if not source.is_file():
+                raise unittest.SkipTest('The complete local approved recording fixture is unavailable.')
+            if source.resolve(strict=True) != source:
+                raise ValueError('Unexpected clip location')
+            raw = source.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError('Unexpected public clip content')
+            (copies / name).write_bytes(raw)
+            cls.recordings[key] = dict(filename=name, sha256=digest, seconds=seconds.get(key))
 
     @contextmanager
     def fixture(self,action='slip_turnin_brake_lower',style='default'):

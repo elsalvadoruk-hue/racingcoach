@@ -185,6 +185,7 @@ class OptionalReaderBoundaryTests(unittest.TestCase):
                      lateral_patch_mps='mLateralPatchVel', longitudinal_patch_mps='mLongitudinalPatchVel',
                      sliding_patch_fraction='mGripFract', load_n='mTireLoad', toe_rad='mToe')
         expected = []
+        rotations = [12.25, -34.5, 56.75, -78.125]
         for i, position in enumerate(('LF','RF','LR','RR')):
             values = dict(lateral_ground_mps=1.25+i, longitudinal_ground_mps=30.+i,
                           lateral_patch_mps=-2.5-i, longitudinal_patch_mps=3.5+i,
@@ -195,10 +196,18 @@ class OptionalReaderBoundaryTests(unittest.TestCase):
                 frame.set(prefix+native, values[key])
             frame.set(prefix+'mFlat', i==1).set(prefix+'mDetached', i==2)
             frame.set(prefix+'mPressure', 100.+i)
+            rotation_field = self.layout.types['TelemWheelV01'].fields.get('mRotation')
+            if rotation_field is not None and rotation_field.kind == 'float' and rotation_field.size == 8:
+                frame.set(prefix+'mRotation', rotations[i])
         source, _ = self.source(self.layout, frame=frame)
         with patch.dict(os.environ, {'IRACING_SLIP_SHADOW':'1'}), source:
             result = source.read()
-        self.assertEqual(result['slip_observation']['wheels'], expected)
+        rotation_field = self.layout.types['TelemWheelV01'].fields.get('mRotation')
+        rotation_supported = rotation_field is not None and rotation_field.kind == 'float' and rotation_field.size == 8
+        raw_expected = [dict(row, rotation_radps=rotations[i]) if rotation_supported else row
+                        for i, row in enumerate(expected)]
+        self.assertEqual(result['slip_observation']['wheels'], raw_expected)
+        # Raw wheel rotation remains a diagnostic; the physics adapter is unchanged.
         normalized = normalise_lmu_slip(result)
         self.assertEqual(normalized['wheels'], expected)
         self.assertEqual([w['position'] for w in result['wheels']], ['FL','FR','RL','RR'])
@@ -208,6 +217,11 @@ class OptionalReaderBoundaryTests(unittest.TestCase):
         self.assertFalse(normalized['capabilities']['wheel_angle'])
         self.assertFalse(normalized['coaching_eligible'])
         self.assertFalse(normalized['live_validated'])
+        source_without_slip, _ = self.source(self.layout, frame=frame)
+        with patch.dict(os.environ, {'IRACING_SLIP_SHADOW':'0'}), source_without_slip:
+            without_slip = source_without_slip.read()
+        self.assertNotIn('slip_observation', without_slip)
+        self.assertEqual([w['pressure_kpa'] for w in without_slip['wheels']], [100.,101.,102.,103.])
 
 
 if __name__ == '__main__':

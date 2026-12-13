@@ -200,14 +200,9 @@ def wordings(topic, context, style='default'):
         if liters is not None and 1 <= liters <= 1000:
             return [phrase('pit_fuel_full' if view.get('fuel_next_stop_full') else 'pit_fuel_add', liters=liters)]
     if topic == 'defend_time':
-        car = view.get('behind') or {}
-        change, gap = number(car.get('gap_change_s_per_lap')), number(car.get('gap_at_line_s'))
-        if (not car.get('on_pit_road') and car.get('track_surface') not in (-1, 0)
-                and car.get('gap_trend') == 'closing' and change is not None and change < 0
-                and gap is not None and gap > 0):
-            laps = math.ceil(gap / -change)
-            if 1 <= laps <= 30:
-                return [phrase('caught_in', laps=laps)]
+        facts = details.catching(context, 'behind')
+        if facts and 1 <= facts['spoken_catch_laps'] <= 30:
+            return [phrase('caught_in', laps=facts['spoken_catch_laps'])]
     if topic in RIVAL_TOPICS:
         side, metric = topic.split('_')
         car = view.get(side) or {}

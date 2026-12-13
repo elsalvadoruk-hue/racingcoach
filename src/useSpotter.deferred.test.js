@@ -5,6 +5,8 @@ jest.mock('./lib/voiceLibrary', () => ({ ...jest.requireActual('./lib/voiceLibra
   default: () => ({ revision: 0, trackSelection: action => action() }) }));
 
 const previousFetch = global.fetch, previousSocket = global.WebSocket;
+const lapTiming = { version: 1, basis: 'selected_audio_bytes', duration_s: 1,
+  part_seconds: [1], part_sha256: ['a'.repeat(64)] };
 let sockets, audio, manifest;
 beforeEach(() => {
   localStorage.clear(); sockets = [];
@@ -22,7 +24,8 @@ const event = (deferred = false) => ({ id: deferred ? 'run:deferred' : 'run:orig
   expires_in_ms: 25000, lap_delivery_key: 'run:lap:3', deferred_lap: deferred });
 const frame = (events, nearby = []) => ({ type: 'spotter', active: true, occupied: false,
   raw_state: 1, state: 1, events: [], run_id: 'run', current_key: null,
-  radio: { connected: true, run_id: 'run', events, quiet: true, brief_quiet: true, traffic: { nearby } } });
+  radio: { connected: true, run_id: 'run', events, quiet: true, brief_quiet: true, workload_in_s: 8,
+    lap_window: { safe: true, traffic: nearby.length ? 'BLOCKED' : 'CLEAR' }, traffic: { nearby } } });
 const send = data => act(() => sockets[0].onmessage({ data: JSON.stringify(data) }));
 async function start(options) {
   const view = renderHook(() => useSpotter('http://test', audio, options));
@@ -32,7 +35,7 @@ async function start(options) {
 
 test('a started original suppresses a deferred sibling even before server feedback arrives', async () => {
   const view = await start();
-  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap' }) }));
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap', audio_timing: lapTiming }) }));
   send(frame([event()]));
   await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
   send(frame([event(true)]));
@@ -43,7 +46,7 @@ test('a started original suppresses a deferred sibling even before server feedba
 
 test('deferred information still waits for close traffic to clear', async () => {
   const view = await start();
-  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap' }) }));
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'lap', audio_timing: lapTiming }) }));
   send(frame([event(true)], [{ close: true }]));
   await act(async () => {});
   expect(audio.play).not.toHaveBeenCalled();
@@ -56,7 +59,7 @@ test('deferred information still waits for close traffic to clear', async () => 
 test('an original with less than 250ms left cannot suppress the separate deferred opportunity',async()=>{
  const recordDelivery=jest.fn();
  const view=await start({recordDelivery});
- global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prepared-lap'})}));
+ global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prepared-lap', audio_timing: lapTiming})}));
  send(frame([{...event(),immediate:true,expires_in_ms:100}]));
  await waitFor(()=>expect(recordDelivery).toHaveBeenCalledWith(expect.anything(),'expired','event_deadline_expired'));
  expect(global.fetch).not.toHaveBeenCalled();expect(audio.play).not.toHaveBeenCalled();
@@ -68,7 +71,7 @@ test('an original with less than 250ms left cannot suppress the separate deferre
 
 test('a deferred lap that starts also blocks a late original of that same lap',async()=>{
  const view=await start();
- global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prepared-lap'})}));
+ global.fetch=jest.fn(async()=>({ok:true,json:async()=>({event:{},audio_base64:'prepared-lap', audio_timing: lapTiming})}));
  send(frame([event(true)]));
  await waitFor(()=>expect(audio.play).toHaveBeenCalledTimes(1));
  send(frame([event()]));

@@ -32,7 +32,31 @@ def reader_frame(layout,stamp=25.,pct=.2,scoring_age=.1):
 
 class LmuInputTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):cls.layout=load_layout()
+    def setUpClass(cls):
+        import os
+        from pathlib import Path
+        import lmu_sdk_layout as sdk
+
+        headers = os.environ.get('LMU_TEST_SDK_DIR')
+        if not headers:
+            layout = load_layout()
+        else:
+            snapshot = Path(__file__).resolve().parents[1] / 'logs/full-code-voice-audit-20261211/global-backend-parallel-v1/diagnostic-sdk-headers'
+            if headers != str(snapshot) or snapshot.resolve(strict=True) != snapshot:
+                raise ValueError('Unexpected offline header fixture')
+            with sdk._GUARD:
+                saved = [(table, tuple((k, id(v)) for k, v in table.items()))
+                         for table in (sdk._CACHE, sdk._DEPENDENCIES)]
+                try:
+                    with patch.dict(sdk._CACHE, clear=True), patch.dict(sdk._DEPENDENCIES, clear=True):
+                        layout = load_layout(snapshot, use_cache=False)
+                finally:
+                    if any(tuple((k, id(v)) for k, v in table.items()) != before for table, before in saved):
+                        raise AssertionError('Layout cache restoration failed')
+            if layout.fingerprint != '3ebcde098c35f8a691d5a8b4205e3fb731a01560cad1a0151c18cbff704ab008' or tuple(layout.dependencies) != tuple(sdk.HEADERS):
+                raise AssertionError('Unexpected offline layout')
+        cls.addClassCleanup(delattr, cls, 'layout')
+        cls.layout = layout
 
     def raw(self,age=.1):
         reader=FrameProcessor(self.layout,include_slip=True)

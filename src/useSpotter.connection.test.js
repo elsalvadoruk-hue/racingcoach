@@ -33,7 +33,7 @@ beforeEach(() => {
   health = jest.fn(async () => ({ ok: true, status: 200, json: async () => live() }));
   global.fetch = jest.fn((url, options) => url.endsWith('/spotter/link-health') ? health(options)
     : Promise.resolve({ ok: true, json: async () => ({ clips: Object.fromEntries(
-      ['test', 'left', 'unavailable'].map(key => [key, { audio_base64: key, text: key }])) }) }));
+      ['test', 'left', 'hazard_off_ahead', 'unavailable'].map(key => [key, { audio_base64: key, text: key }])) }) }));
   global.WebSocket = jest.fn(() => {
     const socket = { readyState: 1, close: jest.fn(() => { socket.readyState = 3; socket.onclose?.(); }) };
     sockets.push(socket); return socket;
@@ -247,5 +247,170 @@ test.each([['http_error', () => ({ ok: false, status: 503 })],
   const view = await setup(); await advance(3900);
   expect(record).toHaveBeenCalledWith(expect.objectContaining({ connection: expect.objectContaining({ health_result: code }) }), 'cancelled', 'connection_notice_suppressed');
   expect(JSON.stringify(record.mock.calls)).not.toContain('synthetic private error text');
+  view.unmount();
+});
+
+test.each(['iracing','lmu'])('%s rejects a stale first ready direction and recovers on a fresh frame', async game => {
+  activeGame = game;
+  const view = await setup();
+  const side = frame(true, { occupied: true, raw_state: 2, state: 2, serial: 2, current_key: 'left' });
+  send({ ...side, type: 'ready', sent_at: (Date.now() - 900) / 1000 });
+  expect(audio.play).not.toHaveBeenCalled();
+  send({ ...side, type: 'ready', sent_at: Date.now() / 1000 });
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  const valid = audio.play.mock.calls[0][2].valid;
+  expect(valid()).toBe(true);
+  send({ ...side, sent_at: (Date.now() - 650) / 1000 });
+  expect(valid()).toBe(false);
+  view.unmount();
+});
+
+test('a delayed first frame does not restart the full direction lifetime', async () => {
+  const view = await setup();
+  send(frame(true, { type: 'ready', occupied: true, raw_state: 2, state: 2, serial: 2,
+    current_key: 'left', sent_at: (Date.now() - 400) / 1000 }));
+  const valid = audio.play.mock.calls[0][2].valid;
+  expect(valid()).toBe(true);
+  await advance(210);
+  expect(valid()).toBe(false);
+  view.unmount();
+});
+
+const leftFrame = (patch = {}) => frame(true, { occupied: true, raw_state: 2, state: 2, serial: 2,
+  current_key: 'left', sent_at: Date.now() / 1000, ...patch });
+const leftEvent = { key: 'left', serial: 2, state: 2, run_id: 'run', expires_in_ms: 100 };
+
+test.each([100, 500])('cached hazard with %sms remaining pays actual first-frame transit', async ttl => {
+  const view = await setup();
+  jest.setSystemTime(1000000);
+  const hazard = { id: 'h1', run_id: 'run', key: 'hazard_off_ahead', cached: true, group: 'hazard',
+    engineer: 'spotter', priority: 2, expires_in_ms: ttl };
+  send(frame(true, { type: 'ready', sent_at: 999.6, radio: { connected: true, run_id: 'run', events: [hazard] } }));
+  if (ttl === 100) expect(audio.play).not.toHaveBeenCalled();
+  else {
+    const options = audio.play.mock.calls[0][2];
+    expect(options).toMatchObject({ safety: 'hazard', interrupt: true, startDeadline: 1000099 });
+    expect(options.valid()).toBe(true);
+    await advance(99);
+    expect(options.valid()).toBe(false);
+  }
+  view.unmount();
+});
+
+test.each(['iracing', 'lmu'])('%s stale ready recovers once on explicit ordinary frame', async game => {
+  activeGame = game;
+  const view = await setup();
+  send(leftFrame({ type: 'ready', sent_at: (Date.now() - 900) / 1000 }));
+  expect(audio.play).not.toHaveBeenCalled();
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  await advance(100);
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test.each([null, 'left', 'clear_left'])('recovery never invents a side or clear from %s', async key => {
+  const view = await setup();
+  send(leftFrame({ type: 'ready', sent_at: (Date.now() - 900) / 1000 }));
+  send(leftFrame({ current_key: key, raw_state: key === 'left' ? 1 : 2 }));
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test.each([null, -1, '1000', 1001])('invalid sender time %s cannot play or poison the next valid offset', async sent_at => {
+  const view = await setup();
+  jest.setSystemTime(1000000);
+  send(leftFrame({ type: 'ready', sent_at }));
+  expect(audio.play).not.toHaveBeenCalled();
+  send(leftFrame({ events: [leftEvent] }));
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test('a side start obeys remaining event lifetime even across newer frames', async () => {
+  const view = await setup();
+  jest.setSystemTime(1000000);
+  send(leftFrame({ sent_at: 999.95, events: [leftEvent] }));
+  const options = audio.play.mock.calls[0][2];
+  expect(options.valid()).toBe(true);
+  await advance(49);
+  expect(options.valid()).toBe(false);
+  expect(options.startDeadline).toBe(1000049);
+  send(leftFrame());
+  expect(options.valid()).toBe(false);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test('an expired side retry needs a new explicit snapshot and receives its own deadline', async () => {
+  const view = await setup();
+  audio.play.mockResolvedValueOnce(false);
+  send(leftFrame({ events: [leftEvent] }));
+  const original = audio.play.mock.calls[0][2];
+  await act(async () => {});
+  await advance(300);
+  send(leftFrame({ current_key: undefined }));
+  expect(original.valid()).toBe(false);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  const replacement = audio.play.mock.calls[1][2];
+  expect(original.valid()).toBe(false);
+  expect(replacement.valid()).toBe(true);
+  expect(replacement.startDeadline).toBeLessThanOrEqual(Date.now() + 599);
+  await advance(100);
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  view.unmount();
+});
+
+test('a later shorter hazard deadline also binds the original pending start', async () => {
+  const view = await setup();
+  const hazard = { id: 'h2', run_id: 'run', key: 'hazard_off_ahead', cached: true,
+    group: 'hazard', engineer: 'spotter', priority: 2 };
+  const update = ttl => send(frame(true, { sent_at: Date.now() / 1000, radio: {
+    connected: true, run_id: 'run', events: [{ ...hazard, expires_in_ms: ttl }] } }));
+  update(500);
+  const original = audio.play.mock.calls[0][2];
+  update(50);
+  update(500);
+  await advance(60);
+  expect(original.valid()).toBe(false);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test.each(['iracing', 'lmu'])('%s side recovery pays sample age and waits for explicit re-confirmation', async game => {
+  activeGame = game;
+  const view = await setup();
+  jest.setSystemTime(1000000);
+  const road = source_age_s => ({ run_id: 'run', connected: true, source_age_s, events: [] });
+  send(leftFrame({ type: 'ready', sent_at: 999.2 }));
+  send(leftFrame({ sent_at: 999.65, radio: road(.4) }));
+  expect(audio.play).not.toHaveBeenCalled();
+  send(leftFrame({ sent_at: 999.65, raw_state: 1, radio: road(.02) }));
+  expect(audio.play).not.toHaveBeenCalled();
+  send(leftFrame({ sent_at: 999.65, radio: road(.02) }));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  const options = audio.play.mock.calls[0][2];
+  expect(options.startDeadline).toBe(1000229);
+  expect(options.valid()).toBe(true);
+  await advance(229);
+  expect(options.valid()).toBe(false);
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test('a transient raw mismatch on the first fresh frame can recover without a new serial', async () => {
+  const view = await setup();
+  send(leftFrame({ type: 'ready', sent_at: (Date.now() - 900) / 1000 }));
+  send(leftFrame({ raw_state: 1 }));
+  expect(audio.play).not.toHaveBeenCalled();
+  send(leftFrame());
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
   view.unmount();
 });

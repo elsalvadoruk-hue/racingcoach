@@ -43,6 +43,7 @@ class InstalledPressure:
 
     def reset(self):
         self.identity = None
+        self.last_t = None
         self.installed = {w: None for w in WHEELS}
         self.source = {w: None for w in WHEELS}
         self.installed_lap = {w: None for w in WHEELS}  # lap when the tire now fitted went on
@@ -56,10 +57,15 @@ class InstalledPressure:
     def update(self, row):
         """row: one SdkReader snapshot. Returns the fields added to the tire context."""
         identity = tuple(row.get(k) for k in ('generation', 'car_path', 'track_id', 'track_config',
-                                               'session_id', 'subsession_id'))
-        if identity != self.identity:
+                                               'session_id', 'subsession_id', 'SessionNum'))
+        at = finite(row.get('SessionTime'))
+        if identity != self.identity or at is None or self.last_t is not None and at < self.last_t:
             self.reset()
             self.identity = identity
+        self.last_t = at
+        if at is None:
+            return {'installed_cold_kpa': dict(self.installed), 'installed_cold_source': dict(self.source),
+                    'installed_lap': dict(self.installed_lap), 'pit_snapshot': None}
         garage = row.get('IsInGarage') in (True, 1)
         on_track = row.get('IsOnTrack') in (True, 1)
         if garage:

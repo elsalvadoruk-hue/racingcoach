@@ -8,6 +8,8 @@ from live_formation import history_facts, rating_goal, strength_of_field
 from live_sectors import place_name
 from radio_audio import shown_text
 from voice_alerts import category
+from radio_policy import prepared_speech_budget, straight_speech_fits, quiet_window
+from race_engineer import rival_closing
 logger=logging.getLogger('iRacingLive')
 
 
@@ -45,7 +47,9 @@ class LiveReporting:
         for side, other in (('ahead', 'behind'), ('behind', 'ahead')):
             car = view.get(side)
             gap = car.get('gap_estimate_s') if car else None
-            if gap is None or car.get('on_pit_road') or car.get('track_surface') in (-1, 0):
+            if (gap is None or not math.isfinite(gap) or gap < 1. or car.get('on_pit_road') is not False
+                    or car.get('track_surface') in (-1, 0) or car.get('rival_position_fresh') is not True
+                    or car.get('gap_reportable') is not True):
                 continue
             near = [(f'brief_gap_{side}', {'gap': gap})] if .1 <= gap < 9.95 else None
             if near and gap < 5:
@@ -65,7 +69,7 @@ class LiveReporting:
                 if found:
                     options.append((f'rival_{side}', 'race', [near, *(group for _, group in found)]))
             change, line = car.get('gap_change_s_per_lap'), car.get('gap_at_line_s')
-            closing = car.get('gap_trend') == 'closing' and change is not None and change < 0 and line is not None
+            closing = rival_closing(car)
             if side == 'ahead' and gap >= 3:
                 groups = [near or [('ahead_far', {'sec': gap})]] if gap <= 180 else []
                 remaining = view.get('remaining_laps')
@@ -151,8 +155,13 @@ class LiveReporting:
                 if sample.get('session_state') != 3:
                     self.formation.step(sample, {}, self.run_id, now)
                 return
-            self.formation.step(sample, {}, self.run_id, now, allow_output=False)
-            if any(event['key'] != 'briefing' and self.radio.valid(event, now) for event in self.radio.pending):
+            if metadata.get('position_source') == 'HELD' and self.radio.source_game == 'lmu':
+                sample = {**sample, 'lmu_scoring_held': True}
+            self.formation.step(sample, {'track_length_m': metadata.get('track_length_m')},
+                                self.run_id, now, allow_output=False)
+            self.formation.waiting_for_radio = any(
+                event['key'] != 'briefing' and self.radio.valid(event, now) for event in self.radio.pending)
+            if self.formation.waiting_for_radio:
                 return                                   # a flag or the start procedure comes first
             race = self.pit_wall.race or {}
             # The pace car can have its own class ID; it does not make the race multiclass.
@@ -203,8 +212,9 @@ class LiveReporting:
             draw = lambda key: random.Random(f'{self.run_id}:{key}').randrange(1000)
             parts = [radio_phrases.build(key, draw(key), **values)['text'] for key, values in sentences]
             shown = ' '.join(shown_text(part) for part in parts)
-            self.radio.emit('formation_brief', now, shown, role=role, ttl=20, cooldown=0, group='formation_brief',
-                            condition=('formation', None), speech_text=' '.join(parts), speech_parts=parts)
+            if self.radio.emit('formation_brief', now, shown, role=role, ttl=20, cooldown=0, group='formation_brief',
+                               condition=('formation', None), speech_text=' '.join(parts), speech_parts=parts):
+                self.formation.queued += 1
         except Exception:
             if not self._briefed.get('formation_failed'):
                 self._briefed['formation_failed'] = True
@@ -214,35 +224,84 @@ class LiveReporting:
         """One call of measured status on a long straight when the radio is otherwise empty."""
         try:
             ahead = sample.get('workload_in_s')
-            if (type(ahead) not in (int, float) or ahead < self.BRIEF_STRAIGHT_S
+            if (type(ahead) not in (int, float) or not math.isfinite(ahead) or ahead <= 0
                     or now - self._briefed.get('at', -math.inf) < self.BRIEF_EVERY_S
+                    or self.radio.brief_in_flight(now)
+                    or not quiet_window(sample)
+                    or sample.get('car_left_right') in (2, 3, 4, 5, 6)
                     or sample.get('on_pit_road') is not False or sample.get('session_state') != 4
                     or int(sample.get('session_flags') or 0) & 0xC119
                     or any(self.radio.valid(event, now) for event in self.radio.pending)):
                 return
+            revision = getattr(self.radio, 'brief_audio_revision', lambda: 0)()
+            opportunity = getattr(self, '_brief_preparation', None)
+            continuing = 0 <= now - self._brief_attempts.get('_probe', -math.inf) < 2.
+            if continuing and (not opportunity or opportunity['run'] != self.radio.run_id
+                    or opportunity['revision'] == revision or opportunity['checks'] >= 32):
+                return
             options, view = self._brief_options(sample, ahead)
             if self.radio.qualifying:
                 options = [o for o in options if o[0] in self.QUALI_BRIEFS]
-            fits = lambda count: ahead >= self.BRIEF_STRAIGHT_S + self.BRIEF_SENTENCE_S * (count - 1)
-            options = [o for o in options if self.radio.allows('brief:' + o[0]) and now - self._briefed.get(o[0], -math.inf) >= self.BRIEF_REPEAT_S.get(o[0], 0)
-                       and fits(len(o[2][0]))]
+            options = [o for o in options if self.radio.allows('brief:' + o[0])
+                       and now - self._briefed.get(o[0], -math.inf) >= self.BRIEF_REPEAT_S.get(o[0], 0)]
             if not options:
                 return
+            if not continuing:
+                self._brief_attempts['_probe'] = now
+                opportunity = {'run': self.radio.run_id, 'checks': 0}
+                self._brief_preparation = opportunity
+            opportunity.update(revision=revision, checks=opportunity['checks'] + 1)
+            # Readiness checks never synthesize. A group is indivisible: a label
+            # without its number (or vice versa) is not a prepared topic.
+            prepared, pending_topics = [], []
+            for name, role, groups in options:
+                chosen, selected_timing = [], None
+                prefixes, full_parts = [], []
+                for group in groups:
+                    parts = [part if isinstance(part, str) else radio_phrases.build(
+                        part[0], self.radio.spoken_counts.get(part[0], 0), **part[1])['text'] for part in group]
+                    full_parts = full_parts + parts
+                    state = getattr(self.radio, 'brief_audio_state', None)
+                    result = (state(role, full_parts) if state else
+                              {'timing': getattr(self.radio, 'brief_audio_timing', lambda *_: None)(role, full_parts), 'pending': False})
+                    prefixes.append((group, parts, result))
+                # Request all prefixes before selecting one. Unknown optional
+                # preparation must not turn a multi-group topic into gap only.
+                if any(result['pending'] for _, _, result in prefixes):
+                    pending_topics.append((role, full_parts))
+                    continue
+                for group, parts, result in prefixes:
+                    timing = result['timing']
+                    required = prepared_speech_budget(timing, role, getattr(self.radio, 'brief_playback', None))
+                    age = now - self.radio.last_sample if self.radio.last_sample is not None else math.inf
+                    if not straight_speech_fits(sample, required, age):
+                        break
+                    chosen.extend(zip(group, parts))
+                    selected_timing = timing
+                if chosen:
+                    prepared.append((name, role, chosen, selected_timing))
+            # A duplicate gap-only topic must not steal the turn from the same
+            # gap plus comparison whose remaining clips are still being read.
+            prepared = [item for item in prepared if not any(
+                item[1] == role and len(item[2]) < len(parts)
+                and [text for _, text in item[2]] == parts[:len(item[2])]
+                for role, parts in pending_topics)]
+            if not prepared:
+                return
             # Rotate attempts too, so a cancelled topic cannot starve the other measured reports.
-            name, role, groups = min(options, key=lambda o: self._brief_attempts.get(o[0], -math.inf))
-            chosen = []
-            for group in groups:   # as many whole groups as this straight has room for
-                if chosen and not fits(len(chosen) + len(group)):
-                    break
-                chosen.extend(group)
-            parts = [part if isinstance(part, str) else self.radio.wording(part[0], **part[1]) for part in chosen]
+            name, role, ready, timing = min(prepared, key=lambda o: self._brief_attempts.get(o[0], -math.inf))
+            chosen, parts = [part for part, _ in ready], [text for _, text in ready]
             text = ' '.join(parts)
+            required = prepared_speech_budget(timing, role, getattr(self.radio, 'brief_playback', None))
             event = self.radio.emit('straight_brief', now, text, role=role, ttl=4, cooldown=0, group='straight_brief',
-                            condition=('straight', 5. + self.BRIEF_SENTENCE_S * (len(parts) - 1)), speech_text=text, speech_parts=parts,
-                            alert_category=category('brief:' + name))
+                            condition=('straight', required), speech_text=text, speech_parts=parts,
+                            alert_category=category('brief:' + name), prepared_only=True)
             if event is None:
                 return
-            self._briefed['at'] = now  # attempts remain spaced out even when no driving window opens
+            event.update(brief_audio_timing=timing, speech_required_s=required)
+            for part in chosen:
+                if not isinstance(part, str):
+                    self.radio.spoken_counts[part[0]] = self.radio.spoken_counts.get(part[0], 0) + 1
             self._brief_attempts[name] = now
             receipt = {name: now}
             keys = [part[0] for part in chosen if not isinstance(part, str)]
@@ -262,7 +321,8 @@ class LiveReporting:
                     receipt[f'{name}_told'] = (car['idx'], car.get('stint_since'), own_stint - car['stint_laps'] > 0)
             elif name.startswith('rival_'):
                 told = [key for key in keys if key.endswith(('_faster_at', '_slower_at'))]
-                receipt[f'{name}_told'] = 'faster' if told and told[-1].endswith('_faster_at') else 'slower'
+                if told:
+                    receipt[f'{name}_told'] = 'faster' if told[-1].endswith('_faster_at') else 'slower'
             self.radio.track_delivery(event, position=view.get('class_position') if name == 'position' else None,
                                       brief=receipt)
         except Exception:

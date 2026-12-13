@@ -133,7 +133,10 @@ test('switching IBT files during a trial preserves the frozen Garage61 reference
   fireEvent.click(screen.getByRole('button', { name: '선택한 랩 비교하기' }));
   await waitFor(() => expect(onApply).toHaveBeenCalled());
   expect(labRequest).toHaveBeenCalledWith('comparison', expect.objectContaining({ filename: 'B.ibt',
-    reference_mode: 'SINGLE', external_reference_files: ['frozen.csv'] }));
+    reference_mode: 'SINGLE', external_reference_files: ['frozen.csv'] }), expect.any(AbortSignal));
+  const signal = labRequest.mock.calls.filter(([route]) => route === 'comparison').at(-1)[2];
+  expect(signal).toBeInstanceOf(AbortSignal);
+  expect(signal.aborted).toBe(false);
   expect(onApply.mock.calls[0][3]).toEqual(['frozen.csv']);
   activateSession({ ...session, filename: '', laps: [], corners: [], initialComparison: {} });
 });

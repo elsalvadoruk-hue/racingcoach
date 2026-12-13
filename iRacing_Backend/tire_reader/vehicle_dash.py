@@ -1,6 +1,7 @@
 """Verified reference regions, in source-image pixels, never desktop coordinates.
 
-Source images are iRacing's official GT3/Cup manuals (see samples/gt3_dash/sources.json).
+Sources are official manuals and an identified user dashboard-only crop
+(see samples/gt3_dash/sources.json).
 Missing tire temperature displays are deliberately empty; engine and brake data
 must never be substituted for tire temperature.
 """
@@ -50,6 +51,13 @@ VEHICLES={
     [849,267,955,298],
     regions([650,365,758,414],[1026,365,1138,414],[650,451,758,505],[1026,451,1138,505]),'unspecified',
     page_note='Magnus Quali',imperial=('psi',2)),
+ 'lamborghinitemerariogt3':entry('Lamborghini Temerario GT3','lamborghini_temerario_gt3_race1.png',[0,0,530,219],
+    regions([54,121,113,145],[115,121,174,145],[54,145,113,168],[115,145,174,168]),
+    [80,80,146,101],
+    regions([32,102,63,123],[165,102,195,123],[32,165,63,186],[165,165,195,186]),
+    page_note='RACE1',page_anchor=[235,6,299,30],
+    page_glyphs=[[239,11,247,26],[248,11,257,26],[258,11,267,26],[269,11,279,26],[282,11,291,26]],
+    metric_only=True),
  'mclaren720sgt3':entry('McLaren 720S GT3 EVO','mclaren_720s_p7.png',[695,132,1504,626],
     regions([1208,245,1281,277],[1392,244,1466,276],[1208,328,1281,361],[1392,326,1466,359]),
     [1261,210,1469,240],
@@ -86,6 +94,10 @@ def pressure_formats(car_path,display_units):
     from .pressure_ocr import AUTO_PRESSURE_FORMATS
     spec=VEHICLES.get(canonical_car(car_path))
     if spec is None:return None
+    # New dashboard evidence covers only the metric layout. An empty tuple
+    # is an explicit refusal; the live reader must not fall back to auto OCR.
+    if spec.get('metric_only'):
+        return (('bar',2),) if type(display_units) is int and display_units==1 else ()
     if type(display_units) is not int or display_units not in (0,1):return AUTO_PRESSURE_FORMATS
     if display_units==0:return (tuple(spec.get('imperial') or ('psi',1)),)
     return (tuple(spec.get('metric') or ('bar',2)),)

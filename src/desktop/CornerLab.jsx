@@ -1,3 +1,4 @@
+import { parseLapChoice, selectionProvenance, requireSelectorBasis } from '../analysis/analysisShared';
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import packageInfo from '../../package.json';
 import { Activity, ArrowDownWideNarrow, ArrowLeft, ArrowRight, AudioLines, Award, BookOpen, ChevronDown, Columns3, Flag, FlaskConical, Focus, History, Layers, Pause, Play, Settings2, Target } from 'lucide-react';
@@ -14,7 +15,7 @@ import { cn } from '../lib/utils';
 import { isSelectableRecording } from '../lib/recordingFiles';
 import CornerMap from '../components/CornerMap';
 import LapOverlay, { PanBar } from '../components/LapOverlay';
-import { CHANNELS, data, laps, length, comparisonFor, loadOverlay, signed, number, lapTime, durationTime, distanceDifference, cornerLabel, readNames, activateSession, labRequest, rememberSession, currentSessionResult, measurableLap } from './sessionData';
+import { CHANNELS, data, laps, length, comparisonFor, loadOverlay, signed, number, lapTime, durationTime, distanceDifference, cornerLabel, readNames, activateSession, labRequest, rememberSession, currentSessionResult, measurableLap, workspaceRequestIntent } from './sessionData';
 import { TelemetryChart, TrackMap, ControlLegend } from './Telemetry';
 import CornerNamesPage from './CornerNamesPage';
 import CornerNote, { useCornerNotes } from './CornerNotes';
@@ -95,9 +96,12 @@ export default function CornerLab({ analysisWorkspace, game = 'iracing', onGameC
     const controller = new AbortController();
     const snapshot = analysisWorkspace.analysisSnapshot;
     if (!snapshot?.filename) return undefined;
+    try { requireSelectorBasis(game, snapshot.requestIntent?.targetSegment, snapshot.requestIntent?.referenceSegment); }
+    catch (failure) { setLoading(false); setError(failure.message); return undefined; }
     setLoading(true); setError('');
     const progressId = beginProgress();
-    const body = { progress_id: progressId, filename: snapshot.filename, target_lap: analysis.comparison?.target_lap,
+    const body = { progress_id: progressId, filename: snapshot.filename, target_lap: snapshot.requestIntent ? snapshot.requestIntent.targetLap : analysis.comparison?.target_lap,
+      target_sample_range: snapshot.requestIntent?.targetRange, reference_sample_range: snapshot.requestIntent?.referenceRange,
       reference_lap: snapshot.referenceSelection === 'AUTO' || snapshot.referenceLap == null ? null : snapshot.referenceLap,
       reference_selection: snapshot.referenceSelection || (snapshot.referenceLap == null ? 'AUTO' : 'MANUAL'),
       ...(snapshot.referenceFilename ? { reference_filename: snapshot.referenceFilename } : {}), reference_mode: snapshot.referenceMode,
@@ -107,7 +111,11 @@ export default function CornerLab({ analysisWorkspace, game = 'iracing', onGameC
       feedback_symptom: snapshot.feedbackSymptom || null, setup_mode: snapshot.setupMode || 'EXPLORE' };
     labRequest('session', body, controller.signal).then(next => {
       if (controller.signal.aborted) return;
-      activateSession(currentSessionResult({ ...next, reference_source: snapshot.referenceSource }, next.initialComparison, body.external_reference_files)); setVersion(v => v + 1);
+      const requestIntent = workspaceRequestIntent({ ...next, file_signature: snapshot.requestIntent?.signature,
+        target_segment: snapshot.requestIntent?.targetSegment, reference_segment: snapshot.requestIntent?.referenceSegment,
+        reference_signature: snapshot.requestIntent?.referenceSignature, reference_source: snapshot.referenceSource }, body, analysisWorkspace, game);
+      requireSelectorBasis(game, selectionProvenance(next, 'target'), selectionProvenance(next, 'reference'));
+      activateSession(currentSessionResult({ ...next, requestIntent, reference_source: snapshot.referenceSource }, next.initialComparison, body.external_reference_files)); setVersion(v => v + 1);
     }).catch(e => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { endProgress(progressId); if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); endProgress(progressId); };
@@ -118,7 +126,8 @@ export default function CornerLab({ analysisWorkspace, game = 'iracing', onGameC
     if (error && analysis) { setError(''); setLoading(true); setSessionAttempt(value => value + 1); }
     else analysisWorkspace.retryInitialization?.();
   };
-  const accept = next => {
+  const accept = (next, operation) => {
+    if (operation && !operation.current()) return;
     setLoading(false); setError('');
     const result = next.initialComparison;
     const current = currentSessionResult(next, result, next.external);
@@ -227,13 +236,20 @@ function Workspace({ onSession, runtime, analysisWorkspace, busy, progress, fail
     return () => { live = false; };
   }, []);
   const loadLaps = useMemo(() => filename => labRequest('file-laps', { filename }), []);
-  function applyComparison(session, target, base, files, result) {
-    rememberSession(session, target, base, files);
-    if (session !== data) {
-      onSession({ ...session, defaultTarget: Number(target), defaultReference: base ? Number(base) : null, external: files, initialComparison: result });
-    } else {
-      onSession({ ...session, defaultTarget: Number(target), defaultReference: base ? Number(base) : null, external: files, initialComparison: result });
-    }
+  async function applyComparison(session, target, base, files, result, operation) {
+    if (operation && !operation.current()) return;
+    const own = parseLapChoice(target, session.laps), reference = parseLapChoice(base, session.reference_laps || session.laps);
+    if (own.number == null || reference.ambiguous) return;
+    requireSelectorBasis(game, { ...selectionProvenance(session, 'target'), ...own.provenance }, { ...selectionProvenance(session, 'reference'), ...reference.provenance });
+    const remembered = await rememberSession(session, target, base, files, operation);
+    if (remembered === false) return;
+    if (operation && !operation.current()) return;
+    await onSession({ ...session, defaultTarget: own.number, target_sample_range: own.range || session.target_sample_range,
+      target_segment: { ...selectionProvenance(session, 'target'), ...own.provenance },
+      reference_segment: { ...selectionProvenance(session, 'reference'), ...reference.provenance },
+      defaultReference: reference.number, reference_sample_range: reference.range || session.reference_sample_range,
+      external: files, initialComparison: result }, operation);
+    if (operation && !operation.current()) return;
   }
   const { corners, paths, loss } = comparison;
   const referenceCount = comparison.aggregate?.reference_analysis_weights?.length || external.length;

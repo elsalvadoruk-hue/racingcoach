@@ -241,16 +241,31 @@ class ReferenceFallbackTests(unittest.TestCase):
             self.assertIsNone(service._prepare(None, context, 5000)[0]); personal.assert_not_called()
 
     def test_personal_reference_is_dropped_when_conditions_become_incompatible(self):
-        with tempfile.TemporaryDirectory() as folder:
-            personal = Mock(return_value=None)
-            service = self.service(folder, personal)
-            view = live(); view['reference_source'] = 'personal'
-            service.observe(view, True); wait_for(lambda: service.status()['state'] == 'NO_MATCH')
-            reference = SimpleNamespace(meta={'weather_declared_wet': False, 'track_temp_c': 30., 'fuel_l': 30.})
-            with service.condition:
-                service.reference = reference; service.state = {'state': 'READY', 'source': 'PERSONAL'}
-            service.observe(live(track_temp_c=60.), True)
+        folder = Path(tempfile.mkdtemp())
+        service = None
+
+        def remove_folder():
+            if service is not None and service.worker is not None:
+                self.assertFalse(service.worker.is_alive())
+            folder.rmdir()
+
+        self.addCleanup(remove_folder)
+        garage = Mock(side_effect=AssertionError('Personal selection must skip Garage61'))
+        self.addCleanup(garage.assert_not_called)
+        personal = Mock(return_value=None)
+        service = self.service(folder, personal)
+        service._prepare_garage = garage
+        view = live(); view['reference_source'] = 'personal'
+        service.observe(view, True); wait_for(lambda: service.status()['state'] == 'NO_MATCH')
+        reference = SimpleNamespace(meta={'weather_declared_wet': False, 'track_temp_c': 30., 'fuel_l': 30.})
+        with service.condition:
+            service.reference = reference; service.state = {'state': 'READY', 'source': 'PERSONAL'}
+            service.observe(view, True)
+            self.assertIs(service.reference, reference)
+            view['snapshot']['track_temp_c'] = 60.
+            service.observe(view, True)
             self.assertIsNot(service.reference, reference)
+        wait_for(lambda: service.status()['state'] == 'NO_MATCH')
 
 
 class PersonalSelectionTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, BookmarkCheck, ChartColumn, Check, Flag, MapPin, Target } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -7,7 +7,8 @@ import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group';
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from '../components/ui/empty';
 import { cn } from '../lib/utils';
 import { TrackMap } from './Telemetry';
-import { cornerLabel, number, signed, length, data, labRequest, analysisOptions } from './sessionData';
+import { cornerLabel, number, signed, length, data, labRequest, analysisOptions, sessionOwner } from './sessionData';
+import { phaseUsable, phaseDeviation, selectionProvenance, comparisonSegment, requireSelectorBasis } from '../analysis/analysisShared';
 import { cornerAnnotations } from './cornerAnnotations';
 import { DeviationLine } from './CornerPhases';
 import { HandlingBadges, repeatedHandling } from './HandlingViews';
@@ -45,21 +46,45 @@ export default function DrivingSummary({ comparison, names, onCorner, onCompare,
   const affected = (option?.corner_ids || []).map(id => comparison.corners.find(c => c.id === id)).filter(Boolean);
   const corner = affected.find(c => c.id === inspected) || affected[0];
   const prepared = !lmu && Boolean(practice.active);
+  const preparationKey = JSON.stringify([analysisWorkspace?.game, analysisOptions(analysisWorkspace), choice]);
+  const analysis = analysisWorkspace?.analysis, snapshot = analysisWorkspace?.analysisSnapshot;
+  const lifetime = useRef({ mounted: true, epoch: 0, comparison, focus, preparationKey, analysis, snapshot });
+  if (lifetime.current.comparison !== comparison || lifetime.current.focus !== focus || lifetime.current.preparationKey !== preparationKey
+    || lifetime.current.analysis !== analysis || lifetime.current.snapshot !== snapshot) {
+    lifetime.current = { mounted: lifetime.current.mounted, epoch: lifetime.current.epoch + 1, comparison, focus, preparationKey, analysis, snapshot };
+  }
+  useEffect(() => { lifetime.current.mounted = true; return () => { lifetime.current.mounted = false; lifetime.current.epoch += 1; }; }, []);
+  useEffect(() => { setBusy(false); setError(''); }, [comparison, focus, preparationKey, analysis, snapshot]);
   async function savePreparation() {
     if (lmu) { onPractice?.(); return; }
     if (prepared) { setPracticeOpen(true); return; }
+    if (busy) return;
+    const owner = sessionOwner(), captured = owner.session, epoch = ++lifetime.current.epoch;
+    const currentOwner = () => lifetime.current.mounted && lifetime.current.epoch === epoch && owner.current();
     setBusy(true); setError('');
     try {
-      const current = await labRequest('comparison', { filename: data.filename, ...analysisOptions(analysisWorkspace), target_lap: data.defaultTarget,
-        reference_lap: data.defaultReference, reference_filename: data.reference_filename,
-        reference_selection: data.reference_selection, external_reference_files: data.external || [],
-        reference_mode: (data.external || []).length > 1 ? 'AGGREGATE' : (data.external || []).length ? 'SINGLE' : 'LOCAL' });
+      if (analysisWorkspace?.analysisIsCurrent === false) throw new Error('현재 비교 조건을 다시 분석한 뒤 연습을 시작해 주세요.');
+      requireSelectorBasis(owner.game, selectionProvenance(captured, 'target'), selectionProvenance(captured, 'reference'));
+      const intent = captured.requestIntent;
+      const effectiveOptions = intent ? { session_mode: intent.sessionMode, pit_rule: intent.pitRule, setup_mode: intent.setupMode,
+        user_feedback: intent.userFeedback, feedback_phase: intent.feedbackPhase || null, feedback_speed: intent.feedbackSpeed || null, feedback_symptom: intent.feedbackSymptom || null }
+        : analysisOptions(analysisWorkspace, captured.filename);
+      const current = await labRequest('comparison', { filename: captured.filename, ...effectiveOptions, target_lap: captured.defaultTarget,
+        target_sample_range: captured.target_sample_range, reference_sample_range: captured.reference_sample_range,
+        reference_lap: captured.defaultReference, reference_filename: captured.reference_filename,
+        reference_selection: 'MANUAL', preview: true, external_reference_files: captured.external || [],
+        reference_mode: (captured.external || []).length > 1 ? 'AGGREGATE' : (captured.external || []).length ? 'SINGLE' : 'LOCAL' });
+      if (!currentOwner()) return;
+      requireSelectorBasis(owner.game, comparisonSegment(current, 'target'), comparisonSegment(current, 'reference'));
       const selected = current.practiceSummary?.options?.find(o => o.focus.root_cause === focus.root_cause && o.focus.corner_id === focus.corner_id);
       if (!selected) throw new Error('비교 조건이 변경되었습니다. 분석을 갱신해 주세요.');
+      if ((selected.practice_focus_index ?? choice) !== (option.practice_focus_index ?? choice)
+        || (selected.practice_source || 'WORKSPACE') !== (option.practice_source || 'WORKSPACE')) throw new Error('연습 과제 순서가 변경되었습니다. 분석을 갱신해 주세요.');
       const result = await requestJson('/api/practice/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: data.filename, source: selected.practice_source || 'WORKSPACE', focus_index: selected.practice_focus_index ?? choice }) });
-      data.practice = result.practice; setPractice(result.practice);
-    } catch (e) { setError(e.message); } finally { setBusy(false); }
+        body: JSON.stringify({ filename: captured.filename, source: selected.practice_source || 'WORKSPACE', focus_index: selected.practice_focus_index ?? choice }) });
+      if (!currentOwner()) return;
+      captured.practice = result.practice; setPractice(result.practice);
+    } catch (e) { if (currentOwner() && e.name !== 'AbortError') setError(e.message); } finally { if (currentOwner()) setBusy(false); }
   }
   const notes = corner ? cornerAnnotations(corner, comparison.rows || [], length) : [];
   const minSpeed = corner && Number.isFinite(corner.target.min_speed_kph) && Number.isFinite(corner.reference.min_speed_kph)
@@ -100,7 +125,7 @@ export default function DrivingSummary({ comparison, names, onCorner, onCompare,
               <span className="summary-issue-location"><MapPin aria-hidden="true" />{item.corner_ids.join(' · ') || '위치 확인 필요'}{open === 'tasks' && <span className={badgeVariants({ variant: choice === index ? 'default' : 'outline' })}>{choice === index ? '집중 과제' : '이번에 연습'}</span>}</span>
               {open === 'tasks' && <>
                 <span className="summary-issue-action">{item.focus.action}</span>
-                <DeviationLine deviation={item.focus.first_deviation || comparison.corners.find(c => c.id === item.focus.corner_id)?.first_deviation} />
+                <DeviationLine deviation={phaseDeviation(comparison.corners.find(c => c.id === item.focus.corner_id), item.focus.first_deviation || comparison.corners.find(c => c.id === item.focus.corner_id)?.first_deviation)} />
                 <span className="summary-issue-check"><Check aria-hidden="true" />{(item.focus.success_criteria || []).join(' · ')}</span>
               </>}
             </ToggleGroupItem>)}
@@ -137,8 +162,8 @@ export default function DrivingSummary({ comparison, names, onCorner, onCompare,
           <SummaryAnalysis corner={corner} notes={notes} affected={affected} names={names} repeats={repeats} />
           <Button className="summary-analysis-link" variant="outline" size="sm" data-own-action onClick={() => onCorner(corner.id)}>코너 비교에서 보기<ArrowRight data-icon="inline-end" /></Button>
         </> : <>
-          {corner.phases && <dl className="summary-phase-mini">{['braking', 'rotation', 'drive', 'straight_after'].map(key => { const value = corner.phases[key]?.delta_s; return <div key={key}><dt>{phaseNames[key]}</dt><dd className={cn('numeric', Number.isFinite(value) && value > 0 && 'loss', Number.isFinite(value) && value < 0 && 'gain')}>{Number.isFinite(value) ? `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(2)}` : '—'}</dd></div>; })}</dl>}
-          <DeviationLine deviation={corner.first_deviation} />
+          {corner.phases && <dl className="summary-phase-mini">{['braking', 'rotation', 'drive', 'straight_after'].map(key => { const value = phaseUsable(corner, key) ? corner.phases[key].delta_s : null; return <div key={key}><dt>{phaseNames[key]}</dt><dd className={cn('numeric', Number.isFinite(value) && value > 0 && 'loss', Number.isFinite(value) && value < 0 && 'gain')}>{Number.isFinite(value) ? `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(2)}` : '—'}</dd></div>; })}</dl>}
+          <DeviationLine deviation={phaseDeviation(corner)} />
           {handling.length > 0 && <div className="summary-mini-row"><span>차 거동</span><HandlingBadges items={handling} /></div>}
           <p className="summary-run-counts">그래프 비교 포인트 {notes.length}개{repeated.length > 0 ? ` · 반복되는 거동 ${repeated.length}개` : ''}</p>
         </>) : <p className="insight-empty">과제를 고르면 그 구간의 비교 결과를 보여 줍니다.</p>}</CardContent>

@@ -160,10 +160,53 @@ class RaceTests(unittest.TestCase):
 
 
 class PitWallIntegrationTests(unittest.TestCase):
+    def current_decision(self, key, **overrides):
+        """Real inert candidate creation supplies owner/UUID/current source proof."""
+        self.sample.update(game='iracing',session_state=4,lap_completed=9 if key=='last_lap' else 3,
+                           session_flags=2 if key=='last_lap' else 0)
+        self.sample['session_time'] += .01
+        self.race.update(game='iracing',position_source='OBSERVED',position_age_s=0.,
+                         sample_time=self.sample['session_time'],scoring_sample_time=self.sample['session_time'])
+        own=next(car for car in self.race['cars'] if car['idx']==1)
+        own.update(lap_completed=self.sample['lap_completed'])
+        self.sample.update(class_position=own['class_position'],position=own['position'])
+        if key=='last_lap':
+            self.sample['lap_number']=10
+            for car in self.race['cars']: car['lap_completed']=9
+        if key=='class_traffic' and not any(car['idx']==5 for car in self.race['cars']):
+            self.race['cars'].append(dict(idx=5,class_id=20,class_position=1,position=4,lap_completed=3,
+                distance_pct=.49,last_lap_s=99.,on_pit_road=False,track_surface=3))
+        if key=='battle_ahead':
+            self.race['cars'][0]['distance_pct']=.52
+        self.live.ingest(self.live.identity,self.sample,self.race)
+        wall=self.live.pit_wall
+        wall.paces={0:deque([99.]*3),1:deque([100.]*3),2:deque([98.]*3)}
+        snapshot=self.live.context()['snapshot']
+        if key=='battle_ahead':
+            wall.gap_history[(0,'ahead',2,1,10)]=deque([
+                {'lap':lap,'at':snapshot['session_time']-3+lap,'gap_s':3.5-.5*lap} for lap in (1,2,3)])
+        view=wall.view(snapshot,2.,3)
+        if key=='battle_ahead':
+            rival=view['ahead']
+            self.assertIsNotNone(rival)
+            self.assertTrue(rival['gap_evidence_valid'])
+            self.assertEqual(rival['gap_change_s_per_lap'],-.5)
+        if key=='last_lap':
+            # Explicit counted race distance, player on its own final lap.
+            self.assertEqual(snapshot['lap_completed'],9)
+            self.assertEqual(view['finish_crossing_lap'],10)
+            self.assertFalse(view['finish_may_extend'])
+        decisions=RaceEngineer.candidates(wall,view,snapshot,{'snapshot':snapshot})
+        self.assertIn(key,[item['key'] for item in decisions],(view,snapshot))
+        decision=next(item for item in decisions if item['key']==key)
+        decision.update(overrides)
+        self.assertEqual(wall.report_validity(decision,snapshot)['status'],'CURRENT')
+        return decision
+
     def test_class_traffic_shares_only_heard_car_and_direction_across_both_channels(self):
         radio = self.live.radio
         radio.run_id = self.live.run_id
-        decision = dict(key='class_traffic', token='5', class_notice=(5, 'behind'), priority=2,
+        decision = self.current_decision('class_traffic', token='5', class_notice=(5, 'behind'), priority=2,
                         cooldown=120, engineer='race', text='뒤에 다른 클래스 차량이 있습니다.',
                         speech_key='class_traffic_behind')
         # A text-only ACK releases the report without silencing the spotter.
@@ -191,7 +234,7 @@ class PitWallIntegrationTests(unittest.TestCase):
         self.assertEqual(self.coach.available_reports(candidates, ReportRequest(), radio.run_id, 124), candidates)
 
     def test_prepared_report_cache_is_bounded_and_does_not_cross_runs(self):
-        decision = dict(key='last_lap', token='lap-4', text='마지막 랩입니다.',
+        decision = self.current_decision('last_lap', token='lap-4', text='마지막 랩입니다.',
                         engineer='race', priority=3, cooldown=1000)
         with patch.object(self.live.pit_wall, 'candidates') as candidates:
             for index in range(10):
@@ -199,19 +242,26 @@ class PitWallIntegrationTests(unittest.TestCase):
                 old = asyncio.run(self.coach.report(ReportRequest(speak=False)))['report']
             self.assertEqual(len(self.coach.prepared_reports), 8)
             self.live.ingest({'track_id': '99', 'car_id': '2'}, {**self.sample, 'session_time': 1}, self.race)
+            self.sample['session_time']=1.
+            candidates.return_value=[self.current_decision('last_lap')]
             current = asyncio.run(self.coach.report(ReportRequest(speak=False)))['report']
             self.assertNotEqual(old['note']['id'], current['note']['id'])
             self.assertEqual(len(self.coach.prepared_reports), 1)
             self.assertFalse(self.coach.acknowledge_report(old['note']['id'])['accepted'])
 
     def test_undelivered_decision_is_reused_after_long_wait_and_workload_gap(self):
-        decision = dict(key='last_lap', token='lap-4', text='마지막 랩입니다.',
+        decision = self.current_decision('last_lap', token='lap-4', text='마지막 랩입니다.',
                         engineer='race', priority=3, cooldown=1000)
         with patch.object(self.live.pit_wall, 'candidates', return_value=[decision]) as candidates:
             first = asyncio.run(self.coach.report(ReportRequest(speak=False)))['report']
+            previous=0
             for elapsed in (20, 60, 300, 453):
-                self.live.ingest({'track_id': '1', 'car_id': '2'},
-                    {**self.sample, 'session_time': 100 + elapsed}, self.race)
+                # Polls may be far apart while the scoring source stays current.
+                # A real source gap would revoke the original owner instead.
+                for second in range(previous+1,elapsed+1):
+                    race={**self.race,'sample_time':100.+second,'scoring_sample_time':100.+second}
+                    self.live.ingest(self.live.identity,{**self.sample,'session_time':100.+second},race)
+                previous=elapsed
                 candidates.return_value = []
                 self.assertIsNone(asyncio.run(self.coach.report(ReportRequest(speak=False)))['report'])
                 candidates.return_value = [decision]
@@ -237,6 +287,7 @@ class PitWallIntegrationTests(unittest.TestCase):
         audio_env = patch.dict('os.environ', {'IRACING_RADIO_AUDIO_DIR': ''})
         audio_env.start(); self.addCleanup(audio_env.stop)
         self.coach = VoiceCoach(self.live, self.store, speech=self.speech)
+        self.addCleanup(self.coach.audio_preparation.close)
 
     def test_questions_auto_route_and_use_distinct_synthesis(self):
         for text, role in [('뒤차가 더 빨라?', 'race'), ('끝까지 연료 돼?', 'strategy'), ('이 코너가 어려워', 'coach')]:
@@ -267,13 +318,13 @@ class PitWallIntegrationTests(unittest.TestCase):
         self.assertIsNone(asyncio.run(self.coach.report(ReportRequest(alerts=choices, speak=False)))['report'])
         self.assertIsNone(self.coach.pending_report)
         # A normal report explicitly enabled must pass even if an old client retained "important".
-        report = dict(key='battle_ahead', token='synthetic', text='합성 간격 안내', spoken_text='합성 간격 안내',
+        report = self.current_decision('battle_ahead', token='synthetic', text='합성 간격 안내', spoken_text='합성 간격 안내',
                       speech_text='합성 간격 안내', engineer='race', priority=1, cooldown=1)
         with patch.object(self.live.pit_wall, 'candidates', return_value=[report]):
             selected = asyncio.run(self.coach.report(ReportRequest(level='important', alerts={'battle': True}, speak=False)))['report']
         self.assertEqual('battle_ahead', selected['note']['context']['report_key'])
         self.assertNotEqual(key, 'battle_ahead')
-        with patch.object(self.live.pit_wall, 'candidates', return_value=[{**report, 'key': 'class_traffic'}]):
+        with patch.object(self.live.pit_wall, 'candidates', return_value=[self.current_decision('class_traffic')]):
             selected = asyncio.run(self.coach.report(ReportRequest(level='important', alerts={'class_traffic': True}, basic_spotter=True, speak=False)))['report']
         self.assertEqual('class_traffic', selected['note']['context']['report_key'])
         self.speech.synthesize.assert_not_called()

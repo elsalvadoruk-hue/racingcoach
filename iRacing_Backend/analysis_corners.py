@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 import math
+import copy
+from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 import numpy as np
 from coaching_evidence import compatible_pedal_metrics
@@ -18,6 +20,8 @@ from racing_line import racing_line_context, racing_line_offsets
 import analysis_progress
 from slip_analysis import offline_reference
 from driving_observations import windows as observation_windows
+from analysis_lap_identity import lap_key
+from analysis_support import OBSERVATION_CONTRACT_VERSION, observation_support, channel_provenance
 
 
 class CornerAnalysis:
@@ -47,7 +51,7 @@ class CornerAnalysis:
                 if math.isfinite(seconds) and seconds > 0:
                     indices = [int(np.argmin(np.abs(pct - value))) for value in (entry, corner['apex_pct'], exit_pct)]
                     metrics = self._corner_metrics(grid, *indices) or {}
-                    passes.append({"lap": lap.lap_number, "time_s": round(seconds, 3),
+                    passes.append({"lap": lap.lap_number, 'sample_range': [lap.start_idx,lap.end_idx], "time_s": round(seconds, 3),
                                    'metrics': {key: metrics.get(key) for key in KEPT_METRICS},
                                    'conditions': lap_conditions})
             if len(passes) < 3:
@@ -115,128 +119,111 @@ class CornerAnalysis:
             for corner in corners:
                 row = dict(corner)
                 row["lap_number"] = lap.lap_number
+                row['sample_range'] = [lap.start_idx, lap.end_idx]
                 row["reference_lap"] = reference.lap_number
+                row['reference_sample_range'] = [reference.start_idx, reference.end_idx]
                 row["lap_time_s"] = round_or_none(lap.lap_time_s, 4)
                 rows.append(row)
         return rows
 
     def _out_lap_fingerprint(self) -> dict[str, Any]:
-        """Summarize warm-up behavior without storing raw telemetry samples."""
-
-        out_laps = [lap for lap in self.telemetry.laps if lap.status == "OUT_LAP"]
-        if not out_laps:
-            return {"available": False, "runs": []}
-
-        speed = self.channels.get("Speed")
-        brake = self.channels.get("Brake")
-        throttle = self.channels.get("Throttle")
-        steering = self.channels.get("SteeringWheelAngle")
-        abs_active = self.channels.get("BrakeABSactive")
-        session_time = self.channels.get("SessionTime")
-        tire_temp_channels = [
-            name
-            for name in [
-                "LFtempL", "LFtempM", "LFtempR", "RFtempL", "RFtempM", "RFtempR",
-                "LRtempL", "LRtempM", "LRtempR", "RRtempL", "RRtempM", "RRtempR",
-            ]
-            if name in self.channels
-        ]
-        pressure_channels = [
-            name for name in ["LFpressure", "RFpressure", "LRpressure", "RRpressure"]
-            if name in self.channels
-        ]
-
-        def endpoint_delta(names: list[str], start: int, end: int) -> Optional[float]:
-            if not names:
-                return None
-            window = max(1, int(self.telemetry.tick_rate))
-            start_values: list[float] = []
-            end_values: list[float] = []
-            for name in names:
-                values = self.channels[name].astype(float, copy=False)
-                start_values.extend(values[start : min(end + 1, start + window)].tolist())
-                end_values.extend(values[max(start, end - window + 1) : end + 1].tolist())
-            if not start_values or not end_values:
-                return None
-            return float(np.nanmedian(end_values) - np.nanmedian(start_values))
-
-        fingerprints: list[dict[str, Any]] = []
-        for lap in out_laps:
-            start, end = lap.start_idx, lap.end_idx
-            if end <= start:
+        """Independent observed warmup metrics; missing controls never become zero."""
+        fingerprints = []
+        channels = self.channels
+        times = channels.get('SessionTime')
+        thermal = [name for name in channels if name in {
+            f'{wheel}temp{edge}' for wheel in ('LF','RF','LR','RR') for edge in ('L','M','R')}]
+        pressures = [name for name in channels if name in {f'{wheel}pressure' for wheel in ('LF','RF','LR','RR')}]
+        for lap in self.telemetry.laps:
+            if lap.status != 'OUT_LAP' or lap.end_idx <= lap.start_idx:
                 continue
-            count = end - start + 1
-            dt = 1.0 / max(1, self.telemetry.tick_rate)
-            if session_time is not None:
-                duration = float(session_time[end] - session_time[start])
-            else:
-                duration = count * dt
-            lap_brake = brake[start : end + 1].astype(float, copy=False) if brake is not None else np.zeros(count)
-            lap_speed = speed[start : end + 1].astype(float, copy=False) if speed is not None else np.zeros(count)
-            lap_throttle = throttle[start : end + 1].astype(float, copy=False) if throttle is not None else np.zeros(count)
-            lap_steering = steering[start : end + 1].astype(float, copy=False) if steering is not None else np.zeros(count)
-            brake_groups = contiguous_groups(
-                np.flatnonzero(lap_brake > 0.08),
-                max_gap=max(1, int(self.telemetry.tick_rate * 0.08)),
-                min_len=max(1, int(self.telemetry.tick_rate * 0.05)),
-            )
-            abs_ratio: Optional[float] = None
-            braking_mask = lap_brake > 0.08
-            if abs_active is not None and np.any(braking_mask):
-                lap_abs = abs_active[start : end + 1].astype(float, copy=False) > 0.5
-                abs_ratio = float(np.mean(lap_abs[braking_mask]))
-            speed_mps = lap_speed
-            brake_energy_proxy = float(np.sum(lap_brake * np.square(speed_mps) * dt))
-            steering_work_deg = float(np.sum(np.abs(np.diff(np.degrees(lap_steering)))))
-            final_start = start + int(count * 0.8)
-            final_speed = (
-                float(np.nanmean(speed[final_start : end + 1]) * 3.6)
-                if speed is not None and end >= final_start
-                else None
-            )
-            fingerprints.append(
-                {
-                    "lap_number": lap.lap_number,
-                    "duration_s": round_or_none(duration, 2),
-                    "brake_events": len(brake_groups),
-                    "brake_energy_proxy": round_or_none(brake_energy_proxy, 1),
-                    "full_throttle_ratio": round_or_none(float(np.mean(lap_throttle >= 0.95)), 3),
-                    "steering_work_deg": round_or_none(steering_work_deg, 1),
-                    "abs_duty_while_braking_pct": round_or_none(abs_ratio * 100.0, 1)
-                    if abs_ratio is not None
-                    else None,
-                    "final_20pct_mean_speed_kph": round_or_none(final_speed, 1),
-                    "surface_temp_delta_c": round_or_none(
-                        endpoint_delta(tire_temp_channels, start, end), 2
-                    ),
-                    "pressure_delta_kpa": round_or_none(
-                        endpoint_delta(pressure_channels, start, end), 2
-                    ),
-                }
-            )
+            start,end = lap.start_idx,lap.end_idx
+            count=end-start+1
+            window={'sample_range':[start,end], 'source':str(self.telemetry.path.resolve())}
+            t=np.asarray(times[start:end+1],dtype=float) if times is not None else np.full(count,np.nan)
+            differences=np.diff(t)
+            clock_ok=bool(np.all(np.isfinite(t)) and np.all((differences>0)&
+                (differences<=max(.25,3./max(1,self.telemetry.tick_rate)))))
+            values={name:np.asarray(raw[start:end+1],dtype=float) for name,raw in channels.items() if raw is not None}
+            support={}
 
-        return {
-            "available": bool(fingerprints),
-            "runs": fingerprints,
-            "aggregate": {
-                "brake_events_median": round_or_none(
-                    float(np.median([item["brake_events"] for item in fingerprints])), 1
-                )
-                if fingerprints
-                else None,
-                "steering_work_deg_median": round_or_none(
-                    float(np.median([item["steering_work_deg"] for item in fingerprints])), 1
-                )
-                if fingerprints
-                else None,
-                "surface_temp_delta_c_median": round_or_none(
-                    mean_finite([item.get("surface_temp_delta_c") for item in fingerprints]), 2
-                ),
-                "pressure_delta_kpa_median": round_or_none(
-                    mean_finite([item.get("pressure_delta_kpa") for item in fingerprints]), 2
-                ),
-            },
-        }
+            def observed(metric,required):
+                known=np.ones(count,dtype=bool)
+                for name in required:
+                    known &= np.isfinite(values.get(name,np.full(count,np.nan)))
+                support[metric]=observation_support(required,int(np.count_nonzero(known)),count,
+                    window=window,**channel_provenance(self.telemetry,required),
+                    reason=None if clock_ok else 'SOURCE_TIME_UNAVAILABLE')
+                return support[metric]['status']=='AVAILABLE'
+
+            brake=values.get('Brake')
+            speed=values.get('Speed')
+            throttle=values.get('Throttle')
+            steering=values.get('SteeringWheelAngle')
+            row={'lap_number':lap.lap_number,'sample_range':[start,end],
+                 'observation_contract_version':OBSERVATION_CONTRACT_VERSION,
+                 'duration_s':round(float(t[-1]-t[0]),2) if clock_ok else None,
+                 'brake_events':None,'brake_energy_proxy':None,'full_throttle_ratio':None,
+                 'steering_work_deg':None,'abs_duty_while_braking_pct':None,
+                 'final_20pct_mean_speed_kph':None,'surface_temp_delta_c':None,'pressure_delta_kpa':None}
+            if observed('brake_events',['SessionTime','Brake']):
+                row['brake_events']=len(contiguous_groups(np.flatnonzero(brake>.08),
+                    max_gap=max(1,int(self.telemetry.tick_rate*.08)),min_len=max(1,int(self.telemetry.tick_rate*.05))))
+            if observed('brake_energy_proxy',['SessionTime','Brake','Speed']):
+                steps=np.r_[differences,np.median(differences)]
+                row['brake_energy_proxy']=round(float(np.sum(brake*speed**2*steps)),1)
+            if observed('full_throttle_ratio',['SessionTime','Throttle']):
+                row['full_throttle_ratio']=round(float(np.mean(throttle>=.95)),3)
+            if observed('steering_work_deg',['SessionTime','SteeringWheelAngle']):
+                row['steering_work_deg']=round(float(np.sum(np.abs(np.diff(np.degrees(steering))))),1)
+            if observed('abs_duty_while_braking_pct',['SessionTime','Brake','BrakeABSactive']):
+                braking=brake>.08
+                if np.any(braking):
+                    row['abs_duty_while_braking_pct']=round(float(np.mean(values['BrakeABSactive'][braking]>.5))*100,1)
+                else:
+                    support['abs_duty_while_braking_pct'].update(status='UNAVAILABLE',reason='NO_BRAKING_SAMPLES')
+            if observed('final_20pct_mean_speed_kph',['SessionTime','Speed']):
+                row['final_20pct_mean_speed_kph']=round(float(np.mean(speed[int(count*.8):]))*3.6,1)
+
+            for metric,names in (('surface_temp_delta_c',thermal),('pressure_delta_kpa',pressures)):
+                width=max(1,int(self.telemetry.tick_rate))
+                deltas=[]
+                used=[]
+                first_values=[]
+                last_values=[]
+                finite_count=total=0
+                for name in names:
+                    raw_values=values.get(name,np.full(count,np.nan))
+                    first,last=raw_values[:width],raw_values[-width:]
+                    observed_first,observed_last=np.isfinite(first),np.isfinite(last)
+                    finite_count+=int(observed_first.sum()+observed_last.sum())
+                    total+=len(first)+len(last)
+                    if observed_first.any() and observed_last.any():
+                        deltas.append(float(np.median(last[observed_last])-np.median(first[observed_first])))
+                        first_values.extend(first[observed_first].tolist())
+                        last_values.extend(last[observed_last].tolist())
+                        used.append(name)
+                support[metric]=observation_support(names,finite_count,total,window=window,
+                    **channel_provenance(self.telemetry,names),
+                    reason=None if used else 'THERMAL_ENDPOINTS_UNAVAILABLE',minimum_coverage=.95)
+                if support[metric]['status']=='AVAILABLE':
+                    row[metric]=round(float(np.median(last_values)-np.median(first_values)),2)
+            row['support']=support
+            fingerprints.append(row)
+
+        aggregates={}
+        aggregate_support={}
+        for name,metric in (('brake_events_median','brake_events'),('steering_work_deg_median','steering_work_deg'),
+                            ('surface_temp_delta_c_median','surface_temp_delta_c'),('pressure_delta_kpa_median','pressure_delta_kpa')):
+            measured=[row[metric] for row in fingerprints if row[metric] is not None and row['support'][metric]['status']=='AVAILABLE']
+            aggregate = np.mean if metric in ('surface_temp_delta_c','pressure_delta_kpa') else np.median
+            aggregates[name]=round(float(aggregate(measured)),2) if measured else None
+            aggregate_support[name]=observation_support([metric],len(measured),len(fingerprints),
+                source_stage='SUPPORTED_RUN_AGGREGATE',window={'segments':[row['sample_range'] for row in fingerprints]},minimum_coverage=0.)
+        aggregates['support']=aggregate_support
+        aggregates['observation_contract_version']=OBSERVATION_CONTRACT_VERSION
+        return {'available':bool(fingerprints),'runs':fingerprints,'aggregate':aggregates,
+                'observation_contract_version':OBSERVATION_CONTRACT_VERSION}
 
     def _corner_analysis(
         self,
@@ -358,7 +345,16 @@ class CornerAnalysis:
         if key not in cache:
             if len(cache) >= 8:
                 cache.pop(next(iter(cache)))
-            cache[key] = analyze_handling(self, corners)
+            view = self
+            if len({lap.lap_number for lap in self.valid_laps}) != len(self.valid_laps):
+                # The legacy handling implementation treats its lap label as a key.
+                # Supply internal segment keys while preserving real grids/raw stages.
+                view = copy.copy(self)
+                by_segment = {lap_key(lap): lap for lap in self.valid_laps}
+                view.valid_laps = [SimpleNamespace(**{**vars(lap), 'lap_number': lap_key(lap)})
+                                   for lap in self.valid_laps]
+                view._lap_grid = lambda lap: self._lap_grid(by_segment[lap.lap_number])
+            cache[key] = analyze_handling(view, corners)
         result = cache[key]
         if result is None:
             return None
@@ -412,29 +408,62 @@ class CornerAnalysis:
         if straight_end is None or (exit_pct is not None and straight_end <= exit_pct):
             straight_end = lap_end
 
-        def phase(start, end):
+        phase_support = {}
+
+        def phase(phase_name, start, end):
+            phase_support[phase_name] = observation_support(['SessionTime'], 0, 0,
+                window={'distance_pct': [start,end]}, source_units={'SessionTime':'s'},
+                source_stage='DISTANCE_GRID_FROM_SOURCE_TIME', reason='MISSING_PHASE_BOUNDARY')
             if start is None or end is None or end < start:
+                return None
+            if corner.get('measurement_usable') is False or corner.get('issue_type') == 'DATA_GAP':
+                phase_support[phase_name]['reason'] = 'DATA_GAP'
+                return None
+            supports = []
+            for grid in (target_grid, reference_grid):
+                axis = np.asarray(grid['distance_pct'])
+                left = max(0, int(np.searchsorted(axis, start, side='right')) - 1)
+                right = min(len(axis), int(np.searchsorted(axis, end, side='left')) + 1)
+                timing = grid.get('time_s')
+                known = np.isfinite(timing[left:right]) if timing is not None else np.zeros(right-left,dtype=bool)
+                for coverage_field in ('_coverage', '_analysis_coverage'):
+                    if coverage_field in grid:
+                        known &= np.asarray(grid[coverage_field], dtype=bool)[left:right]
+                support = observation_support(['SessionTime'], int(np.count_nonzero(known)), len(known),
+                    source_units={'SessionTime': 's'}, source_stage='DISTANCE_GRID_FROM_SOURCE_TIME',
+                    window={'distance_pct': [start,end], 'sample_range': grid.get('_sample_range'),
+                            'source': grid.get('_source_file')})
+                supports.append(support)
+            phase_support[phase_name] = {'observation_contract_version': OBSERVATION_CONTRACT_VERSION,
+                                   'status': 'AVAILABLE' if all(item['status']=='AVAILABLE' for item in supports) else 'UNAVAILABLE',
+                                   'target': supports[0], 'reference': supports[1]}
+            if any(item['status'] != 'AVAILABLE' for item in supports):
                 return None
             times = [at(grid, 'time_s', pct) for grid in (target_grid, reference_grid) for pct in (start, end)]
             if any(time is None for time in times):
                 return None
             return {'start_pct': start, 'end_pct': end,
+                    'observation_contract_version': OBSERVATION_CONTRACT_VERSION,
+                    'support': {'target': supports[0], 'reference': supports[1]},
                     'delta_s': round((times[1] - times[0]) - (times[3] - times[2]), 6)}
 
-        phases = {'approach': phase(brake_start, entry) if brake_start is not None and brake_start < entry else None,
-                  'braking': phase(entry, release),
-                  'rotation': phase(release, pickup),
-                  'drive': phase(pickup, exit_pct),
-                  'straight_after': phase(exit_pct, straight_end),
+        phases = {'approach': phase('approach', brake_start, entry) if brake_start is not None and brake_start < entry else None,
+                  'braking': phase('braking', entry, release),
+                  'rotation': phase('rotation', release, pickup),
+                  'drive': phase('drive', pickup, exit_pct),
+                  'straight_after': phase('straight_after', exit_pct, straight_end),
+                  'support': phase_support,
                   'bounds_source': 'reference_events'}
         if phases['straight_after'] is not None:
             a, b = (at(grid, 'speed_kph', exit_pct) for grid in (target_grid, reference_grid))
             phases['straight_after']['exit_speed_delta_kph'] = round(a - b, 3) if a is not None and b is not None else None
         required = ('braking', 'rotation', 'drive')
         total = corner.get('delta_s')
+        phases['observation_contract_version'] = OBSERVATION_CONTRACT_VERSION
         phases['unexplained_s'] = (round(float(total) - sum(phases[key]['delta_s'] for key in required
                                                           if phases[key] is not None), 6)
-                                   if number(total) is not None else None)
+                                   if number(total) is not None and corner.get('measurement_usable') is not False
+                                   and corner.get('issue_type') != 'DATA_GAP' else None)
         phases['unexplained_reason'] = 'missing_boundary' if any(phases[key] is None for key in required) else None
         return phases
 
@@ -567,7 +596,7 @@ class CornerAnalysis:
         counts: dict[str, dict[str, Any]] = {}
         compared_laps = 0
         for lap in self.valid_laps:
-            if lap.lap_number == fastest.lap_number:
+            if lap_key(lap) == lap_key(fastest):
                 continue
             compared_laps += 1
             analyzed = self._corner_analysis(self._lap_grid(lap), reference_grid, definitions, _details=False)
@@ -582,12 +611,14 @@ class CornerAnalysis:
                         "apex_pct": corner["apex_pct"],
                         "occurrences": 0,
                         "laps": [],
+                        "segments": [],
                         "losses_s": [],
                         "evidence": [],
                     },
                 )
                 entry["occurrences"] += 1
                 entry["laps"].append(lap.lap_number)
+                entry['segments'].append(list(lap_key(lap)))
                 entry["losses_s"].append(float(corner.get("delta_s") or 0.0))
                 entry["evidence"].extend(corner.get("evidence", []))
 

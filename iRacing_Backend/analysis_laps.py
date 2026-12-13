@@ -18,7 +18,7 @@ from corner_events import raw_lap
 from slip_inputs import iracing_native
 from slip_angle import project_observed
 from slip_auxiliary import VERSION as AUXILIARY_VERSION, native_auxiliary
-from analysis_lap_identity import lap_key,grid_lap,clean_windows_for
+from analysis_lap_identity import lap_key,grid_lap,clean_windows_for,profile_key,resolve_lap
 
 
 # Only these native channels feed corner events and handling comparisons.
@@ -275,8 +275,10 @@ class LapAnalysis:
 
         profiles: dict[int, dict[str, Any]] = {}
         for lap in self.valid_laps:
-            profiles[lap.lap_number] = {
+            profiles[lap_key(lap)] = {
                 "lap_number": lap.lap_number,
+                "sample_range": [lap.start_idx, lap.end_idx],
+                "peer_segments": [],
                 "lap_time_s": round_or_none(lap.lap_time_s, 4),
                 "peer_laps": [],
                 "support_count": 0,
@@ -287,8 +289,8 @@ class LapAnalysis:
                 "reproducible": False,
             }
 
-        trace_rms_values: dict[int, list[float]] = {lap.lap_number: [] for lap in self.valid_laps}
-        time_deltas: dict[int, list[float]] = {lap.lap_number: [] for lap in self.valid_laps}
+        trace_rms_values: dict[int, list[float]] = {lap_key(lap): [] for lap in self.valid_laps}
+        time_deltas: dict[int, list[float]] = {lap_key(lap): [] for lap in self.valid_laps}
 
         for left_idx, left in enumerate(self.valid_laps):
             left_time = float(left.lap_time_s or 0.0)
@@ -296,13 +298,13 @@ class LapAnalysis:
             for right in self.valid_laps[left_idx + 1 :]:
                 right_time = float(right.lap_time_s or 0.0)
                 time_delta_s = abs(left_time - right_time)
-                time_deltas[left.lap_number].append(time_delta_s)
-                time_deltas[right.lap_number].append(time_delta_s)
+                time_deltas[lap_key(left)].append(time_delta_s)
+                time_deltas[lap_key(right)].append(time_delta_s)
                 if time_delta_s > pace_tolerance_s:
                     continue
 
-                profiles[left.lap_number]["pace_peer_count"] += 1
-                profiles[right.lap_number]["pace_peer_count"] += 1
+                profiles[lap_key(left)]["pace_peer_count"] += 1
+                profiles[lap_key(right)]["pace_peer_count"] += 1
 
                 right_grid = self._lap_grid(right)
                 left_elapsed = left_grid.get("time_s")
@@ -322,28 +324,31 @@ class LapAnalysis:
                 if residual_rms_s > trace_tolerance_s:
                     continue
 
-                profiles[left.lap_number]["peer_laps"].append(right.lap_number)
-                profiles[right.lap_number]["peer_laps"].append(left.lap_number)
-                trace_rms_values[left.lap_number].append(residual_rms_s)
-                trace_rms_values[right.lap_number].append(residual_rms_s)
+                profiles[lap_key(left)]["peer_laps"].append(right.lap_number)
+                profiles[lap_key(left)]["peer_segments"].append(list(lap_key(right)))
+                profiles[lap_key(right)]["peer_laps"].append(left.lap_number)
+                profiles[lap_key(right)]["peer_segments"].append(list(lap_key(left)))
+                trace_rms_values[lap_key(left)].append(residual_rms_s)
+                trace_rms_values[lap_key(right)].append(residual_rms_s)
 
         repeatable_lap_count = 0
         for lap in self.valid_laps:
-            profile = profiles[lap.lap_number]
+            profile = profiles[lap_key(lap)]
             peers = sorted(set(int(value) for value in profile["peer_laps"]))
             profile["peer_laps"] = peers
-            profile["support_count"] = len(peers)
-            if time_deltas[lap.lap_number]:
-                profile["nearest_time_delta_s"] = round_or_none(min(time_deltas[lap.lap_number]), 3)
-            if trace_rms_values[lap.lap_number]:
+            support_count = len(profile["peer_segments"])
+            profile["support_count"] = support_count
+            if time_deltas[lap_key(lap)]:
+                profile["nearest_time_delta_s"] = round_or_none(min(time_deltas[lap_key(lap)]), 3)
+            if trace_rms_values[lap_key(lap)]:
                 profile["trace_rms_to_peers_s"] = round_or_none(
-                    float(np.median(trace_rms_values[lap.lap_number])), 3
+                    float(np.median(trace_rms_values[lap_key(lap)])), 3
                 )
-            if len(peers) >= 2:
+            if support_count >= 2:
                 profile["reproducibility_status"] = "STRONG"
                 profile["reproducible"] = True
                 repeatable_lap_count += 1
-            elif len(peers) == 1:
+            elif support_count == 1:
                 profile["reproducibility_status"] = "SUPPORTED"
                 profile["reproducible"] = True
                 repeatable_lap_count += 1
@@ -351,7 +356,7 @@ class LapAnalysis:
         return {
             "pace_tolerance_s": round_or_none(pace_tolerance_s, 3),
             "trace_tolerance_s": round_or_none(trace_tolerance_s, 3),
-            "profiles": [profiles[lap.lap_number] for lap in sorted(self.valid_laps, key=lambda item: item.lap_number)],
+            "profiles": [profiles[lap_key(lap)] for lap in sorted(self.valid_laps, key=lambda item: item.lap_number)],
             "repeatable_lap_count": repeatable_lap_count,
         }
 
@@ -399,14 +404,14 @@ class LapAnalysis:
         valid_times = [lap.lap_time_s for lap in self.valid_laps if lap.lap_time_s]
         best = min(valid_times) if valid_times else None
         profile_by_lap = {
-            int(item.get("lap_number")): item
+            profile_key(item): item
             for item in (lap_selection or {}).get("profiles", [])
             if item.get("lap_number") is not None
         }
         rows: list[dict[str, Any]] = []
         for lap in self.telemetry.laps:
             delta = lap.lap_time_s - best if best and lap.lap_time_s and lap.valid else None
-            profile = profile_by_lap.get(lap.lap_number, {}) if lap.valid else {}
+            profile = profile_by_lap.get(lap_key(lap), {}) if lap.valid else {}
             roles: list[str] = []
             if ((lap_selection or {}).get("target_lap") == lap.lap_number
                     and (lap_selection or {}).get('target_sample_range',[lap.start_idx,lap.end_idx])==[lap.start_idx,lap.end_idx]):
@@ -443,18 +448,19 @@ class LapAnalysis:
         self,
         requested_target: Optional[int],
         requested_reference: Optional[int],
+        target_sample_range=None,
+        reference_sample_range=None,
     ) -> tuple[Optional[LapSegment], Optional[LapSegment], dict[str, Any]]:
         if not self.valid_laps:
             windows = self._clean_context()["lap_windows"]
             eligible = [lap for lap in self.telemetry.laps if clean_windows_for(lap,self._clean_context())]
             if eligible:
-                requested=[lap for lap in eligible if lap.lap_number==requested_target]
-                target = max(requested,key=lambda lap:sum(w['distance_m'] for w in clean_windows_for(lap,self._clean_context()))) if requested else None
+                target = resolve_lap(eligible, requested_target, target_sample_range)
                 if target is None:
                     target = max(eligible, key=lambda lap: sum(window['distance_m'] for window in clean_windows_for(lap,self._clean_context())))
                 return replace(target, lap_time_s=None), None, {
                     "strategy": "CLEAN_SEGMENT_COACHING", "valid_lap_count": 0,
-                    "target_lap": target.lap_number, "target_time_s": None, "reference_lap": None,
+                    "target_lap": target.lap_number, "target_sample_range": [target.start_idx, target.end_idx], "target_time_s": None, "reference_lap": None,
                     "target_mode": "MANUAL" if requested_target == target.lap_number else "AUTO",
                     "reference_mode": "UNAVAILABLE", "target_reason": "CLEAN_SEGMENTS_ONLY",
                     "reference_reason": "NO_VALID_LAP", "profiles": [], "official_valid_lap": False,
@@ -471,18 +477,18 @@ class LapAnalysis:
                 "profiles": [],
             }
 
-        by_number = {lap.lap_number: lap for lap in self.valid_laps}
+        by_segment = {lap_key(lap): lap for lap in self.valid_laps}
         reproducibility = self._lap_reproducibility_profiles()
         profile_by_lap = {
-            int(item["lap_number"]): item for item in reproducibility.get("profiles", [])
+            profile_key(item): item for item in reproducibility.get("profiles", [])
         }
         repeatable_laps = [
             lap
             for lap in self.valid_laps
-            if profile_by_lap.get(lap.lap_number, {}).get("reproducible")
+            if profile_by_lap.get(lap_key(lap), {}).get("reproducible")
         ]
 
-        requested_target_lap = by_number.get(requested_target) if requested_target is not None else None
+        requested_target_lap = resolve_lap(self.valid_laps, requested_target, target_sample_range)
         if requested_target_lap is not None:
             target = requested_target_lap
             target_mode = "MANUAL"
@@ -496,27 +502,28 @@ class LapAnalysis:
             target_mode = "AUTO"
             target_reason = "FASTEST_VALID_FALLBACK"
 
-        requested_reference_lap = by_number.get(requested_reference) if requested_reference is not None else None
-        if requested_reference_lap is not None and requested_reference_lap.lap_number != target.lap_number:
+        requested_reference_lap = resolve_lap(self.valid_laps, requested_reference, reference_sample_range)
+        if requested_reference_lap is not None and (
+                reference_sample_range is not None or lap_key(requested_reference_lap) != lap_key(target)):
             reference = requested_reference_lap
             reference_mode = "MANUAL"
             reference_reason = "USER_SELECTED"
         else:
             reference = None
             reference_mode = "AUTO"
-            target_profile = profile_by_lap.get(target.lap_number, {})
-            direct_peer_numbers = set(int(value) for value in target_profile.get("peer_laps", []))
+            target_profile = profile_by_lap.get(lap_key(target), {})
+            direct_peer_keys = {tuple(value) for value in target_profile.get("peer_segments", [])}
             direct_peers = [
-                by_number[number]
-                for number in direct_peer_numbers
-                if number in by_number and number != target.lap_number
+                by_segment[key]
+                for key in direct_peer_keys
+                if key in by_segment and key != lap_key(target)
             ]
             if direct_peers:
                 reference = min(direct_peers, key=lambda lap: (lap.lap_time_s or math.inf, lap.lap_number))
                 reference_reason = "FASTEST_SUPPORTING_PEER"
             else:
                 repeatable_alternatives = [
-                    lap for lap in repeatable_laps if lap.lap_number != target.lap_number
+                    lap for lap in repeatable_laps if lap_key(lap) != lap_key(target)
                 ]
                 if repeatable_alternatives:
                     reference = min(
@@ -526,7 +533,7 @@ class LapAnalysis:
                     reference_reason = "SECOND_FASTEST_REPRODUCIBLE"
                 else:
                     alternatives = [
-                        lap for lap in self.valid_laps if lap.lap_number != target.lap_number
+                        lap for lap in self.valid_laps if lap_key(lap) != lap_key(target)
                     ]
                     reference = (
                         min(alternatives, key=lambda lap: (lap.lap_time_s or math.inf, lap.lap_number))
@@ -535,8 +542,8 @@ class LapAnalysis:
                     )
                     reference_reason = "FASTEST_ALTERNATIVE_FALLBACK" if reference else "NO_ALTERNATIVE_LAP"
 
-        target_profile = profile_by_lap.get(target.lap_number, {})
-        reference_profile = profile_by_lap.get(reference.lap_number, {}) if reference else {}
+        target_profile = profile_by_lap.get(lap_key(target), {})
+        reference_profile = profile_by_lap.get(lap_key(reference), {}) if reference else {}
         selection = {
             "strategy": "FASTEST_REPRODUCIBLE",
             "valid_lap_count": len(self.valid_laps),
@@ -544,6 +551,7 @@ class LapAnalysis:
             "pace_tolerance_s": reproducibility.get("pace_tolerance_s"),
             "trace_tolerance_s": reproducibility.get("trace_tolerance_s"),
             "target_lap": target.lap_number,
+            "target_sample_range": [target.start_idx, target.end_idx],
             "target_time_s": round_or_none(target.lap_time_s, 4),
             "target_mode": target_mode,
             "target_reason": target_reason,
@@ -551,6 +559,7 @@ class LapAnalysis:
             "target_peer_laps": target_profile.get("peer_laps", []),
             "target_reproducibility_status": target_profile.get("reproducibility_status"),
             "reference_lap": reference.lap_number if reference else None,
+            "reference_sample_range": [reference.start_idx, reference.end_idx] if reference else None,
             "reference_time_s": round_or_none(reference.lap_time_s, 4) if reference else None,
             "reference_mode": reference_mode,
             "reference_reason": reference_reason,
@@ -589,6 +598,7 @@ class LapAnalysis:
         source_path = getattr(self.telemetry, "path", None)
         output: dict[str, np.ndarray[Any, Any]] = {
             "distance_pct": grid, "_lap_number": lap.lap_number,
+            "_sample_range": [lap.start_idx, lap.end_idx],
             "_game": self.telemetry.metadata.get("game") or "iracing",
             "_source_file": str(source_path.resolve()) if source_path is not None else None,
         }
@@ -675,9 +685,11 @@ class LapAnalysis:
         session_best = self._session_best_time()
         comparison: dict[str, Any] = {
             "target_lap": target.lap_number,
+            "target_sample_range": [target.start_idx, target.end_idx],
             "target_time_s": round_or_none(target.lap_time_s, 4),
             "target_time": format_lap_time(target.lap_time_s),
             "reference_lap": reference.lap_number if reference else None,
+            "reference_sample_range": [reference.start_idx, reference.end_idx] if reference else None,
             "reference_time_s": round_or_none(reference.lap_time_s, 4) if reference else None,
             "reference_time": format_lap_time(reference.lap_time_s) if reference else None,
             "total_delta_s": round_or_none(
@@ -715,16 +727,16 @@ class LapAnalysis:
         a stretch with a hole in the recording is not used."""
         empty = {"rolling_best_time_s": None, "rolling_best_time": None, "rolling_best_start_pct": None,
                  "rolling_best_laps": None, "rolling_best_gain_s": None}
-        laps = sorted(self.valid_laps, key=lambda lap: lap.lap_number)
+        laps = sorted(self.valid_laps, key=lambda lap: (lap.start_idx, lap.end_idx))
         if len(laps) < 2:
             return empty
-        grids = {lap.lap_number: self._lap_grid(lap) for lap in laps}
+        grids = {lap_key(lap): self._lap_grid(lap) for lap in laps}
         best_time = float(min(lap.lap_time_s for lap in laps))
         found: Optional[tuple[float, float, int, int]] = None
         for first, second in zip(laps, laps[1:]):
             if second.lap_number != first.lap_number + 1:
                 continue
-            ga, gb = grids[first.lap_number], grids[second.lap_number]
+            ga, gb = grids[lap_key(first)], grids[lap_key(second)]
             ta, tb = ga["time_s"].astype(float).copy(), gb["time_s"].astype(float).copy()
             ca = np.asarray(ga.get("_coverage", np.isfinite(ta)), dtype=bool).copy()
             cb = np.asarray(gb.get("_coverage", np.isfinite(tb)), dtype=bool).copy()

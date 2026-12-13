@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from garage61_auth import TOKEN_MISSING_MESSAGE, PERMISSION_MESSAGE, authentication_error
+from reference_conditions import observed_weather, WEATHER_SEMANTIC_VERSION
 
 API_BASE = os.getenv("GARAGE61_API_BASE", "https://garage61.net/api/v1").rstrip("/")
 USER_AGENT = "iRacing-Setup-Tuner/2.8.0 Garage61-API"
@@ -446,7 +447,10 @@ def api_lap_metadata(lap: dict[str, Any]) -> dict[str, Any]:
         "relative_humidity_pct": norm_pct(lap.get("relativeHumidity")),
         "fog_level_pct": norm_pct(lap.get("fogLevel")),
         "precipitation_pct": norm_pct(lap.get("precipitation")),
-        "weather_declared_wet": (maybe_float(lap.get("trackWetness")) or 0.0) > 0.0 or (norm_pct(lap.get("precipitation")) or 0.0) > 0.1,
+        "weather_declared_wet": observed_weather({'track_wetness_pct': maybe_float(lap.get('trackWetness')),
+                                                  'precipitation_pct': norm_pct(lap.get('precipitation'))}),
+        "weather_semantic_version": WEATHER_SEMANTIC_VERSION,
+        "weather_observation_source": 'GARAGE61_API_RAW',
         "fuel_l": maybe_float(lap.get("fuelLevel")),
         "fuel_used_l": maybe_float(lap.get("fuelUsed")),
         "fuel_added_l": maybe_float(lap.get("fuelAdded")),
@@ -516,9 +520,9 @@ def condition_score(meta: dict[str, Any], current: dict[str, Any]) -> tuple[floa
         available += 1
         weighted += 0.035 * wind_dir_score
         total += 0.035
-    current_wet = current.get("weather_declared_wet")
-    if current_wet is not None:
-        candidate_wet = bool(meta.get("weather_declared_wet"))
+    current_wet = observed_weather(current)
+    candidate_wet = observed_weather(meta)
+    if current_wet is not None and candidate_wet is not None:
         wet_score = 1.0 if candidate_wet == bool(current_wet) else 0.0
         available += 1
         weighted += 0.16 * wet_score

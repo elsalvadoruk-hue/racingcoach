@@ -6,7 +6,7 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/');
   Element.prototype.scrollIntoView = jest.fn();
   global.EventSource = class { close() {} };
-  global.fetch = jest.fn(async (url) => ({
+  global.fetch = jest.fn(async (url, options) => ({
     ok: true,
     json: async () => url.endsWith('/api/files') ? { files: [] }
       : url.includes('/api/driver-report?') ? { schema_version: 1, game: new URL(url).searchParams.get('game'), period_days: Number(new URL(url).searchParams.get('period_days')), state: 'EMPTY',
@@ -15,6 +15,8 @@ beforeEach(() => {
       : url.includes('/api/driver-journal?') ? { game: new URL(url).searchParams.get('game'), drives: [], candidates: [], challenge_history: [] }
       : url.includes('/api/driver-results?') ? { game: new URL(url).searchParams.get('game'), period_days: Number(new URL(url).searchParams.get('period_days')), results: [] }
       : url.includes('/api/overlay') ? { enabled: false, available: false, settings: {}, rows: [], auto_show: false, voices: {} }
+      : url.endsWith('/api/garage61/collector/preferences') && (options?.method ?? 'GET') === 'GET'
+        ? { selection_mode: 'MATCHED', effective_selection_mode: 'FASTEST', api_token_configured: false }
       : url.endsWith('/api/settings') ? { version: '1.2.0', settings: { telemetry_dirs: [] }, google: {}, garage61: {}, audio: { radio_clips: 0, spotter_clips: 0 }, telemetry_folders: [] }
       : url.includes('/api/memory/sessions') ? { sessions: [] }
       : url.endsWith('/api/status') ? { telemetry: null, ai_enabled: false }
@@ -33,6 +35,8 @@ test('the hover-help preference survives the desktop migration and remount', asy
   view.unmount();
   render(<App />);
   expect(await screen.findByRole('switch', { name: '마우스 오버 설명' })).not.toBeChecked();
+  expect(await screen.findByText(/토큰이 없어 저장된 CSV 중 가장 빠른 랩/)).toBeInTheDocument();
+  expect(screen.getByRole('radio', { name: '조건에 맞는 데이터' })).toHaveAttribute('aria-checked', 'true');
 });
 
 afterEach(() => {

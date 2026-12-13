@@ -3,6 +3,7 @@ import base64
 import os
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -64,6 +65,13 @@ class PublicAudioRecoveryTests(unittest.TestCase):
         role,old=next(iter(RECOVERIES));packs=Mock();packs.has_selection.return_value=True
         packs.is_builtin.return_value=False
         packs.has.return_value=True;packs.audio.return_value='custom-prepared-audio'
+        # The current binding remains selected even when its asset is absent;
+        # the real packs.audio refuses it rather than changing the selected voice.
+        packs.has_binding.return_value=True
+        def selected_audio(*args):
+            if not packs.has(*args): raise ValueError('선택한 음원이 없습니다.')
+            return 'custom-prepared-audio'
+        packs.audio.side_effect=selected_audio
         self.cache.custom_packs=packs
         event={'engineer':role,'speech_text':old,'spoken_text':old}
         self.assertIs(selected_race_event(event,packs),event)
@@ -83,13 +91,27 @@ class PublicAudioRecoveryTests(unittest.TestCase):
 
     def test_preparation_requires_equivalent_recording_instead_of_retrying_silent_catalogue(self):
         role,old=next(iter(RECOVERIES));new=replacement(role,old)
-        with patch('voice_coach.radio_phrases.catalog',return_value=[(role,old),(role,new)]),patch('voice_coach.fixed_catalog',return_value=[]):
+        from audio_preparation_readiness import Dependency
+        small_descriptor=lambda *args: iter([(Dependency(self.cache.path(role,new),'size',100),)])
+        with patch('voice_coach.radio_phrases.catalog',return_value=[(role,old),(role,new)]),patch('voice_coach.fixed_catalog',return_value=[]), \
+                patch('audio_preparation_readiness._strategy_sentences',return_value=[]), \
+                patch('pit_command_audio.catalog',return_value=[]), \
+                patch('audio_preparation_readiness.descriptor',side_effect=small_descriptor):
             preparation=AudioPreparation(self.cache)
+            self.addCleanup(preparation.close)
             self.assertEqual(preparation.items(),[(role,new)])
-            self.assertEqual(preparation.status()['missing'],1)
+            self.assertTrue(preparation.start_readiness())
+            def wait_for(predicate):
+                deadline=time.monotonic()+2.
+                while time.monotonic()<deadline:
+                    status=preparation.status()
+                    if predicate(status): return status
+                    time.sleep(.01)
+                self.fail('Small owned readiness plan did not converge')
+            self.assertEqual(wait_for(lambda state:state['missing']==1 and state['unchecked']==0)['missing'],1)
             self.cache.path(role,new).write_bytes(b'ID3'+b'a'*200)
-            preparation._ready=(0.,None)
-            self.assertEqual(preparation.status()['state'],'COMPLETE')
+            self.assertEqual(wait_for(lambda state:state['state']=='COMPLETE')['state'],'COMPLETE')
+            self.assertTrue(preparation.close(timeout=1.)['closed'])
         self.speech.synthesize.assert_not_called()
 
     def button_service(self):

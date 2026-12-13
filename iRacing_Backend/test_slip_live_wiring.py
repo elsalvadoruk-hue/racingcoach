@@ -175,28 +175,28 @@ class LiveIntegrationTests(unittest.TestCase):
         from driving_service import DrivingLearningService
         from test_slip_live_passes import IDENTITY,CORNERS,SETUP,sample
         import json
-        with tempfile.TemporaryDirectory() as folder:
-            service=DrivingLearningService()
-            self.addCleanup(service.close)
-            service.slip_shadow.path=Path(folder)/'shadow.json'
-            for index in range(401):
-                frame=sample(index)
-                service.observe_slip(IDENTITY,frame,'run-live',CORNERS,1000.,1_700_000_000+frame['session_time'],
-                    received_now=frame['session_time']+1000,setup=SETUP,
-                    safety={'no_question':False,'unknown_reasons':['NO_QUESTION']})
-                service.slip_queue.join()
-            value=service.slip_shadow.view(details=True)
-            self.assertEqual(value['processed_windows'],2)
-            self.assertTrue(value['passes'])
-            self.assertEqual(value['recent'][0]['kind'],'exit')
-            self.assertEqual(value['recent'][1]['kind'],'outcome')
-            self.assertTrue(all(row['source']=='IRACING_LIVE' for row in value['passes']))
-            self.assertTrue(all(row['validity']=='PROVISIONAL' for row in value['passes']))
-            self.assertIn('NO_QUESTION',value['latest']['reason_codes'])
-            saved=json.loads(service.slip_shadow.path.read_text('utf-8'))
-            self.assertFalse(saved['live_enabled'])
-            self.assertIsNone(service.slip.result)
-            self.assertEqual(service.thread.name,'driving-learning')
+        folder=self.enterContext(tempfile.TemporaryDirectory())
+        service=DrivingLearningService()
+        self.addCleanup(service.close)
+        service.slip_shadow.path=Path(folder)/'shadow.json'
+        for index in range(401):
+            frame=sample(index)
+            service.observe_slip(IDENTITY,frame,'run-live',CORNERS,1000.,1_700_000_000+frame['session_time'],
+                received_now=frame['session_time']+1000,setup=SETUP,
+                safety={'no_question':False,'unknown_reasons':['NO_QUESTION']})
+            service.slip_queue.join()
+        value=service.slip_shadow.view(details=True)
+        self.assertEqual(value['processed_windows'],2)
+        self.assertTrue(value['passes'])
+        self.assertEqual(value['recent'][0]['kind'],'exit')
+        self.assertEqual(value['recent'][1]['kind'],'outcome')
+        self.assertTrue(all(row['source']=='IRACING_LIVE' for row in value['passes']))
+        self.assertTrue(all(row['validity']=='PROVISIONAL' for row in value['passes']))
+        self.assertIn('NO_QUESTION',value['latest']['reason_codes'])
+        saved=json.loads(service.slip_shadow.path.read_text('utf-8'))
+        self.assertFalse(saved['live_enabled'])
+        self.assertIsNone(service.slip.result)
+        self.assertEqual(service.thread.name,'driving-learning')
 
     def test_live_ingestion_observes_safety_and_publishes_capability_without_source_commands(self):
         from live_telemetry import LiveTelemetry

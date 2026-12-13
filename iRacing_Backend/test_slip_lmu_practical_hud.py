@@ -162,6 +162,7 @@ class LmuPracticalHudTests(unittest.TestCase):
             self.assertIn('차체 슬립각 추정', text)
             self.assertNotIn('뒤 슬립 추정', text)
         finally:
+            hud.fonts.clear()
             hud.root.destroy()
 
 

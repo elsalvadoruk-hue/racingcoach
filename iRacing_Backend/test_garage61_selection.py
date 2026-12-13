@@ -20,7 +20,8 @@ class SelectionTests(unittest.TestCase):
         self.enterContext(patch.object(app_settings, 'data_dir', return_value=self.root))
         self.enterContext(patch.object(api.garage61_collector, 'active_job', return_value=None))
         self.enterContext(patch.object(api.garage61_collector, 'api_token_configured', return_value=True))
-        self.client = self.enterContext(TestClient(api.app))
+        self.client = TestClient(api.app)
+        self.addCleanup(self.client.close)
 
     def test_default_persistence_and_unrelated_settings_survive_both_settings_forms(self):
         url = '/api/garage61/collector/preferences'

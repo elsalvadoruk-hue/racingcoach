@@ -102,6 +102,16 @@ class ImageLayer:
 class PreviewHud(OverlayRendering):
     """Actual Tk text metrics and canvas operations; no native window is shown."""
     def __init__(self, packet, appearance, pixel_ratio):
+        self.root = None
+        try:
+            # Existing canvas adapters reuse this constructor on OverlaySample.
+            PreviewHud.initialize(self, packet, appearance, pixel_ratio)
+        except BaseException:
+            if self.root is not None:
+                self.root.destroy()
+            raise
+
+    def initialize(self, packet, appearance, pixel_ratio):
         self.root = tk.Tk(); self.root.withdraw()
         self.scale_x = appearance['width']/100*pixel_ratio
         self.scale_y = appearance['height']/100*pixel_ratio
@@ -154,6 +164,16 @@ def canvas_svg(hud, canvas):
 
 
 def render(value):
+    if __package__:
+        from .overlay_native import NativeWindows
+    else:
+        from overlay_native import NativeWindows
+    # A withdrawn Tk root can still activate during creation or queued work.
+    with NativeWindows().block_activation():
+        return _render(value)
+
+
+def _render(value):
     packet = sample_packet(value['config'],value['session'],value['scene'],value['availability'],value['game'])
     appearance,ratio = value['appearance'],value['pixel_ratio']
     hud = PreviewHud(packet,appearance,ratio)
@@ -184,7 +204,10 @@ def render(value):
                                           duration_s=(1.5 if slip['kind'] == 'border' else 3.) if slip else 0)
         return result
     finally:
-        hud.fonts.clear();hud.root.destroy()
+        try:
+            hud.fonts.clear()
+        finally:
+            hud.root.destroy()
 
 
 if __name__ == '__main__':

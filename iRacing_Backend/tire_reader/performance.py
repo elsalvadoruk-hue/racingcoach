@@ -15,7 +15,7 @@ import threading
 import uuid
 
 from .sdk import finite
-from .snapshot import WHEELS, TireReadings
+from .snapshot import WHEELS, TireReadings, bounded
 
 MAX_RECORDS = 1800
 MAX_FILE_BYTES = 2_000_000
@@ -33,6 +33,20 @@ def pressure_only(snapshot):
     from .vehicle_dash import VEHICLES
     profile = VEHICLES.get(snapshot.car)
     return profile is not None and not profile['temperature']
+
+
+def measured_now(s, only_pressure):
+    """Held display numbers cannot complete a current iRacing observation."""
+    wheels = [s.wheels[w] for w in WHEELS]
+    return (all(bounded(v.pressure_kpa, 40, 400) is not None for v in wheels)
+            and (only_pressure or all(v.temp_kind and v.temp_kind == wheels[0].temp_kind
+                 and bounded(v.temp_c, -50, 250) is not None for v in wheels)))
+
+
+def states_allow(s, wheels=WHEELS):
+    """A channel may be colorless; a partial or conflicting reading cannot confirm it."""
+    return all({getattr(s.wheels[w], field) for w in wheels} in ({None}, {'ok'})
+               for field in ('pressure_state', 'temp_state'))
 
 
 def _hash(value):
@@ -435,12 +449,18 @@ class TirePerformance:
         temps = [self.readings.value(w,'temperature',s.observed_at,FRESH_S) for w in WHEELS]
         pressures = [self.readings.value(w,'pressure',s.observed_at,FRESH_S) for w in WHEELS]
         only_pressure = self.mode == 'pressure_only'
-        if any(v is None for v in (pressures if only_pressure else temps+pressures)):
+        if (s.game == 'iracing' and not measured_now(s, only_pressure)
+                or any(v is None for v in (pressures if only_pressure else temps+pressures))):
             self._invalidate('measurement_gap')
             return
         joint, nearby, _ = self._supported(rows,temps,pressures,range(4),only_pressure)
         front,_,_ = self._supported(rows,temps,pressures,(0,1),only_pressure)
         rear,_,_ = self._supported(rows,temps,pressures,(2,3),only_pressure)
+        if s.game == 'iracing':
+            # A cold rear axle can still leave a verified front axle ready.
+            front = front and states_allow(s, WHEELS[:2])
+            rear = rear and states_allow(s, WHEELS[2:])
+            joint = joint and states_allow(s)
         # No green while there is no current safe telemetry, even if the tire
         # numbers themselves are still fresh after a spin or a gap.
         fresh = self.input_ok and self.previous and 0 <= s.t-self.previous['session_time'] <= 1 and s.t>=self.cool_until
@@ -471,6 +491,7 @@ def display_learning(view, snapshot, now):
     """Child-side expiry is independent of new OCR frames or parent messages."""
     if (not isinstance(view,dict) or not isinstance(snapshot,dict)
             or finite(view.get('updated_at')) is None or not 0 <= now-view['updated_at'] < FRESH_S
+            or snapshot.get('game') == 'iracing' and view['updated_at'] != snapshot.get('observed_at')
             or any(view.get(k)!=snapshot.get(k) for k in ('game','car','session_key','epoch'))
             or snapshot.get('active') is not True or snapshot.get('on_pit_road') is not False):
         return {'status':'learning','front':False,'rear':False}

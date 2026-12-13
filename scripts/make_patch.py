@@ -17,9 +17,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,11 +88,218 @@ def digest(path: Path) -> str:
     return sha.hexdigest()
 
 
+def archive_digest(archive: zipfile.ZipFile, name: str) -> str:
+    sha = hashlib.sha256()
+    with archive.open(name) as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            sha.update(block)
+    return sha.hexdigest()
+
+
 def listing(folder: Path) -> dict[str, str]:
     """Every file of a shared copy with its hash, by its path with forward slashes."""
     from make_share_copy import tree_files
     return {path.relative_to(folder).as_posix(): digest(path)
             for path in sorted(tree_files(folder))}
+
+
+def identity(path: Path) -> tuple:
+    value = path.stat()
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
+def source_state(folder: Path) -> dict:
+    """Bind path identity and content, including large files omitted from the ZIP."""
+    from make_share_copy import tree_files
+    from app_update import canonical_path
+    state, aliases = {}, set()
+    for path in sorted(tree_files(folder)):
+        canonical = canonical_path(path.relative_to(folder).as_posix())
+        if canonical in aliases:
+            raise ValueError('스냅샷에 중복 경로 별칭이 있습니다.')
+        aliases.add(canonical)
+        before = identity(path)
+        sha = digest(path)
+        if before != identity(path):
+            raise ValueError('스냅샷 확인 중 원본이 변경되었습니다.')
+        state[path.relative_to(folder).as_posix()] = (before, sha)
+    return state
+
+
+def capture_snapshot(folder: Path, target: Path) -> dict:
+    """Capture every input once, then verify the held copy and original identities."""
+    state = source_state(folder)
+    for name, (before, sha) in state.items():
+        source, destination = folder / name, target / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with source.open('rb') as reader, destination.open('xb') as writer:
+            held = os.fstat(reader.fileno())
+            # Windows stat() reports creation time as ctime on older Python,
+            # while fstat() can report last-write time. Compare shared identity
+            # fields here and retain full path metadata for the later recheck.
+            if (held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns) != before[:4]:
+                raise ValueError('캡처 전에 원본이 교체되었습니다.')
+            shutil.copyfileobj(reader, writer, 1 << 20)
+        if digest(destination) != sha or identity(source) != before:
+            raise ValueError('캡처 중 원본이 변경되었습니다.')
+        shutil.copystat(source, destination)
+    if source_state(folder) != state:
+        raise ValueError('캡처 중 원본 목록이 변경되었습니다.')
+    return state
+
+
+def _publication_state(path: Path, recovery: bool = False):
+    """A pre-held namespace/identity description, also usable after stat failure."""
+    def info(p):
+        if not recovery:
+            return identity(p)
+        value = os.lstat(p)
+        if stat.S_ISLNK(value.st_mode) or getattr(value, 'st_reparse_tag', 0):
+            raise ValueError('Publication recovery refuses a path alias.')
+        return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+    value = os.lstat(path)
+    if stat.S_ISLNK(value.st_mode) or getattr(value, 'st_reparse_tag', 0):
+        raise ValueError('Publication refuses a path alias.')
+    if stat.S_ISDIR(value.st_mode):
+        return {str(p.relative_to(path)): info(p) for p in (path, *path.rglob('*'))}
+    if not stat.S_ISREG(value.st_mode):
+        raise ValueError('Publication requires ordinary files or directories.')
+    return info(path)
+
+
+def publish_outputs(outputs: list[tuple[Path, Path]], immutable: set[Path] | None = None, verify=None, post_verify=None, expected_states=None) -> list[dict]:
+    """Publish already verified outputs; roll back each owned write on failure.
+
+    Immutable records use an exclusive hard link, never a check-then-overwrite.
+    Register staged identity and backup recovery before each mutation. Primary
+    failures are re-raised with publication_recovery_debt (and exception notes),
+    after every independent safe restoration has been attempted. Unprovable or
+    foreign targets are left in place with their prior backup retained. A committed
+    success returns any old-backup cleanup debt; it is never reclassified as failure.
+    """
+    immutable = immutable or set()
+    entries = []
+    try:
+        if verify is not None:
+            verify()
+        for staged, target in outputs:
+            captured = _publication_state(staged)
+            if expected_states is not None and captured != expected_states[staged]:
+                raise ValueError('Staged publication identity differs from its reviewed pins.')
+            entry = {'target': target, 'expected': captured,
+                     'backup': None, 'prior': None, 'quarantine': None, 'attempted': False, 'published': False}
+            entries.append(entry)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target in immutable:
+                os.link(staged, target)
+            else:
+                if target.exists():
+                    entry['prior'] = _publication_state(target)
+                    handle, name = tempfile.mkstemp(prefix='.publish-prior-', dir=target.parent)
+                    os.close(handle)
+                    backup = Path(name)
+                    backup.unlink()
+                    entry['backup'] = backup
+                    os.replace(target, backup)
+                entry['attempted'] = True
+                os.replace(staged, target)
+            entry['published'] = True
+            # A failure here is safe: all recovery data already exists.
+            if _publication_state(target) != entry['expected']:
+                raise RuntimeError('Published target identity changed.')
+        if post_verify is not None:
+            post_verify()  # before commit and before any prior backup cleanup
+    except BaseException as primary:
+        debt = []
+        for entry in reversed(entries):
+            target, backup = entry['target'], entry['backup']
+            try:
+                try:
+                    current = _publication_state(target, recovery=True)
+                except FileNotFoundError:
+                    current = None
+                if current == entry['expected'] and (entry['published'] or entry['attempted'] or target in immutable):
+                    # Retire into a private transaction name before deletion. A
+                    # foreign replacement of the public name is never unlinked.
+                    handle, name = tempfile.mkstemp(prefix='.publish-rollback-', dir=target.parent)
+                    os.close(handle)
+                    quarantine = Path(name)
+                    quarantine.unlink()
+                    entry['quarantine'] = quarantine
+                    os.rename(target, quarantine)
+                    if _publication_state(quarantine, recovery=True) != entry['expected']:
+                        raise RuntimeError('Target changed at rollback retirement; preserving it.')
+                    if isinstance(current, dict):
+                        shutil.rmtree(quarantine)
+                    else:
+                        quarantine.unlink()
+                    entry['quarantine'] = None
+                    current = None
+                elif current == entry['prior'] and (backup is None or not backup.exists()):
+                    continue  # the prior target was never moved
+                elif current is not None and (entry['published'] or backup is not None):
+                    debt.append({'target': str(target), 'backup': str(backup) if backup else None,
+                                 'operation': 'restore', 'reason': 'foreign_or_changed_target'})
+                    continue
+                if backup is not None and backup.exists():
+                    if _publication_state(backup, recovery=True) != entry['prior']:
+                        raise RuntimeError('Prior backup identity changed; retaining it for recovery.')
+                    # Windows rename refuses an existing destination atomically;
+                    # never replace a foreign file introduced during restoration.
+                    if current is None:
+                        os.rename(backup, target)
+            except BaseException as secondary:
+                quarantine = entry['quarantine']
+                if quarantine is not None:
+                    try:
+                        os.rename(quarantine, target)  # Windows no-replace
+                        entry['quarantine'] = None
+                    except FileNotFoundError:
+                        entry['quarantine'] = None
+                    except BaseException as restore_error:
+                        if hasattr(secondary, 'add_note'):
+                            secondary.add_note('Retired output retained: ' + str(quarantine) + ': ' + str(restore_error))
+                debt.append({'target': str(target), 'backup': str(backup) if backup else None,
+                             'quarantine': str(entry['quarantine']) if entry['quarantine'] else None,
+                             'operation': 'rollback', 'reason': type(secondary).__name__ + ': ' + str(secondary)})
+        primary.publication_recovery_debt = debt
+        if debt and hasattr(primary, 'add_note'):
+            primary.add_note('Publication recovery debt: ' + json.dumps(debt, ensure_ascii=True))
+        raise
+    debt = []
+    for entry in entries:
+        backup = entry['backup']
+        if backup is None:
+            continue
+        try:
+            if _publication_state(backup, recovery=True) != entry['prior']:
+                raise RuntimeError('Prior backup identity changed.')
+            if backup.is_dir():
+                shutil.rmtree(backup)
+            else:
+                backup.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            debt.append({'target': str(entry['target']), 'backup': str(backup),
+                         'operation': 'committed_backup_cleanup', 'reason': type(error).__name__ + ': ' + str(error)})
+    return debt
+
+
+def report_publication_debt(debt: list[dict]) -> None:
+    for item in debt:
+        print('출력 복구·백업 정리 확인 필요: ' + json.dumps(item, ensure_ascii=False))
+
+
+def stage_record(folder: Path, directory: Path) -> tuple[Path, Path] | None:
+    version = version_of(folder)
+    target = RELEASES / f'{version}.json'
+    value = {'version': version, 'files': listing(folder)}
+    if target.exists():
+        if json.loads(target.read_text(encoding='utf-8')) != value:
+            raise ValueError('기존 버전 기록과 스냅샷이 다릅니다.')
+        return None
+    staged = directory / 'release-record.json'
+    staged.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+    return staged, target
 
 
 def version_of(folder: Path) -> str:
@@ -100,6 +311,8 @@ def version_of(folder: Path) -> str:
     found = re.search(r'^APP_VERSION = "([^"]+)"', text, re.MULTILINE)
     if not found:
         raise ValueError("APP_VERSION을 찾을 수 없습니다: " + str(source))
+    if not re.fullmatch(r'\d+\.\d+\.\d+', found[1]):
+        raise ValueError('APP_VERSION 형식이 잘못되었습니다.')
     return found[1]
 
 
@@ -109,16 +322,21 @@ def record(folder: Path, overwrite: bool = False) -> Path | None:
     if target.exists() and not overwrite:
         return None
     RELEASES.mkdir(exist_ok=True)
-    target.write_text(json.dumps({"version": version_of(folder), "files": listing(folder)}, ensure_ascii=False), encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix='.record-', dir=RELEASES) as temporary:
+        staged = Path(temporary) / 'record.json'
+        staged.write_text(json.dumps({"version": version_of(folder), "files": listing(folder)}, ensure_ascii=False), encoding="utf-8")
+        report_publication_debt(publish_outputs([(staged, target)], set() if overwrite else {target}))
     return target
 
 
 def choose(old: dict[str, str], new: dict[str, str]) -> list[str]:
     """Paths of the new copy that belong in the patch."""
     chosen = []
+    from app_update import canonical_path, _kept
     for path, value in new.items():
-        large = path.startswith(LARGE)
-        if path.startswith(NEVER) and not large:
+        canonical = canonical_path(path)
+        large = canonical.startswith(LARGE)
+        if _kept(path) and not canonical.startswith(LARGE[:2]):
             continue                                  # the receiver's own data: never replaced
         if large and old.get(path) == value:
             continue                                  # they have it already
@@ -134,6 +352,9 @@ def main() -> int:
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if not re.fullmatch(r'\d+\.\d+\.\d+', args.old):
+        print('이전 버전 형식이 잘못되었습니다.')
+        return 1
     baseline = RELEASES / f"{args.old}.json"
     if not baseline.is_file():
         print(f"{args.old} 버전의 기록이 없습니다: {baseline}")
@@ -153,25 +374,60 @@ def main() -> int:
         return 1
     try:
         old = json.loads(baseline.read_text(encoding="utf-8"))["files"]
-        new = listing(folder)
-        release = release_notes(folder, new_version)
-    except (OSError, RuntimeError, ValueError) as error:
+        # Reject linked inputs before creating even an empty output directory.
+        if not out.parent.exists():
+            from make_share_copy import tree_files
+            tree_files(folder)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.patch-', dir=out.parent) as temporary:
+            stage = Path(temporary)
+            snapshot = stage / 'source'
+            state = capture_snapshot(folder, snapshot)
+            new = {name: item[1] for name, item in state.items()}
+            if version_of(snapshot) != new_version:
+                raise ValueError('캡처 중 버전이 변경되었습니다.')
+            release = release_notes(snapshot, new_version)
+            chosen = choose(old, new)
+            from app_update import canonical_path
+            clips = sum(1 for path in chosen if canonical_path(path).startswith(LARGE[:2]))
+            requirements = any(path.startswith("iRacing_Backend/requirements") and old.get(path) != new[path] for path in chosen)
+            install = "\n   이번 업데이트는 필요한 패키지가 바뀌었습니다. 켜기 전에 설치.bat을 한 번 더 실행하세요.\n" if requirements else ""
+            note = NOTE.format(old=args.old, new=new_version, clips=clips, install=install, notes=release)
+            staged_note, staged_zip = stage / 'note.txt', stage / 'patch.zip'
+            staged_note.write_bytes(('\ufeff' + note).encode('utf-8'))
+            with zipfile.ZipFile(staged_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                archive.writestr("업데이트 안내.txt", "\ufeff" + note)
+                for path in chosen:
+                    source = snapshot / path
+                    archive.write(source, path, zipfile.ZIP_STORED if source.suffix.lower() in STORED else zipfile.ZIP_DEFLATED)
+            with zipfile.ZipFile(staged_zip) as archive:
+                if set(archive.namelist()) != set(chosen) | {'업데이트 안내.txt'}:
+                    raise ValueError('압축 파일 목록과 스냅샷이 다릅니다.')
+                if archive.read('업데이트 안내.txt') != ('\ufeff' + note).encode('utf-8'):
+                    raise ValueError('압축 파일의 안내문이 다릅니다.')
+                for path in chosen:
+                    if archive_digest(archive, path) != new[path]:
+                        raise ValueError('압축 파일과 스냅샷이 다릅니다.')
+            archive_sha = digest(staged_zip)
+            record_output = stage_record(snapshot, stage)
+            outputs = [(staged_zip, out), (staged_note, out.with_name(f"패치 방법 {args.old}-to-{new_version}.txt"))]
+            if record_output:
+                outputs.append(record_output)
+            def verify_publication():
+                if source_state(folder) != state or listing(snapshot) != new:
+                    raise ValueError('게시 전에 원본 또는 스냅샷이 변경되었습니다.')
+                if staged_note.read_bytes() != ('\ufeff' + note).encode('utf-8'):
+                    raise ValueError('게시 전에 안내문이 변경되었습니다.')
+                if digest(staged_zip) != archive_sha:
+                    raise ValueError('게시 전에 압축 파일이 변경되었습니다.')
+                target_record = record_output[0] if record_output else RELEASES / f'{new_version}.json'
+                if json.loads(target_record.read_text(encoding='utf-8')) != {'version': new_version, 'files': new}:
+                    raise ValueError('게시 전에 버전 기록이 변경되었습니다.')
+            report_publication_debt(publish_outputs(outputs, {record_output[1]} if record_output else set(), verify_publication))
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as error:
         print(f"패치를 만들 수 없습니다: {error}")
+        report_publication_debt(getattr(error, 'publication_recovery_debt', []))
         return 1
-    chosen = choose(old, new)
-    clips = sum(1 for path in chosen if path.startswith(LARGE[:2]))
-    requirements = any(path.startswith("iRacing_Backend/requirements") and old.get(path) != new[path] for path in chosen)
-    install = "\n   이번 업데이트는 필요한 패키지가 바뀌었습니다. 켜기 전에 설치.bat을 한 번 더 실행하세요.\n" if requirements else ""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    note = NOTE.format(old=args.old, new=new_version, clips=clips, install=install, notes=release)
-    # The same text beside the zip, to read or post without opening it.
-    out.with_name(f"패치 방법 {args.old}-to-{new_version}.txt").write_text(note, encoding="utf-8-sig")
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        archive.writestr("업데이트 안내.txt", "\ufeff" + note)
-        for path in chosen:
-            source = folder / path
-            archive.write(source, path, zipfile.ZIP_STORED if source.suffix.lower() in STORED else zipfile.ZIP_DEFLATED)
-    record(folder)
     gone = sorted(path for path in old if path not in new and not path.startswith(NEVER))
     print(f"패치: {out}\n크기 {out.stat().st_size / 1e6:.1f} MB · 파일 {len(chosen):,}개 (새 음성 {clips:,}개)")
     print(f"data 폴더에서 들어간 것: 새 음성뿐 · 받는 사람의 기록·설정·키·코너 번호·피트 기록은 들어 있지 않습니다.")

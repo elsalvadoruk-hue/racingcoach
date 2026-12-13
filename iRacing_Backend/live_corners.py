@@ -6,7 +6,7 @@ driver's own fastest clean pass of that segment in this app run. Passes with
 a car alongside, a yellow, an incident or a sample gap are never a reference
 and never produce advice.
 """
-from collections import deque
+from collections import deque, defaultdict
 import math
 import statistics
 
@@ -76,8 +76,13 @@ class LiveCornerCoach:
         self.reset()
 
     def reset(self):
-        """Forget the lap in progress. References for this car and layout are kept."""
+        """A new run cannot reuse earlier condition or tyre observations."""
         self.revision += 1
+        self.best.clear()
+        self.references = defaultdict(lambda: deque(maxlen=24))
+        self.comparison_key = None
+        self.comparison_generation = 0
+        self.comparison_retraction = 0
         self.previous = None
         self.active = None
         self.lap = {}
@@ -93,6 +98,131 @@ class LiveCornerCoach:
         self.focus = None
         self.pause_since = None
         self.paused_lap = None
+
+    @staticmethod
+    def _conditions(sample):
+        values=tuple(finite(sample.get(k)) for k in ('fuel_l','track_temp_c','tire_compound','track_wetness'))
+        return values if None not in values and values[0]>=0 and values[2]>=0 and values[3]>0 else None
+
+    @property
+    def speech_revision(self):
+        # Retraction counts describe all corners; an emitted reminder belongs
+        # only to its focus's current/reference pair. Keep its immutable token
+        # while unrelated evidence changes. Clearing/replacing that focus or
+        # changing the global geometry/run/condition generation revokes it.
+        focus = self.focus
+        owner = ((focus['id'], tuple((p['run_id'], p['lap'], p['id'], p['entry_at'], p['exit_at'])
+                                    for p in focus.get('source_passes', ()))) if focus else None)
+        return (self.revision, self.comparison_generation, owner)
+
+    def _comparison_scope(self, sample, identity):
+        conditions=self._conditions(sample)
+        stint=finite(sample.get('tire_set_id'))
+        if (not sample.get('run_id') or stint is None or stint<0 or conditions is None
+                or sample.get('comparison_traffic_context') in (None,'UNKNOWN')
+                or not (identity.get('car_id') or identity.get('car_path'))
+                or not (identity.get('track_id') or identity.get('track_path'))
+                or identity.get('track_config') is None):
+            return None
+        mechanical=tuple(sample.get(k) for k in ('setup_fingerprint','brake_bias','tc_setting','abs_setting',
+                                                'front_arb_raw','rear_arb_raw','rear_wing'))
+        return (sample['run_id'],self.key,self.geometry.get(self.key),stint,*conditions[2:],mechanical)
+
+    @staticmethod
+    def _comparison_sample_known(sample):
+        return (finite(sample.get('incidents')) is not None and sample['incidents']>=0 and sample.get('track_surface')==3
+                and sample.get('session_state')==4 and sample.get('car_left_right')==1
+                and finite(sample.get('session_flags')) is not None and not int(sample['session_flags']) & 0xC119
+                and finite(sample.get('brake')) is not None and finite(sample.get('throttle')) is not None
+                and sample.get('lmu_lap_invalidated') is not True and sample.get('lmu_count_lap_flag') not in (0,1)
+                and sample.get('comparison_traffic_context') in ('CLEAR','REAR_ONLY'))
+
+    def _clear_comparison(self):
+        # Comparison discontinuity must not reset strict corner-control learning.
+        self.comparison_generation += 1
+        self.best.clear()
+        self.references.clear()
+        self.lap = {}
+        self.review = self.focus = self.last_pass = None
+        self.question_history.clear()
+        if self.active:
+            self.active['comparison_clean']=False
+
+    def _reference(self, row):
+        from setup_advisor import matches
+        conditions=row.get('comparison_conditions')
+        entry=finite(row.get('entry_speed_mps'))
+        if not conditions or entry is None or not self._comparison_eligible(row):
+            return None
+        candidates=[p for p in self.references.get(row['id'],())
+                    if p['lap'] != row['lap'] and p.get('comparison_key')==row.get('comparison_key')
+                    and p.get('comparison_generation')==row.get('comparison_generation')
+                    and matches(conditions,p.get('comparison_conditions') or ())
+                    and finite(p.get('entry_speed_mps')) is not None
+                    and abs(entry-p['entry_speed_mps'])*3.6<=3.]
+        return min(candidates,key=lambda p:p['duration_s']) if candidates else None
+
+    @staticmethod
+    def _comparison_eligible(row):
+        return (row.get('comparison_clean') is True and row.get('comparison_key') is not None
+                and row.get('comparison_traffic_context') in ('CLEAR','REAR_ONLY'))
+
+    @staticmethod
+    def _compare(current, reference, length):
+        item=compare(current,reference,length)
+        # Matched fuel/temperature/entry and a tyre stint do not establish equal
+        # wear or a causal benefit from a different driver input.
+        item['cause']='time'
+        item['comparison_eligible']=True
+        item['comparison_traffic_context']=current['comparison_traffic_context']
+        item['source_passes'] = [LiveCornerCoach._source(p) for p in (current, reference)]
+        # Proximity is observed, driving intent and a setting effect are not.
+        if 'REAR_ONLY' in (current['comparison_traffic_context'],reference['comparison_traffic_context']):
+            item.update(cause='time',findings=[], findings_withheld='rear_only')
+        return item
+
+    @staticmethod
+    def _source(p):
+        """Bounded source identity in session-time seconds, including both pair members."""
+        return dict(run_id=p.get('run_id'), lap=p['lap'], id=p['id'],
+                    entry_at=p.get('entry_at', p['exit_at']-p['duration_s']), exit_at=p['exit_at'])
+
+    def _retract(self, affected):
+        """Withdraw exactly the observations and derived views using an invalid source."""
+        retracted = False
+        for key, p in tuple(self.lap.items()):
+            if affected(self._source(p)):
+                del self.lap[key]
+                retracted = True
+        for key, rows in self.references.items():
+            retained = [p for p in rows if not affected(self._source(p))]
+            retracted |= len(retained) != len(rows)
+            self.references[key] = deque(retained, maxlen=24)
+        if self.last_measurement and affected(self._source(self.last_measurement)):
+            self.last_measurement = None
+            retracted = True
+        if self.last_observation and affected(self._source(self.last_observation)):
+            retracted |= not self.last_observation.get('retracted', False)
+            # Preserve object identity: CornerControls may already be collecting
+            # the next active pass and must not mistake this for a new completion.
+            self.last_observation.update(clean=False, comparison_clean=False, retracted=True)
+        def depends(item):
+            return item and any(affected(p) for p in item.get('source_passes', ()))
+        if depends(self.last_pass):
+            self.last_pass = None
+            retracted = True
+        if depends(self.focus):
+            self.focus = None
+            retracted = True
+        if self.review and any(affected(p) for p in self.review.get('source_passes', ())):
+            self.review = None
+            retracted = True
+        if retracted:
+            self.comparison_retraction += 1
+            self.best[self.key] = {key:min(rows,key=lambda p:p['duration_s'])
+                                   for key,rows in self.references.items() if rows}
+            self.question_history.clear()
+        return retracted
 
     def _definitions(self, identity, now):
         key = (identity.get('game') or 'iracing', identity.get('car_id') or identity.get('car_path'), identity.get('track_id') or identity.get('track_path'),
@@ -118,6 +248,12 @@ class LiveCornerCoach:
 
     def ingest(self, sample, identity, now, track_length_m=None):
         definitions = self._definitions(identity, now)
+        if self.previous and sample.get('run_id') != self.previous.get('run_id'):
+            self.reset()
+        comparison_key=self._comparison_scope(sample,identity)
+        if comparison_key != self.comparison_key:
+            self.comparison_key=comparison_key
+            self._clear_comparison()
         pct, at, speed = (finite(sample.get(k)) for k in ('distance_pct', 'session_time', 'speed_mps'))
         lap = sample.get('lap_number')
         valid = (definitions and pct is not None and 0 <= pct < 1 and at is not None and speed is not None
@@ -127,6 +263,8 @@ class LiveCornerCoach:
         if valid and self.paused_lap is not None and lap != self.paused_lap:
             self.paused_lap = None
         if not valid or previous is None:
+            if not valid and (self.references or self.lap or self.focus):
+                self._clear_comparison()
             self.pause_since = at if valid and 0 <= speed < PAUSE_SPEED_MPS else None
             self.active, self.brake_onset = None, None
             self.last_measurement = None
@@ -135,6 +273,7 @@ class LiveCornerCoach:
         rollover = lap == previous['lap_number'] + 1 and previous['distance_pct'] > .9 and pct < .1
         step = pct - previous['distance_pct'] + (1 if rollover else 0)
         if not 0 < dt <= .5 or not 0 <= step < .05 or (lap != previous['lap_number'] and not rollover):
+            self._clear_comparison()
             self.pause_since = at if 0 <= speed < PAUSE_SPEED_MPS else None
             self.active, self.brake_onset = None, None
             self.last_measurement = None
@@ -170,16 +309,44 @@ class LiveCornerCoach:
         dirty = (sample.get('incidents') != previous.get('incidents') or int(sample.get('session_flags') or 0) & 0xC108
                  or sample.get('car_left_right') in (2, 3, 4, 5, 6) or brake is None or throttle is None)
         impact = finite(sample.get('lmu_last_impact_et'))
-        dirty = dirty or (impact is not None and previous['session_time'] < impact <= at)
+        if impact is not None and impact != previous.get('lmu_last_impact_et'):
+            self._retract(lambda p: p['run_id'] == sample.get('run_id')
+                          and p['entry_at'] <= impact <= p['exit_at'])
+        if impact is not None:
+            if self.active:
+                end_at = crossing(self.active['exit_pct'])
+                if self.active['entry_at'] <= impact <= (end_at if end_at is not None else at):
+                    if self.active['clean'] or self.active['comparison_clean']:
+                        self.comparison_retraction += 1
+                    self.active.update(clean=False, comparison_clean=False)
+            else:
+                dirty = dirty or previous['session_time'] < impact <= at
         verdict = {'invalidated': sample.get('lmu_lap_invalidated'), 'count_lap_flag': sample.get('lmu_count_lap_flag'),
                    'track_limits_steps': sample.get('lmu_track_limits_steps')}
         dirty = dirty or (verdict['invalidated'] is True and previous.get('lmu_lap_invalidated') is False)
         dirty = dirty or (verdict['count_lap_flag'] in (0, 1) and previous.get('lmu_count_lap_flag') == 2)
         context = sample.get('traffic_context', 'UNKNOWN')
+        comparison_context=sample.get('comparison_traffic_context','UNKNOWN')
+        # Keep the physical clean flag unchanged for strict consumers. The extra
+        # comparison gate rejects unknown safety/conditions rather than filling them.
+        comparison_clean=not dirty and comparison_key is not None and self._comparison_sample_known(sample)
+        if sample.get('lmu_lap_invalidated') is True or sample.get('lmu_count_lap_flag') in (0,1):
+            self._retract(lambda p: p['run_id'] == sample.get('run_id') and p['lap'] == lap)
+            # A persistent unlocated lap verdict also applies to a newly opened
+            # active pass, not just the frame on which the flag first changed.
+            dirty = True
+            comparison_clean = False
         active = self.active
         if active:
             active['min_speed_mps'] = min(active['min_speed_mps'], speed)
             active['clean'] = active['clean'] and not dirty
+            active['comparison_clean'] &= comparison_clean
+            if comparison_context not in ('CLEAR','REAR_ONLY'):
+                active['comparison_traffic_context']=comparison_context
+            elif comparison_context=='REAR_ONLY' and active['comparison_traffic_context']=='CLEAR':
+                active['comparison_traffic_context']='REAR_ONLY'
+            from setup_advisor import matches
+            active['comparison_clean'] &= matches(active.get('comparison_conditions') or (),self._conditions(sample) or ())
             if context != 'SOLO':
                 active['traffic_context'] = ('TRAFFIC_PRESENT' if context == 'TRAFFIC_PRESENT'
                                              or active['traffic_context'] == 'TRAFFIC_PRESENT' else 'UNKNOWN')
@@ -192,7 +359,7 @@ class LiveCornerCoach:
                     active['throttle_pct'] = pct
             exit_at = crossing(active['exit_pct'])
             if exit_at is not None:
-                active['duration_s'] = exit_at - active.pop('entry_at')
+                active['duration_s'] = exit_at - active['entry_at']
                 active['exit_at'] = exit_at
                 self.last_measurement = None
                 self.active = None
@@ -210,11 +377,19 @@ class LiveCornerCoach:
                 reach = 150 / track_length_m if track_length_m else .03
                 if onset is not None and not 0 <= (definition['entry_pct'] - onset) % 1 <= reach:
                     onset = None
+                entry_dirty = dirty or (impact is not None and entry_at <= impact <= at)
                 self.active = {'id': definition['id'], 'call': definition.get('call'), 'apex_pct': definition['apex_pct'], 'exit_pct': definition['exit_pct'],
                                'entry_pct': definition['entry_pct'], 'entry_at': entry_at, 'lap': int(lap),
+                               'run_id': sample.get('run_id'),
                                'min_speed_mps': min(speed, previous['speed_mps']), 'brake_pct': onset,
                                'brake_observed': onset is not None,
-                               'throttle_pct': None, 'clean': not dirty, 'traffic_context': context,
+                               'throttle_pct': None, 'clean': not entry_dirty, 'traffic_context': context,
+                               'comparison_clean': (not entry_dirty and comparison_clean and self._comparison_scope(previous,identity)==comparison_key
+                                   and self._comparison_sample_known(previous)),
+                               'comparison_traffic_context':comparison_context,
+                               'comparison_key':comparison_key, 'comparison_generation':self.comparison_generation,
+                               'comparison_conditions':self._conditions(sample),
+                               'entry_speed_mps':previous['speed_mps']+(speed-previous['speed_mps'])*(entry_at-previous['session_time'])/dt,
                                'lap_verdict': verdict}
                 break
 
@@ -222,26 +397,32 @@ class LiveCornerCoach:
         self.last_observation = dict(corner_pass)
         self.last_measurement = dict(corner_pass) if self._eligible(corner_pass) else None
         best = self.best.setdefault(self.key, {})
-        reference = best.get(corner_pass['id'])
+        reference = self._reference(corner_pass)
         self.lap[corner_pass['id']] = corner_pass
-        if not self._eligible(corner_pass):
+        if not self._comparison_eligible(corner_pass):
             self.last_pass = {'id': corner_pass['id'], 'lap': corner_pass['lap'], 'delta_s': None,
                               'traffic_context': corner_pass.get('traffic_context', 'UNKNOWN'),
                               'comparison_eligible': False, 'number': corner_number(corner_pass['id'])}
             return
-        self.last_pass = ({**compare(corner_pass, reference, track_length_m), 'lap': corner_pass['lap']} if reference
+        self.last_pass = ({**self._compare(corner_pass, reference, track_length_m), 'lap': corner_pass['lap']} if reference
                           else {'id': corner_pass['id'], 'number': corner_number(corner_pass['id']), 'call': corner_pass.get('call'),
-                                'lap': corner_pass['lap'], 'delta_s': None})
+                                'lap': corner_pass['lap'], 'delta_s': None,'comparison_eligible':True,
+                                'source_passes': [self._source(corner_pass)],
+                                'comparison_unavailable_reason':'no_matching_reference'})
 
     def _lap_finished(self, lap_number, track_length_m):
         best = self.best.setdefault(self.key, {})
         passes, self.lap = self.lap, {}
-        # Every pass is checked on its own, so a lap with a gap still compares its clean segments.
-        passes = {key: p for key, p in passes.items() if self._eligible(p)}
-        compared = [compare(p, best[p['id']], track_length_m) for p in passes.values() if p['id'] in best]
+        # Each retained pass belongs to the current uninterrupted comparison scope.
+        passes = {key: p for key, p in passes.items() if self._comparison_eligible(p)}
+        references={key:self._reference(p) for key,p in passes.items()}
+        compared = [self._compare(p,references[key],track_length_m) for key,p in passes.items() if references[key]]
         self.question_history.append({'lap': lap_number,
                                       'corners': [{'id': c['id'], 'delta_s': c['delta_s']} for c in compared]})
         for corner_pass in passes.values():
+            rows=self.references[corner_pass['id']]
+            if not any(p['lap']==corner_pass['lap'] for p in rows):
+                rows.append(corner_pass)
             if corner_pass['id'] not in best or corner_pass['duration_s'] < best[corner_pass['id']]['duration_s']:
                 best[corner_pass['id']] = corner_pass
         self.focus = None
@@ -250,6 +431,7 @@ class LiveCornerCoach:
         losses = sorted((c for c in compared if c['delta_s'] >= MIN_LOSS_S), key=lambda c: -c['delta_s'])
         gains = sorted((c for c in compared if c['delta_s'] < 0), key=lambda c: c['delta_s'])
         self.review = {'lap': lap_number, 'compared': len(compared), 'losses': losses[:3], 'loss_count': len(losses),
+                       'source_passes': [p for c in compared for p in c['source_passes']],
                        'best_gain': gains[0] if gains else None,
                        'total_loss_s': round(sum(c['delta_s'] for c in losses), 2)}
         if losses:
@@ -264,9 +446,10 @@ class LiveCornerCoach:
                         recurring.append((statistics.median(deltas),item))
             worst = max(recurring,key=lambda pair:pair[0])[1] if recurring else losses[0]
             source = passes[worst['id']]
-            reference = best[worst['id']]
+            reference = references[worst['id']]
             until = reference.get('brake_pct') if reference.get('brake_pct') is not None else source['entry_pct']
             self.focus = {'id': worst['id'], 'number': worst['number'], 'call': worst.get('call'), 'cause': worst['cause'], 'until_pct': until, 'loss_s': worst['delta_s'],
+                          'source_passes': worst['source_passes'],
                           'text': ('최근 3랩 연속 손실이 관측된 구간입니다. ' if recurring else '') + f'{lap_number}랩 ' + describe(worst),
                           'recurring_laps': 3 if recurring else 1, 'announced': False}
 
@@ -299,7 +482,7 @@ class LiveCornerCoach:
         return {'available': bool(definitions),
                 'reason': None if definitions else '이 차량·트랙의 구간 정의가 없습니다. 주행 파일을 한 번 분석하면 다음 주행부터 구간별로 비교합니다.',
                 'corner_count': len(definitions), 'reference_corners': len(best),
-                'reference_basis': '이번 실행 중 깨끗하게 통과한 구간 최고 기록',
+                'reference_basis': '같은 실행·레이아웃·타이어 스틴트·컴파운드·노면에서 연료·온도·진입 속도가 비교 가능한 통과',
                 'comparison_skipped_reason': ('이번 랩은 트랙 위 저속 정차가 관측돼 코너 비교와 개선 안내에서 제외합니다. 다음 랩부터 다시 비교합니다.'
                                               if self.paused_lap is not None else None),
                 'last_lap': self.review, 'last_corner': self.last_pass,
@@ -344,8 +527,10 @@ def corner_answer(view):
     if last.get('comparison_eligible') is False:
         return '방금 구간은 교통 또는 관측 조건이 달라 단독 주행 기준과 비교하지 않았습니다.'
     if last.get('delta_s') is None:
-        return f"방금 {last.get('call') or str(last['number']) + '번 구간'}은 처음 기록한 통과라 비교할 구간 최고가 아직 없습니다."
+        return f"방금 {last.get('call') or str(last['number']) + '번 구간'}은 같은 조건으로 비교할 통과 기록이 아직 없습니다."
     text = '방금 ' + describe(last)
-    if last['delta_s'] > 0 and not last['findings']:
+    if last.get('findings_withheld'):
+        text += ' 뒤차가 관측된 통과가 포함돼 제동·속도·가속의 세부 해석은 보류했습니다.'
+    elif last['delta_s'] > 0 and not last['findings']:
         text += ' 제동 시작·최저속도·가속 시작 위치는 구간 최고와 큰 차이가 없었습니다.'
     return text

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useVoiceMutationLane, VOICE_CONFIRMATION_UNKNOWN, VOICE_MUTATION_BUSY } from './voiceMutationLane';
 
 function uploadFile(url, file, onProgress) {
   return new Promise((resolve, reject) => {
@@ -20,16 +21,17 @@ function uploadFile(url, file, onProgress) {
 }
 
 export default function useVoicePackInstall(apiBase, reload, post) {
+  const [lane, mutation] = useVoiceMutationLane(apiBase);
   const [operation, setOperation] = useState(null), [revision, refresh] = useState(0);
   const current = useRef(apiBase); current.current = apiBase;
   const pending = useRef(null), latest = useRef(null), completed = useRef(null);
   const mounted = useRef(true);
   const previousApi = useRef(apiBase);
   const update = useCallback(value => {
-    if (mounted.current) setOperation(previous => {
-      const next = typeof value === 'function' ? value(previous) : value;
-      latest.current = next; return next;
-    });
+    if (!mounted.current) return;
+    // Lock decisions follow the operation, not React's later state updater.
+    const next = typeof value === 'function' ? value(latest.current) : value;
+    latest.current = next; setOperation(next);
   }, []);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
@@ -83,7 +85,8 @@ export default function useVoicePackInstall(apiBase, reload, post) {
   }, [apiBase, revision, reload, update]);
 
   const run = useCallback(async (kind, action, stage) => {
-    if (pending.current || latest.current?.state === 'RUNNING') throw Error('진행 중인 음성팩 작업이 끝날 때까지 기다려 주세요.');
+    if (!lane.snapshot().busy && latest.current?.state === 'RUNNING') throw Error(VOICE_MUTATION_BUSY);
+    return lane.run(kind, async () => {
     const ticket = { kind, base: apiBase }, started = Date.now(); pending.current = ticket;
     update({ kind, state: 'RUNNING', stage, done: 0, total: null, elapsed_s: 0, observedAt: started });
     refresh(value => value + 1);
@@ -99,17 +102,27 @@ export default function useVoicePackInstall(apiBase, reload, post) {
     } catch (error) {
       if (pending.current === ticket && current.current === apiBase) {
         // A network error does not prove that the server stopped. Keep checking a known running job.
-        update(previous => ({ ...previous, state: previous?.id && previous.state === 'RUNNING' ? 'RUNNING' : 'FAILED',
+        update(previous => ({ ...previous, state: kind === 'install' && previous?.id && previous.state === 'RUNNING' ? 'RUNNING' : 'FAILED',
           error: error.message, elapsed_s: (Date.now()-started)/1000 }));
       }
       throw error;
     } finally {
       if (pending.current === ticket) { pending.current = null; refresh(value => value + 1); }
     }
-  }, [apiBase, update]);
+    });
+  }, [apiBase, update, lane]);
   const trackSelection = useCallback(action => run('selection', action, 'applying'), [run]);
-  return { operation,
-    trackSelection,
+  const sharedOperation = mutation.busy ? (pending.current ? operation || mutation.operation : mutation.operation) : operation || mutation.operation;
+  // A delayed raw request still owns the lane, but must not display an endless
+  // progress animation or imply that the server has finished.
+  // selectionSync owns the delayed notice; do not label outstanding work as a
+  // terminal failure just to stop the existing progress component's animation.
+  const displayOperation = mutation.delayed
+    ? null
+    : mutation.uncertain && !mutation.busy && sharedOperation && sharedOperation.kind !== 'install'
+      ? { ...sharedOperation, state: 'FAILED', error: VOICE_CONFIRMATION_UNKNOWN } : sharedOperation;
+  return { operation: displayOperation,
+    trackSelection, trackRemoval: action => run('remove', action, 'applying'),
     install: (path, file) => run('install', async progress => {
       if (file?.size > 2 * 1024 ** 3) throw Error('팩은 최대 2GiB입니다.');
       const id = window.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;

@@ -122,6 +122,23 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(all(summary['eligible'].values()))
         self.assertEqual(summary['counts']['tc'], dict(queued_trial=1, started=1, completed=1))
 
+    def test_offline_delivery_stays_out_of_race_counts(self):
+        from session_health import SessionHealthRecorder, ControlTrialDiagnostics
+        live = self.live()
+        log = live.radio.control_trials = ControlTrialDiagnostics()
+        identity = {**live.identity, 'game':'iracing', 'car_path':'lamborghinitemerariogt3'}
+        log.observe(live.run_id, identity, 'Offline Testing', 100.)
+        recorder = SessionHealthRecorder(live, self.store, 'test', clock=lambda:100.)
+        self.store.flush_control_trials = recorder.flush_control_trials
+        for status, missing in [('started',0), ('started',0), ('completed',1)]:
+            self.store.record_radio([dict(run_id=live.run_id, event_id='practice', key='control_abs_wet_map',
+                                          status=status, dropped_parts=missing)])
+        _, data = session_log.export(self.store, live.run_id, 'test')
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            summary = json.loads(z.read('session-health.json'))['control_trials']
+        self.assertEqual(summary['practice_counts']['abs'], dict(started=1, completed=0))
+        self.assertEqual(summary['counts']['abs'], {})
+
     def test_failed_write_can_retry_and_does_not_break_live_collection(self):
         from session_health import SessionHealthRecorder
         recorder = SessionHealthRecorder(self.live(), self.store, '2.3.1', clock=lambda: 100.)

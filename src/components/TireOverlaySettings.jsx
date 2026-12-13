@@ -149,6 +149,7 @@ function statusText(view) {
   if (!view.enabled && !view.voice_enabled) return view.lmu_record && view.running ? '창·음성 꺼짐 · 타이어 기록만 하는 중' : '꺼짐';
   if (!view.running) return '타이어 측정 종료됨';
   if (view.status === 'unsupported_car') return '지원 차량 탑승 대기';
+  if (view.status === 'unit_mode_unverified') return 'Temerario 타이어 측정은 iRacing 미터법 설정과 RACE1 계기판 페이지가 필요합니다.';
   if (view.status === 'cockpit_warmup') return `계기판 준비 대기 · ${view.warmup_remaining_s ?? 10}초`;
   if (view.visible) return `${view.car_name || '타이어'} · ${view.display_status || '측정 중'}`;
   if (view.voice_enabled && !view.enabled && view.status === 'reading') return `${view.car_name || '타이어'} · 음성 안내만 사용 중`;

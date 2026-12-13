@@ -6,7 +6,7 @@ export function rememberLapStart(ledger, event, status) {
   while (ledger.size > 128) ledger.delete(ledger.keys().next().value);
 }
 
-export function lapAlreadyStarted(ledger, event) {
-  return Boolean(event?.deferred_lap && typeof event.lap_delivery_key === 'string'
-    && ledger.has(event.lap_delivery_key) && ledger.get(event.lap_delivery_key) !== event.id);
+export function lapAlreadyStarted(ledger, event, includeSelf = false) {
+  return Boolean(typeof event?.lap_delivery_key === 'string'
+    && ledger.has(event.lap_delivery_key) && (includeSelf || ledger.get(event.lap_delivery_key) !== event.id));
 }

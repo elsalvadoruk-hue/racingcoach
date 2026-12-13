@@ -12,7 +12,8 @@ import sqlite3
 
 from personal_reference import identity
 
-VERSION = 'personal-bests-v2-class'
+# Recheck retained source files once for the expanded exact class identity.
+VERSION = 'personal-bests-v3-class'
 GAMES = {'iracing', 'lmu'}
 
 
@@ -54,7 +55,8 @@ def classification_for(telemetry, game):
     from setup_capabilities import GT3, GTE, GTP
     # CarClassID describes event groupings and varies across series. Real files
     # also reuse one ID across unrelated cars. Use stable, exact vehicle paths.
-    families = {'GT3': GT3, 'GTE': GTE, 'GTP': GTP,
+    # Class identity alone does not establish documented setup permissions.
+    families = {'GT3': (*GT3, 'lamborghinitemerariogt3'), 'GTE': GTE, 'GTP': GTP,
                 'GT4': ('amvantagegt4', 'bmwm4gt4', 'bmwm4gt4g82', 'mclaren570sgt4', 'mercedesamggt4', 'porsche718gt4'),
                 'LMP2': ('dallarap217',),
                 'Porsche Cup': ('porsche991cup', 'porsche992cup', 'porsche9922cup')}

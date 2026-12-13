@@ -137,21 +137,42 @@ class RadioCostTests(unittest.TestCase):
         self.speech.synthesize.assert_not_called()
 
     def test_radio_number_changes_reuse_cache_without_writing_driver_notes(self):
+        import hashlib
+        import number_splice
+        from test_number_splice import tone
+        numbers = ('1분 40초 0입니다.', '1분 39초 0입니다.')
+        pieces = self.coach.fixed_audio.pieces()
+        prepared = {}
+        for spoken in numbers:
+            for part in number_splice.plan(spoken)[0]:
+                path = pieces.path('spotter', part.key).with_suffix('.wav')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(number_splice.write_wav(tone(.2)))
+                prepared[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        rendered = {}
         with self.client() as client:
             texts = ('4랩, 1분 40초입니다.', '5랩, 1분 39초입니다.')
-            spoken = []
-            for text in texts * 4:
-                self.live.radio.emit('lap_time', self.clock[0], text, cooldown=0)
+            for text, spoken in list(zip(texts, numbers)) * 4:
+                self.live.radio.emit('lap_time', self.clock[0], text, cooldown=0, immediate=True,
+                                     speech_text=spoken, speech_parts=[spoken])
                 event = self.live.radio.view(self.clock[0])['events'][0]
                 result = client.post(f'/api/live-coach/spotter/radio/{event["id"]}/render').json()
                 self.assertEqual(result['event']['text'], text)
-                spoken.append(result['event']['spoken_text'])
+                self.assertEqual(result['event']['spoken_text'], spoken)
+                self.assertEqual(result['event']['speech_source'], 'prepared_numeric')
+                self.assertFalse(result['event']['numeric_audio_missing'])
+                self.assertTrue(result['audio_base64'].startswith('data:audio/wav;base64,'))
+                self.assertEqual(result['audio_base64'], rendered.setdefault(spoken, result['audio_base64']))
                 client.post(f'/api/live-coach/spotter/radio/{event["id"]}/ack')
-        # The wording rotates through the fixed variants; each is synthesized once however the numbers change.
-        self.assertEqual(spoken[0], CALLS['lap_time'][1])
-        self.assertEqual(set(spoken), set(fixed_texts('lap_time')))
-        self.assertNotEqual(spoken[0], spoken[1])
-        self.assertEqual(self.speech.synthesize.call_count, len(fixed_texts('lap_time')))
+            self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in prepared}, prepared)
+            # Missing prepared numbers cannot trigger fixed wording or synthesis.
+            next(iter(prepared)).unlink()
+            missing = self.live.radio.emit('lap_time', self.clock[0], texts[0], cooldown=0,
+                immediate=True, speech_text=numbers[0], speech_parts=[numbers[0]])
+            result = client.post(f'/api/live-coach/spotter/radio/{missing["id"]}/render').json()
+            self.assertEqual(result, {'event': None, 'missing_prepared_audio': True})
+        self.speech.synthesize.assert_not_called()
+        self.ai.models.generate_content.assert_not_called()
         self.assertEqual(self.store.list(), [])
 
     def test_duplicate_local_question_speech_is_reused_only_in_bounded_memory(self):

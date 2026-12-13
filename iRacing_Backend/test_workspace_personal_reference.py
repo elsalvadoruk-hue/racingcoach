@@ -86,13 +86,20 @@ class WorkspacePersonalReferenceTests(BackToBackLaps, unittest.TestCase):
         # A driver without a token can bring laps in from the Garage61 website.
         # Choosing one explicitly must not be silently replaced by a personal lap;
         # automatic selection stays off without a token (see useAnalysisWorkspace).
+        cached = Path(self.work.name) / 'cached.csv'
         with patch.object(api, 'list_external_reference_metadata', return_value={
                 'api_token_configured': False,
                 'files': [{'name': 'cached.csv', 'usable': True, 'compatible': True}],
-                'recommended_selection': ['cached.csv']}):
+                'recommended_selection': ['cached.csv']}) as catalog, \
+             patch.object(api, '_external_reference_paths', return_value=[cached]), \
+             patch.object(api.external_reference_repository, 'load', side_effect=FileNotFoundError('synthetic')) as load:
             response = self.post(reference_mode='SINGLE', external_reference_files=['cached.csv'])
-        # The fake catalog has no real CSV behind it, so the request reaches the
-        # Garage61 reader instead of falling back to the personal best.
+        # A compatible import reaches the repository even without an API token.
+        catalog.assert_called_once()
+        self.assertEqual(catalog.call_args.kwargs['retained_files'], ['cached.csv'])
+        load.assert_called_with(cached)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()['detail'], '사용 가능한 Garage61 기준 랩이 없습니다.')
         self.assertNotEqual(response.json().get('referenceFallback'), 'GARAGE61_UNAVAILABLE', response.text)
 
     def test_no_token_health_is_normal_personal_mode_without_collection(self):
@@ -157,6 +164,26 @@ class WorkspacePersonalReferenceTests(BackToBackLaps, unittest.TestCase):
         response = self.post(reference_selection='AUTO')
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()['defaultReferenceFile'], 'current.ibt')
+
+    def test_ambiguous_complete_cross_file_number_requires_exact_segment(self):
+        data=self.sources['best.ibt']
+        data.laps=[replace(lap,lap_number=1) for lap in data.laps]
+        response=self.post('comparison',reference_selection='MANUAL',reference_filename='best.ibt',reference_lap=1)
+        self.assertEqual(response.status_code,422,response.text)
+
+    def test_exact_cross_file_range_selects_only_that_segment(self):
+        data=self.sources['best.ibt']
+        data.laps=[replace(lap,lap_number=1) for lap in data.laps]
+        selected=data.laps[1]
+        span=[selected.start_idx,selected.end_idx]
+        response=self.post('comparison',reference_selection='MANUAL',reference_filename='best.ibt',
+                           reference_lap=1,reference_sample_range=span)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['referenceTime'],selected.lap_time_s)
+        self.assertEqual(response.json()['personalReference']['sample_range'],span)
+        response=self.post('comparison',reference_selection='MANUAL',reference_filename='best.ibt',
+                           reference_lap=1,reference_sample_range=[span[0]+1,span[1]])
+        self.assertEqual(response.status_code,422,response.text)
 
 
 if __name__ == '__main__':

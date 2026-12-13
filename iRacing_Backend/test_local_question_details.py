@@ -25,6 +25,7 @@ def sample():
     context['pit_wall']['behind'].update(idx=8, gap_at_line_s=4, gap_change_s_per_lap=-.5,
                                         gap_trend='closing', on_pit_road=False, track_surface=3)
     context['pit_wall']['ahead'].update(idx=5, gap_at_line_s=6, gap_change_s_per_lap=-.2,
+                                       gap_evidence_valid=True, gap_observations=3,
                                        gap_trend='closing', on_pit_road=False, track_surface=3)
     context['corner_coach']['last_lap']['losses'][0]['id'] = 'C13'
     context['question_corner_history'] = [
@@ -73,6 +74,37 @@ class RichQuestionAnswersTests(unittest.TestCase):
         self.assertEqual(len(result['spoken']), 2)
         self.assertIn('30랩', result['spoken'][0])
         self.assertIn('10랩', result['spoken'][1])
+
+        from local_question_answers import phrase
+        for change in (None, {'gap_evidence_valid': False}, {'gap_observations': 2},
+                       {'gap_at_line_s': 3., 'gap_change_s_per_lap': -.15}):
+            context = sample()
+            car = context['pit_wall']['ahead']
+            if change is not None:
+                car.update(change)
+            else:
+                del car['gap_evidence_valid'], car['gap_observations']
+            expected = (wordings('ahead', context) + [phrase('catch_need', loss=1.8 / 10)]
+                        + wordings('laps', context))
+            for detail in ('default', 'short', 'explain', 'short_explain'):
+                with self.subTest(change=change, detail=detail):
+                    result = render('catch_ahead', context, buttons(), detail=detail)
+                    self.assertEqual(len(expected), 3)
+                    self.assertEqual(result['spoken'], [text for _, text in expected])
+                    self.assertEqual(result['answer_evidence'], {})
+                    self.assertEqual(result['explanation'], [])
+
+        for side, topic in (('ahead', 'catch_ahead'), ('behind', 'defend_time')):
+            invalid = [{'rival_position_fresh': False}, {'gap_estimate_s': .8, 'gap_reportable': False}]
+            invalid.append({'gap_estimate_s': 181.} if side == 'ahead' else {'gap_evidence_valid': False})
+            for change in invalid:
+                with self.subTest(side=side, change=change):
+                    context = sample()
+                    context['pit_wall'][side].update(change)
+                    result = render(topic, context, buttons(), detail='short_explain')
+                    self.assertEqual(result['spoken'], [])
+                    self.assertEqual(result['answer_evidence'], {})
+                    self.assertEqual(result['explanation'], [])
 
     def test_explain_does_not_fabricate_unknown_remaining_distance(self):
         context = sample()
@@ -233,11 +265,15 @@ class CornerQuestionHistoryTests(unittest.TestCase):
         coach = LiveCornerCoach()
         coach.key = ('car', 'track')
         reference = dict(id='C1', call='1번 코너', apex_pct=.2, duration_s=10,
+                         run_id='question-fixture', exit_at=20.,
                          min_speed_mps=20, brake_pct=None, throttle_pct=None,
-                         entry_pct=.1, clean=True, traffic_context='SOLO')
+                         entry_pct=.1, clean=True, traffic_context='SOLO',lap=0,
+                         comparison_clean=True,comparison_traffic_context='CLEAR',comparison_key=('synthetic',),
+                         comparison_generation=0,comparison_conditions=(30.,24.,0,1),entry_speed_mps=40.)
         coach.best[coach.key] = {'C1': reference}
+        coach.references['C1'].append(reference)
         for lap in range(1, 9):
-            coach.lap = {'C1': dict(reference, duration_s=10.2)}
+            coach.lap = {'C1': dict(reference, duration_s=10.2,lap=lap,exit_at=lap*100.+20.2)}
             coach._lap_finished(lap, 1000)
         self.assertEqual(len(coach.question_history), 5)
         self.assertEqual([row['lap'] for row in coach.question_history], [4, 5, 6, 7, 8])

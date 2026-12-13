@@ -16,6 +16,15 @@ class StraightBriefTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.]
         self.live = LiveTelemetry(clock=lambda: self.clock[0])
+        self.live.brief_audio_ready = lambda role, parts: True  # isolated ready catalog
+        # Explicit whole-clip fixture. Production never infers duration from readiness.
+        def prepared(role, parts):
+            if not self.live.brief_audio_ready(role, parts):
+                return None
+            seconds = [4.5] + [2.95] * (len(parts) - 1)
+            return dict(version=1, basis='selected_audio_bytes', duration_s=sum(seconds),
+                        part_seconds=seconds, part_sha256=['a' * 64] * len(parts))
+        self.live.radio.brief_audio_timing = prepared
         self.race = race_fixture()
         self.live.radio.ingest(sample(0), 'run', self.clock[0], {'session_type': 'Race'})
         self.live.radio.pending.clear()
@@ -27,6 +36,7 @@ class StraightBriefTests(unittest.TestCase):
         self.clock[0] += seconds
         s = sample(self.clock[0] - 1000., **{'workload_in_s': 12., **updates})
         self.live.radio.latest, self.live.radio.last_sample = dict(s), self.clock[0]
+        self.live.pit_wall.race_at = s['session_time']  # this fixture keeps metadata current
         self.live.radio.pending.clear()
         self.live._brief_straight(s, self.clock[0])
         event = next((e for e in self.live.radio.pending if e['key'] == 'straight_brief'), None)
@@ -35,9 +45,9 @@ class StraightBriefTests(unittest.TestCase):
         return event
 
     def test_a_long_straight_gets_one_measured_line_and_lines_rotate(self):
-        self.assertIsNone(self.brief(workload_in_s=5.))        # not a long straight
+        self.assertIsNone(self.brief(workload_in_s=4.9))       # measured clip plus finish margin does not fit
         self.assertIsNone(self.brief(workload_in_s=None))      # braking points not learned yet
-        first = self.brief()   # the car ahead is 30 seconds up the road: not worth a line
+        first = self.brief(2)   # a failed size probe does not consume the delivery interval
         self.assertEqual((first['speech_text'], first['engineer'], first['priority']), ('뒤차와 2.0초 차.', 'race', 1))
         self.assertEqual(first['condition'], ('straight', 5.))
         self.assertIsNone(self.brief(10))                      # lines are at least 40 seconds apart
@@ -73,7 +83,7 @@ class StraightBriefTests(unittest.TestCase):
         self.live = fresh
         self.setUp()
         self.live.corners.review = {'lap': 3, 'compared': 9, 'losses': losses}
-        short = self.brief(workload_in_s=9.)
+        short = self.brief(workload_in_s=7.9)
         self.assertNotIn('speech_parts', short)                  # room for one sentence only
         self.assertEqual(short['speech_text'], '지난 랩은 5번 코너에서 0.4초 잃었습니다.')
 

@@ -13,6 +13,13 @@ import launch_app
 
 
 class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        log_dir = patch.object(launch_app, 'LOG_DIR', Path(temporary.name))
+        log_dir.start()
+        self.addCleanup(log_dir.stop)
+
     def test_existing_app_is_reused_without_launching_or_stopping_processes(self):
         with patch.object(launch_app, "api_ready", return_value=True), \
              patch.object(launch_app, "require_current_api"), \
@@ -118,6 +125,13 @@ class ScreenSelectionTests(unittest.TestCase):
         source.write_text("x"); built.write_text("x")
         import os
         os.utime(source, (1000, 1000)); os.utime(built, (2000, 2000) if built_after_source else (500, 500))
+        for directory in (root / 'src', root / 'public'):
+            os.utime(directory, (1000, 1000))
+        if built_after_source:
+            def build(command, cwd, check):
+                built.write_text('inert rebuilt screen')
+                return Mock(returncode=0)
+            self.assertEqual(launch_app.build_production(['inert-fixture-build'], root, runner=build), 0)
         return root
 
     def frontend(self, root, node, dev=False):
@@ -311,7 +325,211 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("py install 3.12", output)
 
 
+class SourceBuildProducerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for name in ('src', 'public', 'node_modules/react-scripts'):
+            (self.root / name).mkdir(parents=True)
+        (self.root / 'src/App.js').write_text('inert source')
+        (self.root / 'public/index.html').write_text('inert public template')
+        (self.root / 'package.json').write_text('{}')
+
+    def builder(self, command, cwd, check):
+        (self.root / 'build').mkdir(exist_ok=True)
+        (self.root / 'build/index.html').write_text('inert produced screen')
+        return Mock(returncode=0)
+
+    def test_installer_build_captures_after_ci_and_uses_npm_cmd(self):
+        import install_ui
+        calls = []
+        def subprocess_run(command, cwd, check):
+            calls.append(command)
+            self.assertEqual(cwd, self.root)
+            self.assertFalse(check)
+            if command[1:] == ['ci']:
+                (self.root / '.env.production.local').write_text('CONTROLLED_AFTER_CI=example')
+                return Mock(returncode=0)
+            return self.builder(command, cwd, check)
+        tools = {'npm.cmd': 'fixture-npm.cmd', 'node': 'fixture-node.exe'}
+        with patch.object(install_ui, 'ROOT', self.root), patch.object(sys, 'platform', 'win32'), \
+                patch.object(install_ui.shutil, 'which', side_effect=tools.get), \
+                patch.object(install_ui.subprocess, 'run', side_effect=subprocess_run), \
+                patch.object(install_ui, 'build_production', wraps=launch_app.build_production) as producer:
+            self.assertEqual(install_ui.install(), 0)
+        self.assertEqual(calls, [['fixture-npm.cmd', 'ci'], ['fixture-npm.cmd', 'run', 'build']])
+        producer.assert_called_once_with(['fixture-npm.cmd', 'run', 'build'], self.root)
+        self.assertTrue(launch_app.build_is_current(self.root))
+        receipt = json.loads((self.root / 'build' / launch_app.BUILD_RECEIPT).read_text())
+        self.assertIsNotNone(receipt['inputs']['.env.production.local'])
+
+    def test_failed_ci_never_calls_build_wrapper(self):
+        import install_ui
+        with patch.object(install_ui, 'ROOT', self.root), \
+                patch.object(install_ui.shutil, 'which', return_value='fixture-tool'), \
+                patch.object(install_ui.subprocess, 'run', return_value=Mock(returncode=1)) as process, \
+                patch.object(install_ui, 'build_production') as producer:
+            self.assertEqual(install_ui.install(), 1)
+        producer.assert_not_called()
+        self.assertEqual(process.call_count, 1)
+        self.assertFalse((self.root / 'build' / launch_app.BUILD_RECEIPT).exists())
+
+    def test_failed_and_changed_builds_have_no_success_receipt(self):
+        import install_ui
+        for kind in ('failed', 'changed'):
+            with self.subTest(kind=kind):
+                def process(command, cwd, check):
+                    if command[1:] == ['ci']:
+                        return Mock(returncode=0)
+                    self.builder(command, cwd, check)
+                    if kind == 'changed':
+                        (self.root / 'public/during-build.json').write_text('{}')
+                    return Mock(returncode=4 if kind == 'failed' else 0)
+                with patch.object(install_ui, 'ROOT', self.root), \
+                        patch.object(install_ui.shutil, 'which', return_value='fixture-tool'), \
+                        patch.object(install_ui.subprocess, 'run', side_effect=process):
+                    self.assertEqual(install_ui.install(), 1)
+                self.assertFalse((self.root / 'build' / launch_app.BUILD_RECEIPT).exists())
+                self.assertFalse(launch_app.build_is_current(self.root))
+
+    def test_check_only_current_and_extracted_receiver_paths_are_passive(self):
+        import install_ui
+        self.assertEqual(launch_app.build_production(['inert'], self.root, runner=self.builder), 0)
+        receipt = self.root / 'build' / launch_app.BUILD_RECEIPT
+        current_bytes = receipt.read_bytes()
+        with patch.object(install_ui, 'ROOT', self.root), \
+                patch.object(install_ui.shutil, 'which') as which, \
+                patch.object(install_ui.subprocess, 'run') as process, \
+                patch.object(install_ui, 'build_production') as producer:
+            self.assertEqual(install_ui.install(), 0)
+            which.assert_not_called()
+            process.assert_not_called()
+            producer.assert_not_called()
+        (self.root / 'src/App.js').write_text('changed source')
+        with patch.object(install_ui, 'ROOT', self.root), \
+                patch.object(install_ui.shutil, 'which', return_value='fixture-tool'), \
+                patch.object(install_ui.subprocess, 'run') as process, \
+                patch.object(install_ui, 'build_production') as producer:
+            self.assertEqual(install_ui.install(check_only=True), 0)
+            process.assert_not_called()
+            producer.assert_not_called()
+        self.assertEqual(receipt.read_bytes(), current_bytes)
+        self.assertFalse((self.root / launch_app.BUILD_LOCK).exists())
+        shutil.rmtree(self.root / 'node_modules')
+        with patch.object(install_ui, 'ROOT', self.root), \
+                patch.object(install_ui.shutil, 'which') as which, \
+                patch.object(install_ui.subprocess, 'run') as process, \
+                patch.object(install_ui, 'build_production') as producer:
+            self.assertEqual(install_ui.install(), 0)
+            self.assertEqual(install_ui.install(check_only=True), 0)
+            which.assert_not_called()
+            process.assert_not_called()
+            producer.assert_not_called()
+
+    def test_root_build_recipe_does_not_enter_launcher_runtime(self):
+        with patch.object(sys, 'argv', ['launch_app.py', '--build-production']), \
+                patch.object(launch_app.shutil, 'which', return_value='fixture-npm.cmd'), \
+                patch.object(launch_app, 'build_production', return_value=0) as producer, \
+                patch.object(launch_app, 'run') as runtime:
+            self.assertEqual(launch_app.main(), 0)
+        producer.assert_called_once_with(['fixture-npm.cmd', 'run', 'build'])
+        runtime.assert_not_called()
+
+
+class ProducerCleanupTests(unittest.TestCase):
+    def test_explicit_stage_cli_never_promotes_or_starts_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp);workspace = root / 'stages';ticket = root / 'logs/stage.json'
+            with patch.object(launch_app, 'ROOT', root), \
+                    patch.object(sys, 'argv', ['launch_app.py', '--build-production', '--stage-parent', str(workspace), '--ticket-out', str(ticket)]), \
+                    patch.object(launch_app.shutil, 'which', return_value='fixture-npm.cmd'), \
+                    patch.object(launch_app, 'stage_production_build', return_value={'inert': True}) as staged, \
+                    patch.object(launch_app, 'promote_staged_build') as promoted, patch.object(launch_app, 'run') as runtime:
+                self.assertEqual(launch_app.main(), 0)
+            staged.assert_called_once_with(['fixture-npm.cmd', 'run', 'build'], root, workspace, None)
+            promoted.assert_not_called();runtime.assert_not_called()
+            self.assertEqual(json.loads(ticket.read_text()), {'inert': True})
+
+    def test_independent_receipt_close_release_failures_preserve_primary_and_retry(self):
+        for faults in (('receipt',), ('close',), ('release',), ('receipt', 'close', 'release')):
+            with self.subTest(faults=faults), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name in ('src', 'public', 'build'):
+                    (root / name).mkdir()
+                (root / 'src/App.js').write_text('inert')
+                receipt, lock = root / 'build' / launch_app.BUILD_RECEIPT, root / launch_app.BUILD_LOCK
+                real_open, real_unlink = Path.open, Path.unlink
+                seen = [];streams = [];primary = ValueError('original build primary')
+                class Stream:
+                    def __init__(self, raw):
+                        self.raw = raw
+                    def __getattr__(self, name):
+                        return getattr(self.raw, name)
+                    def close(self):
+                        seen.append('close')
+                        self.raw.close()
+                        if 'close' in faults:
+                            raise PermissionError('injected close failure')
+                def opened(path, *args, **kwargs):
+                    value = real_open(path, *args, **kwargs)
+                    if path == lock and args and args[0] == 'x':
+                        value = Stream(value);streams.append(value)
+                    return value
+                receipt_calls = []
+                def unlink(path, *args, **kwargs):
+                    if path == receipt:
+                        receipt_calls.append(True)
+                        if len(receipt_calls) == 2 and 'receipt' in faults:
+                            seen.append('receipt');raise PermissionError('injected receipt cleanup failure')
+                    if path.name.startswith('.build-lock-cleanup-'):
+                        seen.append('release')
+                        if 'release' in faults:
+                            raise PermissionError('injected lock release failure')
+                    return real_unlink(path, *args, **kwargs)
+                def builder(*args, **kwargs):
+                    raise primary
+                with patch.object(Path, 'open', opened), patch.object(Path, 'unlink', unlink), self.assertRaises(ValueError) as caught:
+                    launch_app.build_production(['inert-builder'], root, builder)
+                self.assertIs(caught.exception, primary)
+                self.assertTrue(streams[0].raw.closed)
+                self.assertIn('close', seen)
+                self.assertIn('release', seen)
+                self.assertEqual(len(primary.build_cleanup_debt), len(faults))
+                if lock.exists():
+                    real_unlink(lock)
+                def success(*args, **kwargs):
+                    (root / 'build/index.html').write_text('inert successful retry')
+                    return Mock(returncode=0)
+                self.assertEqual(launch_app.build_production(['inert-builder'], root, success), 0)
+                self.assertTrue(launch_app.build_is_current(root))
+
+    def test_foreign_lock_token_is_preserved_and_never_released(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ('src', 'public', 'build'):
+                (root / name).mkdir()
+            lock = root / launch_app.BUILD_LOCK
+            def builder(*args, **kwargs):
+                lock.write_text('foreign replacement token')
+                raise ValueError('primary with substituted lock')
+            with self.assertRaisesRegex(ValueError, 'primary with substituted lock') as caught:
+                launch_app.build_production(['inert'], root, builder)
+            self.assertEqual(lock.read_text(), 'foreign replacement token')
+            self.assertEqual(caught.exception.build_cleanup_debt[-1]['operation'], 'owned_lock_release')
+            with self.assertRaises(FileExistsError):
+                launch_app.build_production(['inert'], root, builder)
+            self.assertEqual(lock.read_text(), 'foreign replacement token')
+
+
 class UpdateLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        log_dir = patch.object(launch_app, 'LOG_DIR', Path(temporary.name))
+        log_dir.start()
+        self.addCleanup(log_dir.stop)
+
     """A downloaded update is applied before the servers start, and a restart request starts the launcher again."""
 
     def test_backend_asking_for_restart_stops_the_servers_and_returns_the_restart_code(self):

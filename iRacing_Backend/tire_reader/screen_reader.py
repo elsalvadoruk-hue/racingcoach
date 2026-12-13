@@ -5,6 +5,7 @@ The optional digit reader keeps only normalized 16x24 digit shapes on this PC
 """
 import asyncio
 import time
+import sys
 
 from .sdk import SdkReader, finite
 from .cockpit_gate import CockpitGate, cockpit_context
@@ -58,17 +59,34 @@ class ScreenTireReader:
     def _disconnect(self):
         sdk, self.sdk, self.reader = self.sdk, None, None
         if sdk is not None:
+            self._pending_sdk_close = getattr(self, '_pending_sdk_close', [])
+            self._pending_sdk_close.append(sdk)
             sdk.shutdown()
+            self._pending_sdk_close = [s for s in self._pending_sdk_close if s is not sdk]
 
     def close(self):
-        try:
-            self._disconnect()
-        finally:
+        primary, failures = sys.exception(), []
+        def screens():
             if self.screens is not None:
-                self.screens.close()
-                self.screens = None
+                self.screens.close();self.screens=None
+        def digits():
             if self.digits is not None:
-                self.digits.close()
+                self.digits.close();self.digits=None
+        actions=[('sdk',self._disconnect),('screens',screens),('digits',digits)]
+        for sdk in list(getattr(self, '_pending_sdk_close', [])):
+            def retry(sdk=sdk):
+                sdk.shutdown()
+                self._pending_sdk_close = [s for s in self._pending_sdk_close if s is not sdk]
+            actions.append(('retained sdk',retry))
+        for label, action in actions:
+            try:action()
+            except BaseException as error:
+                error.add_note('Tire reader cleanup: '+label);failures.append(error)
+        self.cleanup_errors=[{'error_type':type(e).__name__,'message':str(e)[:200]} for e in failures]
+        if failures:
+            if primary is not None:
+                for error in failures:primary.add_note(f'Secondary tire reader cleanup failure: {error}')
+            else:raise BaseExceptionGroup('Tire reader cleanup failures',failures)
 
     def sample(self):
         from .snapshot import from_iracing
@@ -79,9 +97,17 @@ class ScreenTireReader:
 
     def _read_weather(self):
         """Separate from the dash frame: never delays or invalidates a tire reading."""
-        if self.weather is None or self.sdk is None or not self.context:
+        if self.weather is None:
             return
         context = self.context
+        from .weather_panel import forecast_owner
+        identity = forecast_owner(context)
+        self.weather.sync_owner(identity, finite(context.get('SessionTime')), require_clock=True)
+        # Clear the published copy before any capture, cadence or failure path.
+        context['weather_forecast'] = None
+        if self.sdk is None or not context or finite(context.get('SessionTime')) is None:
+            self.weather.sync_owner(None, None, require_clock=True)
+            return
         image, rect, search_every = None, None, None
         if self.weather.due():
             try:
@@ -103,12 +129,12 @@ class ScreenTireReader:
                     image = np.asarray(self.screens.grab(rect))[:, :, :3].copy()
             except Exception:
                 image = None
-        identity = tuple(context.get(k) for k in ('track_id', 'track_config', 'session_id', 'subsession_id'))
         try:
             forecast = self.weather.maybe_read(image, identity, finite(context.get('SessionTimeOfDay')),
                                                finite(context.get('AirTemp')),
                                                **({'search_every_s': search_every} if search_every else {}))
         except Exception:
+            context['weather_forecast'] = self.weather.forecast.view() if self.weather.forecast.entries else None
             return
         if image is not None:
             if self.weather.box:
@@ -158,6 +184,10 @@ class ScreenTireReader:
                 if car is None:
                     row['status'] = 'unsupported_car'
                 return row
+            formats=pressure_formats(car,before.get('DisplayUnits'))
+            if formats==():
+                row.update(status='unit_mode_unverified',overlay_ready=False)
+                return row
             import numpy as np
             operation = 'capture'
             if self.screens is None:
@@ -194,7 +224,7 @@ class ScreenTireReader:
             cup_kpa = car == 'porsche9922cup' and type(display_units) is int and display_units == 1
             unit, decimals = ('kPa', 0) if cup_kpa else ('bar', 2)
             # The SDK unit mode fixes which text format the dash can show.
-            formats = None if cup_kpa else [list(f) for f in pressure_formats(car, display_units)]
+            formats = None if cup_kpa else [list(f) for f in formats]
             profile = make_profile(frame, 'live-visible-game', '', pressure, unit, decimals,
                 car_path=car, temperature_boxes=temperatures, automatic_partial=True,
                 screen_unit='kPa' if cup_kpa else 'auto', temperature_kind=location.get('temperature_kind'),
@@ -229,6 +259,7 @@ class ScreenTireReader:
             before_time, after_time = finite(before.get('SessionTime')), finite(after.get('SessionTime'))
             same = all(before.get(key) == after.get(key) for key in IDENTITY)
             same = same and before.get('DisplayUnits') == after.get('DisplayUnits')
+            same = same and pressure_formats(car,after.get('DisplayUnits')) != ()
             same = same and before_time is not None and after_time is not None and after_time >= before_time
             if not same or not cockpit_context(after):
                 self.gate.update({}, self.clock())

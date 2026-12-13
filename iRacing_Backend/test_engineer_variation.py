@@ -188,6 +188,8 @@ class EngineerReportTests(unittest.TestCase):
         self.wall.paces = {i: deque([100.] * 3) for i in range(3)}
 
     def anchor(self, lap, gap):
+        for stamp in range(int(self.wall.race_at) + 1, lap * 100 - 2):
+            self.wall.ingest(copy.deepcopy(self.wall.race), 'battle', stamp)
         for pct, at in ((.98, lap * 100 - 2), (.01, lap * 100)):
             race = copy.deepcopy(self.race)
             own_lap = lap + 2 if pct == .98 else lap + 3
@@ -508,7 +510,9 @@ class RadioCallTests(unittest.TestCase):
 
 def laps(advisor, count, brake_counter=0, power_counter=0, abs_share=.2, start_lap=1, clock=0., **settings):
     """Constant 60 s laps: 20 s of cornering, 8 s of braking, the rest on power."""
-    settings = {'brake_bias': 54., 'abs_setting': 4, 'tc_setting': 5, **settings}
+    settings = {'brake_bias': 54., 'abs_setting': 4, 'tc_setting': 5,
+                'run_id':'synthetic-controls','traffic_context':'SOLO','track_surface':3,'session_state':4,
+                'tire_compound':0,'track_wetness':1,'tire_set_id':0, **settings}
     for lap in range(start_lap, start_lap + count + 1):  # one extra crossing completes the last lap
         for index in range(1800):
             t = index / 30
@@ -532,22 +536,23 @@ class ControlAdviceTests(unittest.TestCase):
     def advice(self, advisor):
         return {item['control']: item for item in advisor.view()['advice']}
 
-    def test_needs_three_clean_laps_with_one_setting(self):
+    def test_needs_independent_passes_and_drops_the_old_setting_generation(self):
         advisor = ControlAdvisor()
-        clock = laps(advisor, 3)  # the lap being driven when the advisor starts is never counted
-        self.assertEqual(len(advisor.laps), 2)
+        clock = laps(advisor, 1)
+        self.assertEqual(len(advisor.view()['passes']),1)
         self.assertFalse(advisor.view()['ready'])
-        self.assertIn('세 랩', control_answer(advisor.view(), 'TC 어떻게 해?'))
-        clock = laps(advisor, 1, start_lap=4, clock=clock)
+        self.assertIn('적격 제동·가속 통과', control_answer(advisor.view(), 'TC 어떻게 해?'))
+        clock = laps(advisor, 2, start_lap=2, clock=clock)
         self.assertTrue(advisor.view()['ready'])
-        laps(advisor, 1, start_lap=5, clock=clock, tc_setting=6)
+        self.assertEqual(len(advisor.laps),2)  # full-lap diagnostics are not the new evidence unit
+        laps(advisor, 1, start_lap=4, clock=clock, tc_setting=6)
         self.assertFalse(advisor.view()['ready'])  # evidence from the old setting is dropped
 
     def test_quiet_laps_hold_settings_and_volunteer_nothing(self):
         advisor = ControlAdvisor()
         laps(advisor, 4)
         advice = self.advice(advisor)
-        self.assertEqual({k: v['action'] for k, v in advice.items()}, {'brake_bias': 'hold', 'tc': 'hold', 'abs': 'hold'})
+        self.assertEqual({k: v['action'] for k, v in advice.items()}, {'abs': 'observe'})
         self.assertTrue(all(item['call'] is None for item in advice.values()))
         self.assertEqual(advisor.view()['abs_duty_pct'], 20)
 
@@ -555,12 +560,14 @@ class ControlAdviceTests(unittest.TestCase):
         advisor = ControlAdvisor()
         laps(advisor, 5, brake_counter=2, power_counter=3, abs_share=.05)
         advice = self.advice(advisor)
-        self.assertEqual((advice['brake_bias']['action'], advice['brake_bias']['call']), ('forward', 'control_bias_forward'))
-        self.assertEqual((advice['tc']['action'], advice['tc']['call']), ('more', 'control_tc_more'))
-        self.assertEqual(advice['abs']['action'], 'more')
-        self.assertIn('랩당 2회', advice['brake_bias']['text'])
+        self.assertEqual((advice['brake_bias']['action'], advice['brake_bias']['call']), ('observe', None))
+        self.assertEqual((advice['tc']['action'], advice['tc']['call']), ('observe', None))
+        self.assertEqual(advice['abs']['action'], 'observe')
+        self.assertIn('통과', advice['brake_bias']['text'])
+        self.assertTrue(all(p['brake_events']<=1 and p['power_events']<=1 for p in advisor.view()['passes']))
         answer = control_answer(advisor.view(), '브레이크 바이어스 추천해줘')
-        self.assertIn('앞쪽으로 한 단계', answer)
+        self.assertIn('설정 변경 효과는 확인하지 않았습니다', answer)
+        self.assertNotIn('한 단계', answer)
         self.assertNotIn('TC', answer)
 
     def test_one_off_events_heavy_abs_missing_controls_and_traffic(self):
@@ -568,10 +575,10 @@ class ControlAdviceTests(unittest.TestCase):
         clock = laps(advisor, 2)
         laps(advisor, 2, brake_counter=1, start_lap=3, clock=clock, abs_share=.7)
         advice = self.advice(advisor)
-        self.assertEqual(advice['brake_bias']['action'], 'hold')
+        self.assertEqual(advice['brake_bias']['action'], 'observe')
         no_tc = ControlAdvisor()
         laps(no_tc, 4, abs_share=.7, tc_setting=None)
-        self.assertEqual({k: v['action'] for k, v in self.advice(no_tc).items()}, {'brake_bias': 'hold', 'abs': 'driver'})
+        self.assertEqual({k: v['action'] for k, v in self.advice(no_tc).items()}, {'abs': 'observe'})
         self.assertIn('읽지 못해', control_answer(no_tc.view(), 'TC 어떻게 해?'))
         beside = ControlAdvisor()
         clock = laps(beside, 3)
@@ -591,21 +598,29 @@ class ControlAdviceTests(unittest.TestCase):
             context = {'connected': True, 'snapshot': {}, 'controls': advisor.view(), 'engineer': 'race', 'pit_wall': {'active': True}}
             answer, source = coach.answer('TC 어떻게 해야 해?', context)
             self.assertEqual(source, 'MEASURED')
-            self.assertIn('티씨는 현재 설정을 유지', answer)
+            self.assertIn('관측 근거가 부족', answer)
+            self.assertNotIn('유지하세요',answer)
 
     def test_live_telemetry_volunteers_repeated_instability_once(self):
         now = [0.]
         live = LiveTelemetry(clock=lambda: now[0])
+        seen=set()
 
         class Feed:
             def ingest(self, sample_):
                 now[0] = sample_['session_time']
-                live.ingest({'car_id': '1', 'track_id': '1'}, {**sample_, 'session_num': 0, 'session_state': 4})
+                race=dict(player_idx=0,sample_time=sample_['session_time'],session_type='Race',
+                    cars=[dict(idx=0,lap_completed=sample_['lap_number']-1,distance_pct=sample_['distance_pct'],
+                               on_pit_road=False,track_surface=3,last_lap_s=60.)])
+                live.ingest({'car_id': '1', 'track_id': '1'}, {**sample_, 'session_num': 0, 'session_state': 4},race)
+                card=live.control_recommendations.active
+                if card and card['control']=='brake_bias':seen.add(card['id'])
         laps(Feed(), 4, brake_counter=2)
         calls = [e for e in live.radio.pending if e['key'] == 'control_bias_forward']
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]['engineer'], 'coach')
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(len(seen),1)
         self.assertTrue(live.context()['controls']['ready'])
+        live.driving_learning.close()
 
 
 class AcknowledgementTests(unittest.TestCase):
@@ -692,12 +707,14 @@ class PreparationTests(unittest.TestCase):
         from slip_audio import WORDINGS
         self.assertNotIn(UNAVAILABLE, self.job.items())
         self.assertFalse(WORDINGS.intersection(self.job.items()))
+        self._observe_owned_readiness(scan=True)
         before = self.job.status()
         self.assertEqual((before['state'], before['ready']), ('IDLE', 0))
         self.assertEqual(before['characters_missing'], sum(len(text) for _, text in self.job.items()))
         self.job.start()
         self.finish()
         self.job._ready = (0., None)
+        self._observe_owned_readiness(scan=True)
         done = self.job.status()
         self.assertEqual((done['state'], done['missing'], done['failed']), ('COMPLETE', 0, 0))
         # At most one request per sentence: numbers said from pieces (number_splice) share them.
@@ -713,6 +730,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(restarted.speech.calls, [])
 
     def test_service_failure_stops_early_and_a_retry_fetches_only_what_is_missing(self):
+        self._observe_owned_readiness()
         good = self.speech.synthesize
         self.job.WORKERS = 1
         seen = []
@@ -726,6 +744,7 @@ class PreparationTests(unittest.TestCase):
         self.job.start()
         self.finish()
         self.job._ready = (0., None)
+        self._observe_owned_readiness(scan=True)
         failed = self.job.status()
         self.assertEqual((failed['state'], failed['ready'], failed['failed']), ('FAILED', 5, 3))
         self.assertIn('음성 합성 연결', failed['message'])
@@ -734,10 +753,12 @@ class PreparationTests(unittest.TestCase):
         self.job.start()
         self.finish()
         self.job._ready = (0., None)
+        self._observe_owned_readiness(scan=True)
         self.assertEqual(self.job.status()['state'], 'COMPLETE')
         self.assertLessEqual(len(self.speech.calls), failed['total'])
 
     def test_quota_errors_are_waited_out_instead_of_failing_the_batch(self):
+        self._observe_owned_readiness()
         good = self.speech.synthesize
         self.job.WORKERS = 1
         state = {'raised': 0}
@@ -756,7 +777,46 @@ class PreparationTests(unittest.TestCase):
             self.finish()
         self.assertEqual(wait.call_count, 2)
         self.job._ready = (0., None)
+        self._observe_owned_readiness(scan=True)
         self.assertEqual((self.job.status()['state'], self.job.status()['failed']), ('COMPLETE', 0))
+
+    def _observe_owned_readiness(self, *, scan=False):
+        import threading
+        import time
+        from audio_preparation_readiness import selection_key
+
+        if not hasattr(self, '_readiness_deadline'):
+            self._readiness_deadline = time.monotonic() + 60
+
+            def close():
+                result = self.job.close(timeout=1.)
+                self.assertTrue(result['closed'], result)
+                self.assertEqual(result['shutdown_debt'], [])
+                self.assertFalse(self.job.running())
+                self.assertFalse(self.job.readiness.thread and self.job.readiness.thread.is_alive())
+            # Registered after setUp: all owned workers close before files/env restore.
+            self.addCleanup(close)
+        if not scan:
+            return
+        requested = time.monotonic()
+        self.job.readiness.invalidate()
+        owner = selection_key(self.job.cache)
+        epoch = self.job.readiness.status()['epoch']
+        self.job.start_readiness()
+        wake = threading.Event()
+        while time.monotonic() < self._readiness_deadline:
+            status = self.job.readiness.status()
+            self.assertEqual(selection_key(self.job.cache), owner)
+            self.assertEqual(status['epoch'], epoch)
+            if (status['completed_at'] is not None and status['completed_at'] >= requested
+                    and status['unchecked'] == 0 and status['total'] == len(self.job.items())
+                    and status['evidence_age_s'] is not None
+                    and 0 <= status['evidence_age_s'] <= self.job.readiness.LEASE_S
+                    and status['state'] != 'CHECKING' and status['scan_running']):
+                self.assertEqual(status['shutdown_debt'], [])
+                return
+            wake.wait(min(.01, max(0., self._readiness_deadline - time.monotonic())))
+        self.fail('Owned readiness generation did not finish within the original 60 second budget')
 
     def test_stop_keeps_what_was_fetched_and_the_api_reports_progress(self):
         from fastapi import FastAPI
@@ -773,10 +833,12 @@ class PreparationTests(unittest.TestCase):
             return good(text, role=role, encoding=encoding)
         self.speech.synthesize = stop_after_ten
         with TestClient(app) as client:
+            self._observe_owned_readiness(scan=True)
             self.assertEqual(client.get('/api/live-coach/radio-audio').json()['state'], 'IDLE')
             client.post('/api/live-coach/radio-audio/prepare')
             self.finish()
             self.job._ready = (0., None)
+            self._observe_owned_readiness(scan=True)
             status = client.post('/api/live-coach/radio-audio/stop').json()
         self.assertEqual((status['state'], status['ready']), ('STOPPED', 10))
 

@@ -16,7 +16,12 @@ export function useGameSettings(read, write) {
     refresh(n => n + 1);
     return next;
   }, [selectedGame, write]);
-  return [values.current[selectedGame], update, values.current[activeGame]];
+  // Optional caller-owned canonicalization; never reread or persist preferences.
+  const transformMemory = useCallback(transform => {
+    values.current = Object.fromEntries(Object.entries(values.current).map(([game, value]) => [game, transform(value, game)]));
+    refresh(n => n + 1);
+  }, []);
+  return [values.current[selectedGame], update, values.current[activeGame], transformMemory];
 }
 export function GameSettingsNotice() {
   const { selectedGame, liveGame } = useGame();

@@ -40,6 +40,7 @@ class MultipartCatalogTests(unittest.TestCase):
             ('live_coaching.py', '_track_sectors', 'repair_check'),
             ('live_coaching.py', '_track_sectors', 'damage_check'),
             ('race_wheelspin.py', 'ingest', 'dynamic'),
+            ('tc_exit_coach.py', 'speak', 'dynamic'),
             ('corner_controls.py', 'speak_bias', 'control_bias_corner'),
         }
         # New builders must add an exercised representative below. This inventory
@@ -71,7 +72,7 @@ class MultipartCatalogTests(unittest.TestCase):
             if kwargs.get('speech_parts') and len(radio.pending) > before:
                 event = radio.pending[-1]
                 source = (Path(caller.f_code.co_filename).name, caller.f_code.co_name,
-                          'dynamic' if caller.f_code.co_name in ('_laps','_results','ingest') else args[0])
+                          'dynamic' if caller.f_code.co_name in ('_laps','_results','ingest','speak') else args[0])
                 found.add(source)
                 records.append(event)
             return result
@@ -94,6 +95,25 @@ class MultipartCatalogTests(unittest.TestCase):
             result = unittest.TestResult()
             unittest.TestSuite(cases).run(result)
             self.assertEqual(result.errors + result.failures, [])
+            from tc_exit_coach import ExitCoach, LIFT, CORRECTION
+            from test_tc_exit_coach import CAR_INFO, META, frame
+            for symptom in (LIFT, CORRECTION):
+                coach = ExitCoach()
+                radio = RaceRadio()
+                radio.metadata = dict(META)
+                radio.run_id = 'exit'
+                radio.brief_audio_timing = lambda role, parts: dict(
+                    version=1, basis='selected_audio_bytes', part_seconds=[1., 2.], duration_s=3.)
+                for i in range(70):
+                    s = frame(i)
+                    now = s['session_time']
+                    coach.ingest(CAR_INFO, s, radio.metadata, now)
+                # Isolate the multipart builder from the separate lap-evidence tests.
+                coach.result.update(repeated_loss=True, symptom=symptom)
+                coach.speak(s, radio, now, lambda _: True)
+                self.assertEqual(len(radio.pending), 1)
+                self.assertEqual(radio.pending[0]['speech_parts'], ['2번 코너.', symptom])
+                self.assertTrue(radio.pending[0]['prepared_only'])
             fixture = straight_cases.StraightBriefTests()
             fixture.setUp()
             fixture.live.pit_stop.ingest = lambda *args: {'kind': 'optional', 'repair_s': 30., 'fuel_s': 20.}

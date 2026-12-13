@@ -1,5 +1,6 @@
 """Compact numeric tire panel, with independently composited text and backdrop."""
 import tkinter as tk
+from contextlib import ExitStack
 from .positions import TirePositions, position_car
 from .pressure_ocr import WHEELS
 
@@ -18,6 +19,7 @@ class PressureOverlay:
                  background_opacity=85,content_opacity=100,radius=12):
         from scripts.overlay_native import NativeWindows
         self.native=NativeWindows()
+        self.closed=False
         self.parent=parent
         self.positions=TirePositions(settings_path)
         self.car=None
@@ -173,6 +175,10 @@ class PressureOverlay:
             self._save_position()
 
     def close(self):
-        self._save_position()
-        self.background.destroy()
-        self.window.destroy()
+        if self.closed:return
+        self.closed=True
+        # A save/child-destroy error must not leave the other panel mapped.
+        with ExitStack() as cleanup:
+            cleanup.callback(self.window.destroy)
+            cleanup.callback(self.background.destroy)
+            self._save_position()

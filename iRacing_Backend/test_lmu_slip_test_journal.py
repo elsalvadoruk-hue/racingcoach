@@ -66,7 +66,28 @@ class LmuSlipJournalTests(unittest.TestCase):
         from lmu_irsdk import LmuIrsdk
         from lmu_python_reader import FrameProcessor
         from lmu_sdk_layout import load_layout
-        layout=load_layout();processor=FrameProcessor(layout,include_slip=True)
+        import os
+        import lmu_sdk_layout as sdk
+
+        headers = os.environ.get('LMU_TEST_SDK_DIR')
+        if not headers:
+            layout = load_layout()
+        else:
+            snapshot = Path(__file__).resolve().parents[1] / 'logs/full-code-voice-audit-20261211/global-backend-parallel-v1/diagnostic-sdk-headers'
+            if headers != str(snapshot) or snapshot.resolve(strict=True) != snapshot:
+                raise ValueError('Unexpected offline header fixture')
+            with sdk._GUARD:
+                saved = [(table, tuple((k, id(v)) for k, v in table.items()))
+                         for table in (sdk._CACHE, sdk._DEPENDENCIES)]
+                try:
+                    with patch.dict(sdk._CACHE, clear=True), patch.dict(sdk._DEPENDENCIES, clear=True):
+                        layout = load_layout(snapshot, use_cache=False)
+                finally:
+                    if any(tuple((k, id(v)) for k, v in table.items()) != before for table, before in saved):
+                        raise AssertionError('Layout cache restoration failed')
+            if layout.fingerprint != '3ebcde098c35f8a691d5a8b4205e3fb731a01560cad1a0151c18cbff704ab008' or tuple(layout.dependencies) != tuple(sdk.HEADERS):
+                raise AssertionError('Unexpected offline layout')
+        processor=FrameProcessor(layout,include_slip=True)
         tu,su=processor.validate_and_copy(reader_frame(layout).data)
         raw=processor.snapshot(tu,su)
         journal=self.journal();self.addCleanup(journal.stop)
@@ -114,7 +135,8 @@ class LmuSlipJournalTests(unittest.TestCase):
 
     def test_realistic_large_grid_does_not_end_slip_capture_before_same_bounded_test_budget(self):
         from test_lmu_slip_test_tool import observation
-        journal=self.journal();journal.start(profile='slip-test')
+        journal=self.journal();self.addCleanup(journal.stop)
+        journal.start(profile='slip-test')
         frame=dict(telemetry_et=10.,in_pits=False,scoring_cars=[{'vehicle_id':i,'fields':'x'*450} for i in range(35)])
         with patch('lmu_journal.LIMIT_BYTES',128*1024):
             for i in range(40):

@@ -20,7 +20,7 @@ beforeEach(() => {
   useAudioOutput.mockImplementation(() => output);
   global.fetch = jest.fn(async url => ({ ok: true, json: async () =>
     url.endsWith('/reports') ? { pit_wall: { active: true, session_type: 'Race', state: 4 }, report: null } :
-    url.endsWith('/status') ? { connected: true, game: 'lmu', snapshot: { session_state: 4, session_type: 'Race' } } :
+    url.endsWith('/status') ? { connected: true, game: 'lmu', snapshot: { run_id: 'test', session_state: 4, session_type: 'Race' } } :
     { notes: [], voice: 'Fenrir', clips: { test: { audio_base64: 'test' }, yellow: { audio_base64: 'yellow' } } }
   }));
 });

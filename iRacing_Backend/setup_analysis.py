@@ -7,6 +7,7 @@ from analysis_models import AnalyzeRequest
 from analysis_numeric import parse_number, mean_finite
 from memory_store import LongTermMemoryStore
 from setup_profiles import supplement_setup_summary
+from setup_units import setup_observation
 logger = logging.getLogger('iRacingSetupTuner')
 
 
@@ -34,62 +35,70 @@ def nested_get(data: dict[str, Any], *path: str) -> Any:
 
 
 def extract_setup_summary(setup: dict[str, Any]) -> dict[str, Any]:
+    observations = {}
+
+    def measured(setting, *path):
+        item = setup_observation(setting, nested_get(setup, *path))
+        observations.setdefault(setting, []).append({**item, 'source_path': '.'.join(path)})
+        return item['value']
+
     summary = {
-        "front_arb_blades": parse_number(nested_get(setup, "Chassis", "FrontBrakesLights", "ArbBlades")),
-        "rear_arb_blades": parse_number(nested_get(setup, "Chassis", "Rear", "ArbBlades")),
-        "rear_wing_angle_deg": parse_number(nested_get(setup, "Chassis", "Rear", "RearWingAngle")),
-        "front_toe_mm": parse_number(nested_get(setup, "Chassis", "FrontBrakesLights", "TotalToeIn")),
+        "front_arb_blades": measured('front_arb_blades', "Chassis", "FrontBrakesLights", "ArbBlades"),
+        "rear_arb_blades": measured('rear_arb_blades', "Chassis", "Rear", "ArbBlades"),
+        "rear_wing_angle_deg": measured('rear_wing_angle_deg', "Chassis", "Rear", "RearWingAngle"),
+        "front_toe_mm": measured('front_toe_mm', "Chassis", "FrontBrakesLights", "TotalToeIn"),
         "front_ride_height_mm": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftFront", "RideHeight")),
-                parse_number(nested_get(setup, "Chassis", "RightFront", "RideHeight")),
+                measured('front_ride_height_mm', "Chassis", "LeftFront", "RideHeight"),
+                measured('front_ride_height_mm', "Chassis", "RightFront", "RideHeight"),
             ]
         ),
         "rear_ride_height_mm": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftRear", "RideHeight")),
-                parse_number(nested_get(setup, "Chassis", "RightRear", "RideHeight")),
+                measured('rear_ride_height_mm', "Chassis", "LeftRear", "RideHeight"),
+                measured('rear_ride_height_mm', "Chassis", "RightRear", "RideHeight"),
             ]
         ),
         "front_spring_n_per_mm": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftFront", "SpringRate")),
-                parse_number(nested_get(setup, "Chassis", "RightFront", "SpringRate")),
+                measured('front_spring_n_per_mm', "Chassis", "LeftFront", "SpringRate"),
+                measured('front_spring_n_per_mm', "Chassis", "RightFront", "SpringRate"),
             ]
         ),
         "rear_spring_n_per_mm": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftRear", "SpringRate")),
-                parse_number(nested_get(setup, "Chassis", "RightRear", "SpringRate")),
+                measured('rear_spring_n_per_mm', "Chassis", "LeftRear", "SpringRate"),
+                measured('rear_spring_n_per_mm', "Chassis", "RightRear", "SpringRate"),
             ]
         ),
         "front_camber_deg": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftFront", "Camber")),
-                parse_number(nested_get(setup, "Chassis", "RightFront", "Camber")),
+                measured('front_camber_deg', "Chassis", "LeftFront", "Camber"),
+                measured('front_camber_deg', "Chassis", "RightFront", "Camber"),
             ]
         ),
         "rear_camber_deg": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftRear", "Camber")),
-                parse_number(nested_get(setup, "Chassis", "RightRear", "Camber")),
+                measured('rear_camber_deg', "Chassis", "LeftRear", "Camber"),
+                measured('rear_camber_deg', "Chassis", "RightRear", "Camber"),
             ]
         ),
         "rear_toe_mm": mean_finite(
             [
-                parse_number(nested_get(setup, "Chassis", "LeftRear", "ToeIn")),
-                parse_number(nested_get(setup, "Chassis", "RightRear", "ToeIn")),
+                measured('rear_toe_mm', "Chassis", "LeftRear", "ToeIn"),
+                measured('rear_toe_mm', "Chassis", "RightRear", "ToeIn"),
             ]
         ),
-        "diff_preload_nm": parse_number(nested_get(setup, "Chassis", "Differential", "DiffPreload")),
-        "brake_bias_pct": parse_number(nested_get(setup, "Chassis", "InCarAdjustments", "BrakePressureBias")),
-        "abs_setting": parse_number(nested_get(setup, "Chassis", "InCarAdjustments", "AbsSetting")),
-        "tc_setting": parse_number(nested_get(setup, "Chassis", "InCarAdjustments", "TcSetting")),
-        "starting_pressure_kpa": parse_number(nested_get(setup, "TiresAero", "LeftFront", "StartingPressure")),
-        "front_rh_at_speed_mm": parse_number(nested_get(setup, "TiresAero", "AeroBalanceCalc", "FrontRhAtSpeed")),
-        "rear_rh_at_speed_mm": parse_number(nested_get(setup, "TiresAero", "AeroBalanceCalc", "RearRhAtSpeed")),
-        "front_downforce_pct": parse_number(nested_get(setup, "TiresAero", "AeroBalanceCalc", "FrontDownforce")),
+        "diff_preload_nm": measured('diff_preload_nm', "Chassis", "Differential", "DiffPreload"),
+        "brake_bias_pct": measured('brake_bias_pct', "Chassis", "InCarAdjustments", "BrakePressureBias"),
+        "abs_setting": measured('abs_setting', "Chassis", "InCarAdjustments", "AbsSetting"),
+        "tc_setting": measured('tc_setting', "Chassis", "InCarAdjustments", "TcSetting"),
+        "starting_pressure_kpa": measured('starting_pressure_kpa', "TiresAero", "LeftFront", "StartingPressure"),
+        "front_rh_at_speed_mm": measured('front_rh_at_speed_mm', "TiresAero", "AeroBalanceCalc", "FrontRhAtSpeed"),
+        "rear_rh_at_speed_mm": measured('rear_rh_at_speed_mm', "TiresAero", "AeroBalanceCalc", "RearRhAtSpeed"),
+        "front_downforce_pct": measured('front_downforce_pct', "TiresAero", "AeroBalanceCalc", "FrontDownforce"),
     }
+    summary['unit_observations'] = observations
     return supplement_setup_summary(setup, summary, parse_number)
 
 
@@ -425,7 +434,7 @@ def ride_aero_items(vehicle: dict[str, Any]) -> list[str]:
     ride = vehicle.get("ride_height", {})
     aero = vehicle.get("aero", {})
     items: list[str] = []
-    if ride.get("status") == "VALID":
+    if ride.get("status") == "VALID" and (ride.get('support') or {}).get('status') == 'AVAILABLE':
         items.append(
             "바텀아웃: " + ("검출" if ride.get("bottoming_detected") else "미검출")
             + f" ({ride.get('bottoming_events', 0)} events)"

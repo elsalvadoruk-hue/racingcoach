@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
 
 _runtime = tempfile.TemporaryDirectory(prefix="iracing-overlay-", ignore_cleanup_errors=True)
 atexit.register(_runtime.cleanup)
@@ -97,6 +98,23 @@ class LapOverlayTests(unittest.TestCase):
     def test_lap_grids_keep_rpm(self):
         grid = api.TelemetryAnalyzer(self.telemetry)._lap_grid(self.telemetry.laps[0])
         self.assertIn("RPM", grid)
+
+    def test_repeated_display_number_refuses_own_overlay_alias_with_422(self):
+        self.telemetry.laps=[replace(lap,lap_number=1) for lap in (self.telemetry.laps[0],self.telemetry.laps[2])]
+        with self.assertRaises(HTTPException) as raised:
+            self.run_overlay(laps=[1])
+        self.assertEqual(raised.exception.status_code,422)
+
+    def test_repeated_extra_recording_number_refuses_alias_with_422(self):
+        from unittest.mock import patch
+        other=three_laps()
+        other.path=_root/'extra-repeat.ibt'
+        other.laps=[replace(lap,lap_number=1) for lap in (other.laps[0],other.laps[2])]
+        with patch.object(api,'resolve_telemetry_file',return_value=other.path), \
+                patch.object(api.repository,'load',return_value=other):
+            with self.assertRaises(HTTPException) as raised:
+                self.run_overlay(laps=[1],extra=[{'source':'IBT','filename':other.path.name,'lap':1}])
+        self.assertEqual(raised.exception.status_code,422)
 
 
 if __name__ == "__main__":

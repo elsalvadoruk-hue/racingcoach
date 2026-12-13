@@ -36,7 +36,7 @@ class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 link_state='DRIVING', sample_age_s=.01, game='lmu', run_id='synthetic'))
         app = FastAPI()
         with patch('voice_coach.SpotterAudio'), patch.object(app, 'include_router', wraps=app.include_router) as included:
-            register_voice_routes(app, SimpleNamespace(live=live, speech=None), None, None, None, None)
+            register_voice_routes(app, SimpleNamespace(live=live, speech=None, store=SimpleNamespace(record_radio=lambda items: None)), None, None, None, None)
         voice_router = included.call_args.args[0]
 
         @app.get('/synthetic-control')
@@ -44,6 +44,8 @@ class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             return {'ok': True}
 
         stream = next(route.endpoint for route in voice_router.routes if route.path == '/api/live-coach/spotter/events')
+        self.routes = {route.path:route.endpoint for route in voice_router.routes if getattr(route, 'methods', None) != {'GET'}}
+        self.live = live
         return app, stream, view
 
     async def assert_control_responsive(self, stream, app, release):
@@ -96,6 +98,56 @@ class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
             await self.assert_control_responsive(stream, app, release)
         finally:
             release.set(); owner.join(2)
+
+    async def test_hotkey_feedback_and_render_do_not_hold_the_event_loop(self):
+        from fastapi import WebSocketDisconnect
+        from voice_coach import RadioDeliveryBatch
+        for operation in ('hotkey', 'feedback', 'render'):
+            with self.subTest(operation=operation):
+                app, _, _ = self.app()
+                loop_thread = threading.get_ident()
+                seen = []
+                class Probe:
+                    def __enter__(self):
+                        seen.append(threading.get_ident())
+                    def __exit__(self, *args):
+                        pass
+                self.live.lock = Probe()
+                def state(**kwargs):
+                    with self.live.lock:
+                        if kwargs:
+                            raise WebSocketDisconnect()
+                        return {'hotkey_serial': 0}
+                self.live.hotkey_state = state
+                self.live.radio.get = lambda *_: None
+                self.live.run_id = 'synthetic'
+                self.live.identity = {}
+                self.live.pit_wall = SimpleNamespace(race={})
+                prefix = '/api/live-coach/'
+                if operation == 'hotkey':
+                    await self.routes[prefix+'events'](FakeSocket())
+                elif operation == 'render':
+                    self.assertEqual(await self.routes[prefix+'spotter/radio/{identifier}/render']('old'), {'event':None})
+                else:
+                    result = await self.routes[prefix+'radio-delivery'](RadioDeliveryBatch(events=[]))
+                    self.assertEqual(result, {'recorded': 0})
+                self.assertTrue(seen)
+                self.assertNotIn(loop_thread, seen)
+
+    async def test_disabled_report_settings_and_snapshot_do_not_hold_event_loop(self):
+        from voice_coach import VoiceCoach, ReportRequest
+        seen = []
+        class Monitor:
+            def __enter__(self):
+                seen.append(threading.get_ident())
+            def __exit__(self, *args):
+                pass
+        live = SimpleNamespace(lock=Monitor(), context=lambda: {'connected': False}, race_view=lambda **kw: {})
+        coach = SimpleNamespace(live=live, lock=threading.RLock(), prepared_reports=[])
+        result = await VoiceCoach.report(coach, ReportRequest(level='off'))
+        self.assertIsNone(result['report'])
+        self.assertTrue(seen)
+        self.assertNotIn(threading.get_ident(), seen)
 
     async def test_source_health_not_queued_behind_unrelated_sync_route_workers(self):
         app, _, _ = self.app()

@@ -34,7 +34,7 @@ test.each(['spotter','coach'])('restoring a saved %s voice under Strict Mode sen
   const {result,unmount}=renderHook(()=>useSpotter('http://test',audio),{reactStrictMode:true});
   await waitFor(()=>expect(result.current.library.operation?.state).toBe('COMPLETE'));
   expect(requests).toHaveLength(1);
-  expect(requests[0].signal.aborted).toBe(false);
+  expect(requests[0].signal).toBeUndefined(); // Mutations cannot be cancelled to unlock the server lane.
   expect(requests[0].body.voice_packs).toEqual(choices);
   expect(result.current.error).toBe('');
   expect(result.current.settingsBusy).toBe(false);
@@ -66,12 +66,17 @@ test('unmount before saved-voice restoration starts sends no settings request',a
   expect(requests).toHaveLength(0);
 });
 
-test('a built-in voice without saved packs does not start a restoration operation',async()=>{
+test('a built-in voice explicitly clears previous server packs without migrating storage',async()=>{
   localStorage.setItem('iracing.spotter.settings',JSON.stringify({...saved,voice_packs:{}}));
+  const before=localStorage.getItem('iracing.spotter.settings');
   const {result,unmount}=renderHook(()=>useSpotter('http://test',audio),{reactStrictMode:true});
   await act(async()=>{});
-  expect(requests).toHaveLength(0);
-  expect(result.current.library.operation).toBeNull();
+  expect(requests).toHaveLength(1);
+  expect(requests[0].body.voice_packs).toEqual({});
+  expect(requests[0].body.custom_pack).toBeNull();
+  expect(result.current.voiceSelectionReady).toBe(true);
+  expect(localStorage.getItem('iracing.spotter.settings')).toBe(before);
+  expect(localStorage.getItem('iracing.spotter.settings.iracing')).toBeNull();
   expect(result.current.settingsBusy).toBe(false);
   unmount();
 });
@@ -88,3 +93,14 @@ test('normal saved-voice restoration does not repeat on library or settings rere
   expect(result.current.error).toBe('');
   unmount();
 });
+
+test.each([[true,0,5],[false,0,0],[undefined,0,0],[true,8,8]])(
+  'formation enabled=%s and saved count=%i restore a consistent setting', async (enabled,count,expected) => {
+    localStorage.setItem('iracing.spotter.settings',JSON.stringify({...saved,formation_calls:count,alerts:{formation:enabled}}));
+    const {result,unmount}=renderHook(()=>useSpotter('http://test',audio));
+    await waitFor(()=>expect(requests).toHaveLength(1));
+    expect(result.current.settings.formation_calls).toBe(expected);
+    expect(requests[0].body.formation_calls).toBe(expected);
+    expect(requests[0].body.alerts.formation).toBe(enabled===true);
+    unmount();
+  });

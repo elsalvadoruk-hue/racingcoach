@@ -10,6 +10,26 @@ import install_ui
 
 
 class InstallScreenTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for name in ('src', 'public', 'node_modules/react-scripts'):
+            (root / name).mkdir(parents=True)
+        (root / 'src/App.js').write_text('inert source')
+        (root / 'public/index.html').write_text('inert public template')
+        (root / 'package.json').write_text('{}')
+        scoped_root = patch.object(install_ui, 'ROOT', root)
+        scoped_root.start()
+        self.addCleanup(scoped_root.stop)
+
+    def successful_build_process(self, args, **kwargs):
+        # Only positive process fixtures produce output through the real wrapper.
+        if args[1:] == ['run', 'build']:
+            (install_ui.ROOT / 'build').mkdir(exist_ok=True)
+            (install_ui.ROOT / 'build/index.html').write_text('inert newly produced screen')
+        return Mock(returncode=0)
+
     def test_windows_uses_cmd_even_when_python_finds_extensionless_npm(self):
         npm = r'C:\Program Files\nodejs\npm'
         npm_cmd = npm + '.cmd'
@@ -18,7 +38,7 @@ class InstallScreenTests(unittest.TestCase):
         def launch(args, **kwargs):
             if args[0] == npm:
                 raise OSError(8, 'not a valid Win32 application', None, 193)
-            return Mock(returncode=0)
+            return self.successful_build_process(args, **kwargs)
 
         with patch('sys.platform', 'win32'), \
                 patch.object(install_ui, 'build_is_current', side_effect=[False, True]), \
@@ -44,7 +64,7 @@ class InstallScreenTests(unittest.TestCase):
         with patch('sys.platform', 'linux'), \
                 patch.object(install_ui, 'build_is_current', side_effect=[False, True]), \
                 patch.object(install_ui.shutil, 'which', side_effect=commands.get), \
-                patch.object(install_ui.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+                patch.object(install_ui.subprocess, 'run', side_effect=self.successful_build_process) as run:
             self.assertEqual(install_ui.install(), 0)
             self.assertEqual(run.call_args_list[0].args[0], ['/usr/bin/npm', 'ci'])
 
@@ -109,7 +129,7 @@ class InstallScreenTests(unittest.TestCase):
         npm = r'C:\Program Files\nodejs\npm.cmd'
         with patch.object(install_ui, 'build_is_current', side_effect=[False, True]), \
                 patch.object(install_ui.shutil, 'which', return_value=npm), \
-                patch.object(install_ui.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+                patch.object(install_ui.subprocess, 'run', side_effect=self.successful_build_process) as run:
             self.assertEqual(install_ui.install(), 0)
             self.assertEqual(run.call_args_list, [call([npm, 'ci'], cwd=install_ui.ROOT, check=False),
                                                  call([npm, 'run', 'build'], cwd=install_ui.ROOT, check=False)])

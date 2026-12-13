@@ -386,10 +386,12 @@ class DeliveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict('os.environ',{'IRACING_RADIO_AUDIO_DIR':directory}):
                 cache=RadioAudioCache(speech,Path(directory))
+            cache.custom_packs=SimpleNamespace(selected=None,selections={},generation=0,
+                has_selection=lambda role:False,has_binding=lambda role,text:False,has=lambda role,text:False)
             path=cache.path('coach',event['speech_text'])
             coach=SimpleNamespace(live=SimpleNamespace(lock=threading.RLock(),clock=lambda:1.,
                 radio=SimpleNamespace(get=lambda *args:event)),fixed_audio=cache,
-                speech=speech,custom_packs=SimpleNamespace(has_selection=lambda role:False),radio_audio_mode=lambda e:(cache.cached('coach',e['speech_text']),False),cloud_lock=asyncio.Lock())
+                speech=speech,custom_packs=cache.custom_packs,radio_audio_mode=lambda e:(cache.cached('coach',e['speech_text']),False),cloud_lock=asyncio.Lock())
             app=FastAPI()
             with patch.object(voice_coach,'SpotterAudio'):
                 voice_coach.register_voice_routes(app,coach,None,None,None,None)

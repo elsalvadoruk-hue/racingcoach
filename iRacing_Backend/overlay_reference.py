@@ -281,11 +281,12 @@ class AlignedReference:
 
 class OverlayReference:
     """One latest request, cancellable HTTP waits, no disk/network access in observe()."""
-    def __init__(self, reference_dir, loader, clock=time.monotonic, fetch=None, pinned_loader=None, personal_loader=None):
+    def __init__(self, reference_dir, loader, clock=time.monotonic, fetch=None, pinned_loader=None, personal_loader=None, web_provider=None):
         self.directory = Path(reference_dir)
         self.loader, self.clock = loader, clock
         self.pinned_loader = pinned_loader
         self.personal_loader = personal_loader
+        self.web_provider = web_provider
         self.fetch = fetch or self._fetch
         self.condition = threading.Condition()
         self.stopped = threading.Event()
@@ -293,6 +294,8 @@ class OverlayReference:
         self.key = self.hard_key = None
         self.last_lap = None
         self.pending = None
+        self._request_epoch = 0
+        self._worker_epoch = None
         self.reference = None
         self.diagnostics = CornerDiagnostics()
         self.retry_at = 0
@@ -316,14 +319,17 @@ class OverlayReference:
         key = (*hard_key, bucket('fuel_l', 20), bucket('track_temp_c', 8))
         with self.condition:
             if not enabled or not preparing(view):
+                self._request_epoch += 1
                 self.key = self.hard_key = self.pending = self.reference = None
                 self.state = {'state': 'IDLE', 'message': '주행 대기'}
                 return
             if not view.get('run_id') or (not pinned and not all((context['car_platform_id'], context['track_platform_id']))):
+                self._request_epoch += 1
                 self.key = self.hard_key = self.pending = self.reference = None
                 self.state = {'state': 'UNAVAILABLE', 'message': '차량·트랙 확인 필요'}
                 return
             if not pinned and conditions['weather_declared_wet'] is None and self.personal_loader is None:
+                self._request_epoch += 1
                 self.key = self.hard_key = self.pending = self.reference = None
                 self.state = {'state': 'UNAVAILABLE', 'message': '노면 상태 확인 필요'}
                 return
@@ -347,6 +353,7 @@ class OverlayReference:
             if self.pending is not None and key == self.key:
                 return
             self.key, self.hard_key = key, hard_key
+            self._request_epoch += 1
             self.reference = None
             self.state = {'state': 'LOADING', 'message': '과제 기준 읽는 중' if pinned else '비교 기록 찾는 중'}
             self.retry_at = max(self.clock()+300, self.network_retry_at)
@@ -371,7 +378,8 @@ class OverlayReference:
                                                reference.gear_at((view.get('snapshot') or {}).get('distance_pct')) if reference and active else None)}
 
     def _active(self, key):
-        return not self.stopped.is_set() and key == self.key
+        return (not self.stopped.is_set() and key == self.key
+                and (threading.current_thread() is not self.worker or self._worker_epoch == self._request_epoch))
 
     def _fetch(self, path, token, query=None):
         url = f"{g61.API_BASE}/{path.lstrip('/')}"
@@ -416,10 +424,13 @@ class OverlayReference:
                     candidates.append({**meta, '_path': csv})
         return ranked_metadata(candidates, context, relaxed)
 
-    def _load(self, candidate, length):
-        check_csv(candidate['_path'])
-        lap = self.loader(candidate['_path'])
-        quality = check_lap(lap, length)
+    def _load(self, candidate, length, *, web_origin=None):
+        if web_origin is None:
+            check_csv(candidate['_path'])
+            lap = self.loader(candidate['_path'])
+            quality = check_lap(lap, length)
+        else:
+            lap, quality = self.web_provider.consume(web_origin, candidate['_path'], length)
         # Preserve the actual lap's metadata. The score is for display only.
         aligned = AlignedReference(lap, length)
         unknown = candidate.get('coverage', 0) < 1 or bool(candidate.get('_unknown_conditions'))
@@ -446,6 +457,9 @@ class OverlayReference:
             return None
         from garage61_filename import garage61_filename_metadata
         from reference_conditions import external_reference_compatibility
+        from garage61_reader import RegisteredGarage61Provider
+        if type(self.web_provider) is not RegisteredGarage61Provider:
+            return None
         candidates = []
         paths = []
         catalog = g61.load_json(self.directory/'garage61_catalog.json')
@@ -464,14 +478,22 @@ class OverlayReference:
                     continue
         for _, path in sorted(paths, key=lambda item: item[0], reverse=True)[:1500]:
             meta = garage61_filename_metadata(path)
-            if (meta and meta['lap_id'].upper() not in known_ids
-                    and external_reference_compatibility(meta, context['identity']).get('compatible')):
+            if meta and meta['lap_id'].upper() not in known_ids:
                 candidates.append({**meta, '_path': path})
         for candidate in sorted(candidates, key=lambda item: (item['lap_time_s'], item['name'])):
             if not self._active(key):
                 return None
             try:
-                aligned, state = self._load({**candidate, 'similarity': 0., 'coverage': 0.}, length)
+                origin = self.web_provider.parse_web(candidate['_path'], length)
+                if not self._active(key):
+                    return None
+                metadata = self.web_provider.compatibility_metadata(origin, candidate['_path'], length)
+                if not external_reference_compatibility(metadata, context['identity']).get('compatible'):
+                    continue
+                aligned, state = self._load({**candidate, 'similarity': 0., 'coverage': 0.}, length, web_origin=origin)
+                if not self._active(key):
+                    return None
+                aligned._web_publication = (self.web_provider, origin, candidate['_path'], length)
                 return aligned, {**state, 'source': 'GARAGE61', 'unverified_conditions': True,
                     'message': 'Garage61 웹 CSV · 조건 미확인 기준',
                     'condition_note': '조건 미확인 기준 · 깨끗한 랩·180일 이내 여부·날씨·연료·타이어 미확인'}
@@ -637,6 +659,7 @@ class OverlayReference:
                 if self.stopped.is_set():
                     return
                 key, context, length = self.pending
+                self._worker_epoch = self._request_epoch
                 self.pending = None
             try:
                 reference, status = self._prepare(key, context, length)
@@ -647,6 +670,16 @@ class OverlayReference:
                 reference, status = None, {'state': state, 'message': message}
             except Exception:
                 reference, status = None, {'state': 'ERROR', 'message': '비교 기록 확인 필요'}
+            # Recheck the consumed web operation immediately before publication.
+            # File/metadata I/O stays outside the lock so observe() remains cheap;
+            # the locked epoch check below still fences cancellation and A→B→A.
+            publication = getattr(reference, '_web_publication', None)
+            if publication is not None:
+                try:
+                    provider, origin, path, source_length = publication
+                    provider.validate_publication(origin, path, source_length)
+                except (OSError, ValueError, KeyError, TypeError):
+                    reference, status = None, {'state': 'NO_MATCH', 'message': 'Garage61 웹 CSV 조건 변경 · 다시 확인 필요'}
             with self.condition:
                 if self._active(key):
                     self.reference, self.state = reference, status

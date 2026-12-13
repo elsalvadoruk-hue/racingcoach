@@ -196,7 +196,13 @@ class CornerDrill:
         length = _num(track_length_m) or _num(plan.get('track_length_m'))
         if not length:
             return
-        prev, self.prev = self.prev, {'pct': pct, 'time': time, 'speed': speed, 'incidents': sample.get('incidents')}
+        owner = tuple(sample.get(k) for k in ('game', 'run_id', 'session_num', 'car_id', 'track_id'))
+        prev, self.prev = self.prev, {'pct': pct, 'time': time, 'speed': speed,
+                                     'incidents': sample.get('incidents'), 'owner': owner}
+        if prev is not None and (not 0 <= time - prev['time'] <= MAX_GAP_S or prev.get('owner') != owner):
+            # Prime from this row; neither crossing can span unobserved time.
+            self.current = None
+            return
         if prev and prev.get('incidents') != sample.get('incidents'):
             self.current = None
             return
@@ -230,8 +236,6 @@ class CornerDrill:
                 self.phase = 'RUNNING'
                 self._begin(pct, time, from_reset=True)
                 return
-            if self.current is not None and (time - prev['time'] > MAX_GAP_S or time < prev['time']):
-                self.current = None                              # a gap: this attempt cannot be timed
         if self.current is None:
             # Driving into the section the ordinary way (before anything is saved, or after a lap).
             if prev is not None and self._crossed(prev['pct'], pct, plan['start_pct']):

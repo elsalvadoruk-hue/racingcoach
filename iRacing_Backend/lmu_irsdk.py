@@ -16,6 +16,8 @@ import os
 import re
 import time
 
+from live_input_channels import (adapter_channel_quality, valid_bool_flag, valid_clutch,
+                                 valid_individual_phase, valid_rpm, valid_wheel_rotation_radps)
 from lmu_frame import GEOMETRY, normalise as normalise_frame, normalise_traffic
 from lmu_journal import FrameJournal
 from lmu_race_signals import last_lap_signal, yellow_signal
@@ -285,6 +287,23 @@ class LmuIrsdk:
         self.left_right.reset()
         self.projected.clear()
 
+    def _slip_observation(self, raw, *, live):
+        from slip_lmu_inputs import normalise_lmu_slip
+        obs = normalise_lmu_slip(raw, live=live)
+        if obs.get('source') != 'LMU_PYTHON' or not isinstance(raw, dict):
+            return obs
+        raw_obs = raw.get('slip_observation')
+        raw_wheels = raw_obs.get('wheels') if isinstance(raw_obs, dict) else None
+        obs_wheels = obs.get('wheels')
+        if (isinstance(raw_wheels, (list, tuple)) and isinstance(obs_wheels, list)
+                and len(raw_wheels) == 4 and len(obs_wheels) == 4):
+            for dst, src in zip(obs_wheels, raw_wheels):
+                if (isinstance(dst, dict) and isinstance(src, dict)
+                        and src.get('position') == dst.get('position')
+                        and 'rotation_radps' in src):
+                    dst['rotation_radps'] = valid_wheel_rotation_radps(src.get('rotation_radps'))
+        return obs
+
     # --- frame access ---------------------------------------------------
     def freeze_var_buffer_latest(self):
         if self.source is None:
@@ -297,6 +316,8 @@ class LmuIrsdk:
             return
         if raw is None:
             return
+        raw_inputs = ({k: raw.get(k) for k in ('engine_rpm', 'clutch_ratio', 'abs_active', 'tc_active')}
+                      if isinstance(raw, dict) else {})
         snapshot = raw if self.normalised else normalise_frame(raw)
         if snapshot is None or snapshot.get('telemetry_et') is None:
             return
@@ -312,13 +333,12 @@ class LmuIrsdk:
             # Journal exactly what was read, with the traffic actually used.
             journal_frame = {**snapshot, 'traffic': traffic or {'status': 'UNAVAILABLE'}}
             if getattr(self.journal, 'profile', None) == 'slip-test':
-                from slip_lmu_inputs import normalise_lmu_slip
                 # Explicit local test profile only. Capture the original section
                 # clocks before compatibility scoring can hold or replace them.
                 journal_frame['slip_test_identity'] = {
                     'track_path': stable_id('track', str(raw.get('track_name') or '')[:256]),
                     'car_path': stable_id('car', str(raw.get('vehicle_model') or '')[:256])}
-                self.journal.write(journal_frame, slip_observation=normalise_lmu_slip(raw))
+                self.journal.write(journal_frame, slip_observation=self._slip_observation(raw, live=True))
             else:
                 self.journal.write(journal_frame)
             try:
@@ -329,10 +349,9 @@ class LmuIrsdk:
         # Preserve separate raw-section clocks. The normal compatibility frame
         # and standard journal omit these private dynamics fields.
         if os.getenv('IRACING_SLIP_SHADOW', '1') == '1':
-            from slip_lmu_inputs import normalise_lmu_slip
-            snapshot = dict(snapshot, slip_observation=normalise_lmu_slip(raw, live=not self.normalised))
+            snapshot = dict(snapshot, slip_observation=self._slip_observation(raw, live=not self.normalised))
         self.snapshot = snapshot
-        self._translate(snapshot, traffic)
+        self._translate(snapshot, traffic, raw_inputs=raw_inputs)
 
     def _hold_scoring(self, s):
         """Bridge frames without aligned scoring (and so without the session's
@@ -436,7 +455,7 @@ class LmuIrsdk:
             cached = self.car_ids[(car, model)] = car_key(car, model)
         return cached
 
-    def _translate(self, s, traffic):
+    def _translate(self, s, traffic, raw_inputs=None):
         length = s.get('track_length_m')
         track, car = s.get('track_name') or '', s.get('car_name') or ''
         kind = session_type(s.get('session_type_code'))
@@ -482,6 +501,11 @@ class LmuIrsdk:
             traffic = None
         wetness = s.get('track_wetness_ratio')
         rain = s.get('rain_ratio')
+        raw_src = raw_inputs if isinstance(raw_inputs, dict) else s
+        rpm_val = valid_rpm(s.get('engine_rpm'))
+        clutch_val = valid_clutch(s.get('clutch_ratio'))
+        abs_val = valid_bool_flag(s.get('abs_active'))
+        tc_val = valid_bool_flag(s.get('tc_active'))
         self.vars = {
             'SessionTime': telemetry_et, 'SessionNum': num, 'SessionState': self._state(s),
             'SessionFlags': self._flags(s), 'SessionTimeRemain': s.get('session_remaining_s'),
@@ -493,13 +517,13 @@ class LmuIrsdk:
             'LapCurrentLapTime': (telemetry_et - s['lap_start_et']
                                   if telemetry_et is not None and s.get('lap_start_et') is not None else None),
             'Speed': s.get('speed_mps'), 'Throttle': s.get('throttle_ratio'), 'Brake': s.get('brake_ratio'),
-            'Clutch': s.get('clutch_ratio'),
+            'Clutch': clutch_val,
             # rF2/LMU steering is positive to the right; iRacing positive to the left.
             'SteeringWheelAngle': None if steering is None else -steering,
             # Not an iRacing variable: steering as a share of full lock, for the quiet-moment check
             # when the wheel reports no range (and so no angle).
             'SteeringLockRatio': None if ratio is None else -ratio,
-            'Gear': s.get('gear'), 'RPM': s.get('engine_rpm'), 'FuelLevel': s.get('fuel_l'),
+            'Gear': s.get('gear'), 'RPM': rpm_val, 'FuelLevel': s.get('fuel_l'),
             'dcBrakeBias': s.get('brake_bias'), 'dcABS': s.get('abs_setting'),
             'dcTractionControl': s.get('tc_setting'),
             'IsOnTrack': on_track, 'OnPitRoad': s.get('in_pits'), 'IsReplayPlaying': False,
@@ -520,6 +544,14 @@ class LmuIrsdk:
             'LmuWheels': s.get('wheels'), 'LmuWheelSampleTime': telemetry_et if s.get('wheels') else None,
             'LmuScoringSampleTime': scoring_et, 'LmuTelemetrySampleTime': telemetry_et,
             'LmuScoringHeld': s.get('scoring_held', False),
+            'LmuTcActive': tc_val,
+            'LmuRpmQuality': adapter_channel_quality(raw_src.get('engine_rpm'), rpm_val, 'rpm'),
+            'LmuClutchQuality': adapter_channel_quality(raw_src.get('clutch_ratio'), clutch_val, 'clutch'),
+            'LmuAbsActiveQuality': adapter_channel_quality(raw_src.get('abs_active'), abs_val, 'abs_active'),
+            'LmuTcActiveQuality': adapter_channel_quality(raw_src.get('tc_active'), tc_val, 'tc_active'),
+            'LmuTelemetryUpdated': s.get('telemetry_updated') if type(s.get('telemetry_updated')) is bool else None,
+            'LmuScoringUpdated': s.get('scoring_updated') if type(s.get('scoring_updated')) is bool else None,
+            'LmuIndividualPhase': valid_individual_phase(s.get('individual_phase')),
             'LmuTimeGapAhead': s.get('time_gap_ahead_s'), 'LmuTimeGapBehind': s.get('time_gap_behind_s'),
             'LmuPlaceGapAhead': s.get('place_gap_ahead_s'), 'LmuPlaceGapBehind': s.get('place_gap_behind_s'),
             'LmuWarningSampleTime': (telemetry_et if s.get('parts_detached') is not None
@@ -527,7 +559,7 @@ class LmuIrsdk:
             'PlayerTrackSurface': _surface(player_row, s) if player_row else None,
             'PlayerCarPosition': s.get('overall_position'), 'PlayerCarClassPosition': s.get('class_position'),
             'PlayerFinishStatus': s.get('finish_status'),
-            'EngineWarnings': warnings, 'BrakeABSactive': s.get('abs_active'), 'YawRate': s.get('yaw_rate'),
+            'EngineWarnings': warnings, 'BrakeABSactive': abs_val, 'YawRate': s.get('yaw_rate'),
             'TrackWetness': _wetness(wetness),
             'WeatherDeclaredWet': (None if wetness is None and rain is None
                                    else (wetness or 0) >= .1 or (rain or 0) >= .1),

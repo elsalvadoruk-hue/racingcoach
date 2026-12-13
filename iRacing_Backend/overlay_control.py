@@ -73,6 +73,9 @@ class OverlayController:
         self.auto_show = None
         self.monitor_stop = threading.Event()
         self.monitor = None
+        self.reader_thread = None
+        self.shutdown_debt = []
+        self.closing = False
         self.suspended = False
         self.log_directory = None
         self.settings_target = None
@@ -227,6 +230,7 @@ class OverlayController:
                     "slip_live_enabled": self.slip.live_enabled,
                     "slip_delivery": self.slip.status(),
                     "slip_capabilities": self.slip_capabilities(latest),
+                    "shutdown_debt": getattr(self, 'shutdown_debt', []),
                     "error": self.error or store.load_error}
 
     def studio_store(self):
@@ -287,6 +291,8 @@ class OverlayController:
 
     def _start_child(self):
         with self.operation_lock:
+            if self.closing or self.shutdown_debt:
+                raise RuntimeError('오버레이 종료를 아직 확인하지 못했습니다.')
             if os.name != "nt":
                 raise RuntimeError("오버레이는 Windows에서 사용할 수 있습니다.")
             if importlib.util.find_spec("PIL") is None:
@@ -308,7 +314,8 @@ class OverlayController:
                                                     encoding="utf-8", bufsize=1,
                                                     creationflags=subprocess.CREATE_NO_WINDOW)
                 process = self.process
-                threading.Thread(target=self._read, args=(process,), name="overlay-state", daemon=True).start()
+                self.reader_thread = threading.Thread(target=self._read, args=(process,), name="overlay-state", daemon=True)
+                self.reader_thread.start()
                 deadline = monotonic()+8
                 while self.current is None and process.poll() is None and monotonic() < deadline:
                     self.condition.wait(timeout=min(0.1, max(0, deadline-monotonic())))
@@ -465,6 +472,8 @@ class OverlayController:
             return self.status()
 
     def start_monitor(self, provider, summary=None):
+        if getattr(self, 'closing', False) or getattr(self, 'shutdown_debt', []):
+            raise RuntimeError('오버레이 종료를 아직 확인하지 못했습니다.')
         if self.monitor and self.monitor.is_alive():
             return
         self.monitor_stop.clear()
@@ -490,12 +499,34 @@ class OverlayController:
         self.monitor.start()
 
     def close(self):
+        primary = sys.exception()
+        errors, debt = [], []
+        self.closing = True
         self.monitor_stop.set()
-        if self.monitor:
-            self.monitor.join(timeout=10)
+        callbacks = []
+        if self.monitor and getattr(self.monitor, 'ident', None) is not None:
+            callbacks.append(('monitor', lambda: self.monitor.join(timeout=1.0)))
         if self.reference:
-            self.reference.close()
-        return self.stop()
+            callbacks.append(('reference', self.reference.close))
+        callbacks.append(('child', self.stop))
+        for name, callback in callbacks:
+            try:
+                result = callback()
+                if isinstance(result, dict) and result.get('shutdown_debt'):
+                    debt.append(name)
+            except BaseException as error:
+                errors.append(error)
+                debt.append(name)
+        if self.monitor and self.monitor.is_alive(): debt.append('monitor')
+        reference_worker = getattr(self.reference, 'worker', None) if self.reference is not None else None
+        if reference_worker is not None and reference_worker.is_alive(): debt.append('reference_worker')
+        self.shutdown_debt = list(dict.fromkeys(debt + getattr(self, 'shutdown_debt', [])))
+        if errors:
+            if primary is not None:
+                for error in errors: primary.add_note(f'Overlay cleanup: {error!r}')
+            else:
+                raise BaseExceptionGroup('Overlay cleanup failed', errors)
+        return {'closed': not self.shutdown_debt, 'shutdown_debt': self.shutdown_debt}
 
     def command(self, action, values):
         with self.operation_lock:
@@ -524,27 +555,54 @@ class OverlayController:
 
     def stop(self):
         with self.operation_lock:
-            self.slip.reset()
+            primary = sys.exception()
+            errors, debt = [], []
+            def attempt(name, callback):
+                try: return callback()
+                except BaseException as error:
+                    errors.append(error); debt.append(name)
+            attempt('slip', self.slip.reset)
             process = self.process
             if process is not None:
-                if process.poll() is None:
-                    try:
-                        process.stdin.close()
-                    except OSError:
-                        pass
+                running = True
+                try: running = process.poll() is None
+                except BaseException as error: errors.append(error); debt.append('process_status')
+                if running:
+                    if process.stdin is not None: attempt('stdin', process.stdin.close)
                     try:
                         process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        process.terminate()
-                        process.wait(timeout=3)
-                process.stdout.close()
-                if not process.stdin.closed:
-                    process.stdin.close()
+                        attempt('terminate', process.terminate)
+                        attempt('wait', lambda: process.wait(timeout=1))
+                    except BaseException as error:
+                        errors.append(error)
+                    try:
+                        if process.poll() is None:
+                            attempt('kill', process.kill)
+                            attempt('wait_after_kill', lambda: process.wait(timeout=1))
+                    except BaseException as error:
+                        errors.append(error); debt.append('process_status')
+                for name in ('stdout','stdin'):
+                    pipe = getattr(process, name, None)
+                    if pipe is not None and not pipe.closed: attempt(name, pipe.close)
+                try:
+                    if process.poll() is None: debt.append('process')
+                except BaseException as error: errors.append(error); debt.append('process_status')
+            reader = getattr(self, 'reader_thread', None)
+            if reader is not None:
+                if reader.ident is not None: attempt('reader', lambda: reader.join(timeout=1))
+                if reader.is_alive(): debt.append('reader')
             with self.condition:
-                self.process = None
+                if not debt: self.process = None
                 self.current = None
                 self.preview = False
                 self.display_baseline = None
+            self.shutdown_debt = debt
+            if errors:
+                if primary is not None:
+                    for error in errors: primary.add_note(f'Overlay child cleanup: {error!r}')
+                else:
+                    raise BaseExceptionGroup('Overlay child cleanup failed', errors)
             return self.status()
 
 

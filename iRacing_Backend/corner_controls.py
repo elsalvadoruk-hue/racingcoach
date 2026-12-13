@@ -1,5 +1,7 @@
 """Cockpit advice attributed to the setting used in each corner phase."""
 from collections import defaultdict, deque
+from control_support import permitted
+from temerario_controls import CAR as TEMERARIO, PRACTICE_SESSIONS
 
 from driving_learning import evaluate, paired
 from live_controls import MIN_RUN_S, finite, pedal_ratio
@@ -38,7 +40,24 @@ def setting(sample, control):
 
 class CornerControls:
     def __init__(self):
+        self.authority = None
         self.reset()
+
+    def bind_authority(self, vehicle, metadata, sample, tire_set):
+        # Preserve completed A/B passes across a single control change only.
+        scope = (vehicle.get('car_id'), vehicle.get('car_version'), sample.get('session_num'),
+                 metadata.get('session_type'), metadata.get('car_rule_set_known') is True,
+                 metadata.get('car_rule_set'), sample.get('setup_fixed') is False,
+                 tire_set, sample.get('tire_compound'), sample.get('track_wetness'),
+                 tuple(metadata.get('wet_compounds') or ()))
+        if scope != self.authority:
+            self.authority = scope
+            self.rows.clear()
+            self.cached.clear()
+            self.changed_from.clear()
+            self.card = None
+            if self.pass_data:
+                self.pass_data['valid'] = False
 
     def reset(self):
         self.revision = None
@@ -54,6 +73,7 @@ class CornerControls:
         self.bias_car = self.track_length = None
         self.bias_heard = set()
         self.bias_receipts = {}
+        self._verdict_signature = None
 
     def ingest(self, corners, s, context, counter, bias_car=None, length=None, diagnostics=None):
         driving = s.get('on_track') is True and s.get('is_replay') is False and s.get('on_pit_road') is False
@@ -63,6 +83,19 @@ class CornerControls:
             self.revision = corners.revision
         if not driving:
             return
+        invalid_lap=(s.get('lmu_lap_invalidated') is True or s.get('lmu_count_lap_flag') in (0,1))
+        impact=finite(s.get('lmu_last_impact_et'))
+        verdict=(s.get('lap_number'),invalid_lap,impact)
+        changed=verdict!=self._verdict_signature
+        self._verdict_signature=verdict
+        for key,rows in self.rows.items() if changed and (invalid_lap or impact is not None) else ():
+            retained=[r for r in rows if not (invalid_lap and r['lap']==s.get('lap_number'))
+                      and not (impact is not None and r.get('observed_start',float('inf'))<=impact<=r.get('observed_end',-float('inf')))]
+            if len(retained)!=len(rows):
+                self.rows[key]=deque(retained,maxlen=24)
+                self.cached.pop(key,None)
+                if self.card and self.card.get('corner') == key:
+                    self.card=None
         self.bias_car, self.track_length = bias_car, finite(length)
         if bias_car in BIAS_STEP and getattr(corners, 'definitions', ()):
             self.braking.ingest(s, context=='SOLO' and not impaired(s), self._mechanical(s))
@@ -89,6 +122,9 @@ class CornerControls:
                 last=s['session_time'], held={}, signals=set(), time_error=.05, corrections=0,
                 was_counter=False, steering_known=True, abs_known=True, abs_time=0.,
                 phase_time={'brake': 0., 'power': 0.})
+        # Late impact verdicts belong to the entire active corner, even when
+        # their timestamp is older than this collector's previous frame.
+        self.pass_data['valid'] &= active['clean']
         self._sample(self.pass_data, s, context, counter)
 
     @staticmethod
@@ -173,6 +209,7 @@ class CornerControls:
             p['signals'].discard('abs')
         key, lap = p['key']
         row = dict(id=f'{key}/{lap}', scope='stint', window=key, kind='corner', source='LIVE',
+                   observed_start=corner['exit_at']-corner['duration_s'],observed_end=corner['exit_at'],
                    run='stint', lap=lap, ordinal=lap, traffic='SOLO', controls=settings, engaged=engaged,
                    condition=p['condition'], conditions=dict(zip(('fuel','temp','compound','wet'), p['condition'])),
                    mechanical=p['mechanical'], signals=p['signals'],
@@ -188,7 +225,7 @@ class CornerControls:
         self.cached.pop(key, None)
         return row
 
-    def _recommend(self, definition, s, practice, allows):
+    def _recommend(self, definition, s, practice, allows, permit=None):
         key = definition['id']
         rows = self.rows.get(key)
         if not rows:
@@ -208,6 +245,8 @@ class CornerControls:
             if len(old) < 4:
                 continue
             for target in sorted({r['controls'][control] for r in subset} - {value}, key=lambda v: abs(v-value)):
+                if permit and not permit(control, target):
+                    continue
                 other = [r for r in subset if r['controls'][control] == target]
                 if len(other) < 4:
                     continue
@@ -222,7 +261,8 @@ class CornerControls:
                         b['metrics']['corrections'] <= a['metrics']['corrections'] for a,b in pairs))
                 if cache[cache_key]:
                     return control, target, None
-        if not practice or len(rows) < 3:
+        # The model-specific path needs a measured pair, even in practice.
+        if permit or not practice or len(rows) < 3:
             return
         last = list(rows)[-3:]
         if ([r['lap'] for r in last] != list(range(last[-1]['lap']-2, last[-1]['lap']+1))
@@ -239,11 +279,30 @@ class CornerControls:
                     and not (control == 'brake_bias' and {'forward','rearward'} <= signals)):
                 return control, None, action
 
-    def update_card(self, corners, s, now, length, session, context, radio, occupied):
+    def update_card(self, corners, s, now, length, session, context, radio, occupied, ledger=None, vehicle=None):
         """Display only on the immediate approach, withdrawing a card as soon as it goes stale."""
         definitions = getattr(corners, 'definitions', ())
         pct, speed, length = (finite(v) for v in (s.get('distance_pct'), s.get('speed_mps'), length))
         lap = s.get('lap_number')
+        session = str(session or '').strip().lower()
+        practice = session in PRACTICE_SESSIONS
+        if not practice and session != 'race':
+            self.card = None
+            return
+        permit = None
+        if vehicle and vehicle.get('car_path') == TEMERARIO:
+            if (s.get('on_track') is not True or s.get('is_replay') is not False
+                    or s.get('on_pit_road') is not False or s.get('session_state') != 4):
+                self.card = None
+                return
+            def permit(control, target):
+                return permitted(vehicle, radio.metadata, s, control, target)
+            if self.card:
+                control, target = self.card['control'], self.card['target']
+                # Check the original move when the driver has just applied it.
+                source = {**s, FIELDS[control]: self.card['initial']}
+                if not permitted(vehicle, radio.metadata, source, control, target):
+                    self.card = None
         a = self.card
         for control, (_, applied, _) in tuple(self.changed_from.items()):
             if s.get(FIELDS[control]) != applied:
@@ -282,21 +341,20 @@ class CornerControls:
         if self.shown.get(key) == target_lap or now < getattr(self, '_next_check', 0):
             return
         self._next_check = now + .25
-        session = str(session or '').strip().lower()
-        practice = session in ('practice','offline testing','testing','test','warmup')
-        if not practice and session != 'race':
-            return
         target_ticks = None
-        if session=='race' and self.bias_car in BIAS_STEP and radio.allows(BIAS_KEY):
+        if not permit and session=='race' and self.bias_car in BIAS_STEP and radio.allows(BIAS_KEY):
             radio.control_trials.mark('brake_bias', (key,target_lap), 'evaluated')
             target_ticks=bias_target(self.rows.get(key,()),self.bias_car,s,conditions(s),self._mechanical(s))
             if target_ticks is not None:
                 radio.control_trials.mark('brake_bias', (key,target_lap), 'evidence')
         choice = (('brake_bias',target_ticks/100,None) if target_ticks is not None else
-                  self._recommend(next_corner, s, practice, radio.allows) if name else None)
+                  self._recommend(next_corner, s, practice, radio.allows, permit) if name else None)
         if not choice:
             return
         control, target, action = choice
+        # Only a measured bias target can also produce a voice recommendation.
+        if ledger is not None and not ledger.available(control, now, screen_only=target_ticks is None):
+            return
         returning = self.changed_from.get(control)
         if target_ticks is not None:
             head = f'다음 {name}.' if name and not name.startswith('다음 ') else (name or '다음 코너')+'.'
@@ -329,6 +387,8 @@ class CornerControls:
                          action=action, settings=self._signature(s), shown_at=now, expires_at=now+end-CALL_LEAD_S,
                          delivery='screen', timing='corner')
         self.shown[key] = target_lap
+        if ledger is not None:
+            ledger.sent[control]=now
         if target_ticks is not None:
             self.card['bias_parts']=parts
             radio.control_trials.mark('brake_bias', (key,target_lap), 'candidate')

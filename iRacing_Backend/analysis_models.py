@@ -1,8 +1,8 @@
 """Stable analysis request models and session policy, without application startup."""
 from __future__ import annotations
 from enum import Enum
-from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Annotated, Any, Literal, Optional
+from pydantic import BaseModel, Field, field_validator
 
 
 class SessionMode(str, Enum):
@@ -55,7 +55,22 @@ def session_policy(mode: SessionMode) -> dict[str, Any]:
     return dict(SESSION_POLICIES[mode])
 
 
-class AnalyzeRequest(BaseModel):
+SampleRange = tuple[Annotated[int, Field(ge=0, strict=True)], Annotated[int, Field(ge=0, strict=True)]]
+
+
+class LapSelectionRequest(BaseModel):
+    target_sample_range: Optional[SampleRange] = None
+    reference_sample_range: Optional[SampleRange] = None
+
+    @field_validator('target_sample_range', 'reference_sample_range')
+    @classmethod
+    def ordered_range(cls, value):
+        if value is not None and value[1] < value[0]:
+            raise ValueError('표본 구간의 끝은 시작보다 앞설 수 없습니다.')
+        return value
+
+
+class AnalyzeRequest(LapSelectionRequest):
     progress_id: Optional[str] = Field(default=None, max_length=64)
     session_mode: SessionMode = SessionMode.BASELINE_3LAP
     pit_rule: PitRule = PitRule.NOT_APPLICABLE
@@ -80,7 +95,7 @@ class AnalyzeRequest(BaseModel):
     external_reference_files: list[str] = Field(default_factory=list, max_length=24)
 
 
-class ComparisonDetailRequest(BaseModel):
+class ComparisonDetailRequest(LapSelectionRequest):
     filename: Optional[str] = None
     reference_filename: Optional[str] = None
     target_lap: Optional[int] = None
@@ -97,6 +112,7 @@ class OverlayExtraLap(BaseModel):
     source: Literal["IBT", "GARAGE61"]
     filename: str
     lap: Optional[int] = None
+    sample_range: Optional[SampleRange] = None
 
 
 class LapOverlayRequest(BaseModel):
@@ -169,7 +185,7 @@ class AIBriefingSchema(BaseModel):
     sections: list[BriefingSectionSchema] = Field(min_length=1, max_length=12)
 
 
-class ExperimentPlanRequest(BaseModel):
+class ExperimentPlanRequest(LapSelectionRequest):
     session_mode: SessionMode = SessionMode.BASELINE_3LAP
     pit_rule: PitRule = PitRule.NOT_APPLICABLE
     user_feedback: str = Field(default="", max_length=2000)

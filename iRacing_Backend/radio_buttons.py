@@ -3,6 +3,7 @@ import asyncio
 from functools import cache, cached_property
 from itertools import product
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from application_runtime import DEFAULT_CORS_ORIGINS
 
 import button_fuel_audio as fuel_audio
 from instant_answers import gap_sentences, instant_answer, number
+from race_engineer import rival_closing
 from radio_button_library import VoiceLibrary, audio_files, clip_id
 from radio_phrases import PHRASES, PLACEHOLDER, PREPARED, RANGES, build
 
@@ -56,9 +58,12 @@ EXAMPLE = {'snapshot': {'lap_number': 7, 'lap_last_s': 102.3, 'lap_best_s': 101.
            'pit_wall': {'active': True, 'fuel_laps': 7.7, 'energy_pct': 62, 'finish_laps_to_go': 4, 'class_position': 9,
                         'pit_transit_loss_s': 22, 'rejoin_class_position_estimate': 14,
                         'class_cars': [{'class_position': 1, 'last_lap_s': 99.4}],
-                        'ahead': {'gap_estimate_s': 1.8, 'stint_laps': 7, 'stops': 0, 'last_lap_s': 101.2},
+                        'ahead': {'gap_estimate_s': 1.8, 'stint_laps': 7, 'stops': 0, 'last_lap_s': 101.2,
+                                  'rival_position_fresh': True, 'gap_reportable': True, 'on_pit_road': False},
                         'behind': {'gap_estimate_s': 2.4, 'stint_laps': 5, 'stops': 1, 'gap_trend': 'closing',
-                                   'gap_change_s_per_lap': -.4}, 'remaining_laps': 4}, 'game': 'lmu',
+                                   'gap_change_s_per_lap': -.4, 'rival_position_fresh': True, 'gap_reportable': True,
+                                   'track_surface': 3, 'on_pit_road': False, 'gap_at_line_s': 2.4,
+                                   'gap_observations': 3, 'gap_evidence_valid': True}, 'remaining_laps': 4}, 'game': 'lmu',
            'theoretical': {'lap_s': 100.2}, 'sector_delta': {'lap': 7, 'delta_s': -.4},
            'corner_coach': {'last_lap': {'lap': 6, 'losses': [{'call': '13번 코너', 'delta_s': .9}],
                                          'best_gain': {'call': '7번 코너', 'delta_s': -.3}}}}
@@ -129,7 +134,7 @@ def wordings(item, context, style='default'):
     if item == 'closing_behind' and v.get('active'):
         car = v.get('behind') or {}
         delta = number(car.get('gap_change_s_per_lap'))
-        if car.get('gap_trend') == 'closing' and not car.get('on_pit_road') and delta is not None and delta < 0:
+        if rival_closing(car):
             return [('race', build('lose_rate', loss=-delta)['text'])]
     if item == 'pit_transit':
         loss = number(v.get('pit_transit_loss_s'))
@@ -324,6 +329,7 @@ class ButtonRadio:
         self.rows, self.revision = rows, value['revision']
         self.reindex()
         self.pending = None
+        self.refresh_input()
         return value
 
     def render(self, items, context, *, driving=False):
@@ -364,65 +370,140 @@ class ButtonRadio:
             diagnostics['missing_data_omitted'] = len(missing_data) - 8
         return {'parts': parts, 'spoken': spoken, 'missing': missing, 'button_request': diagnostics}
 
-    async def pump(self):
-        from radio_button_input import WindowsButtons
-        native = None
+    def _hid_interest(self, speech, previous, capturing):
+        if capturing:
+            return None, None
+        # Both games and background speech share the same native queue. Keep
+        # decoding held controls through release, even just after assignment.
+        # A disabled row can be enabled mid-hold. Track saved controls so
+        # the next held report cannot be mistaken for a fresh button press.
+        codes = {key['code'] for row in getattr(self, 'rows', ()) for key in row['keys']}
+        if speech:
+            codes.update(row['code'] for row in speech.rows.values() if row)
+        codes.update(key for values in previous.values() for key in values)
+        devices, hats = set(), set()
+        for code in codes:
+            if HID.fullmatch(code):
+                _, device, kind = code.split(':')
+                devices.add(device)
+                if kind.startswith('h'):
+                    hats.add(device)
+        return devices, hats
+
+    def input_policy(self):
+        from wheel_input import Policy
+        speech = getattr(self, 'speech_inputs', None)
+        capture = tuple(id(q) for q, enabled in self.clients.items() if enabled)
+        devices, hats = self._hid_interest(speech, {}, capture)
+        live = getattr(self.coach, 'live', None)
+        generation = (getattr(self, 'revision', 0), speech.revision if speech else 0,
+                      tuple(map(id, speech.listeners)) if speech else (), capture,
+                      getattr(live, 'game', None), getattr(live, 'run_id', None))
+        return Policy(generation, None if capture else frozenset(devices), None if capture else frozenset(hats),
+                      tuple(self.shortcuts.get('iracing', ())), tuple(self.shortcuts.get('lmu', ())),
+                      tuple(speech.shortcuts()) if speech else ())
+
+    def refresh_input(self):
+        reader = getattr(self, '_reader', None)
+        if reader is not None:
+            reader.configure(self.input_policy())
+
+    def input_still_owned(self):
+        from wheel_input import InputThread
+        previous = getattr(self, '_stopping', None)
+        return InputThread._debt is not None or (previous is not None and previous.is_alive())
+
+    def input_error(self, message):
+        for queue in self.clients:
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait({'error': message})
+
+    async def shutdown(self):
+        self._closing = True
+        task = self.task
+        if task and not task.done():
+            if not getattr(self, '_joining', False):
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        debt = ['wheel-input'] if self.input_still_owned() else []
+        return {'closed': not debt, 'shutdown_debt': debt}
+
+    async def pump(self, reader=None):
+        from wheel_input import InputThread, MAX_PRESS_AGE
+        if getattr(self, '_closing', False):
+            return
+        # A timed-out join retains ownership even after this task finishes.
+        # Do not overwrite its handle with a failed reconnect attempt.
+        if self.input_still_owned():
+            self.input_error('이전 휠 입력이 아직 종료되지 않았습니다. 잠시 후 다시 연결해 주세요.')
+            return
+        reader = reader or InputThread()
+        self._reader = reader
+        self._joining = False
+        last_game = None
+        idle = False
         try:
-            native = WindowsButtons()
-            previous, previous_keys, last_game = {}, set(), None
-            while self.clients:
-                game = native.foreground_game()
-                changes = native.changes()
-                edges = []
-                held_before = previous_keys.union(*previous.values())
+            while self.clients and not getattr(self, '_closing', False):
+                batch = await reader.read(self.input_policy())
+                if batch is None:
+                    continue
                 speech = getattr(self, 'speech_inputs', None)
-                speech_states = []
-                for group, values in changes:
-                    if group == 'removed':
-                        remaining = {k: v for k, v in previous.items() if not k.startswith(values)}
-                        changed = remaining != previous
-                        previous = remaining
-                    else:
-                        changed = previous.get(group) != values
-                        edges.extend(sorted(values - previous.get(group, set())))
-                        previous[group] = values
-                    if speech and changed:
-                        # Preserve actual HID edges inside one bounded native
-                        # slice. Axis-only repeats do not need another snapshot.
-                        speech_states.append(previous_keys.union(*previous.values()))
                 captures = [q for q, capture in self.clients.items() if capture]
-                assigned = self.shortcuts.get(game, []) + (speech.shortcuts() if speech else [])
-                now_keys = native.shortcuts_down(assigned)
+                game = batch.foreground
+                began = batch.oldest()
+                age = time.perf_counter() - began
+                if batch.reset or age >= MAX_PRESS_AGE or batch.policy != self.input_policy():
+                    # Never route an old queued press into a new binding, game,
+                    # recording listener or capture dialog.
+                    if speech:
+                        if batch.reset:
+                            speech.reset_overflow()
+                        speech.primed = False
+                        speech.poll(batch.held, self.coach.live.game, bool(captures))
+                    last_game = None
+                    if age >= MAX_PRESS_AGE:
+                        logging.getLogger(__name__).warning('Stale wheel input reconciled age_ms=%.1f', age * 1000)
+                    if batch.reset:
+                        logging.getLogger(__name__).warning('Wheel input overflow, resynchronized held buttons')
+                    continue
                 if speech:
-                    speech.poll_batch(speech_states, now_keys.union(*previous.values()),
-                                      self.coach.live.game, bool(captures))
+                    speech.poll_batch(batch.states, batch.held, self.coach.live.game,
+                                      bool(captures), waits=batch.waits, began=began)
                 if captures:
-                    if edges:
+                    if batch.edges:
                         for queue in captures:
                             if queue.empty():
-                                queue.put_nowait({'code': edges[0]})
+                                queue.put_nowait({'code': batch.edges[0]})
                 elif game and game == last_game:
-                    edges.extend(now_keys - previous_keys)
                     mapping = self.maps[game]
-                    seen = {mapping[key]['id'] for key in held_before if key in mapping}
-                    for key in edges:
+                    seen = {mapping[key]['id'] for key in batch.before if key in mapping}
+                    for key in (*batch.edges, *(batch.keys - batch.before)):
                         row = mapping.get(key)
                         if row and row['id'] not in seen:
                             seen.add(row['id'])
-                            self.emit(row, game)
-                previous_keys, last_game = now_keys, game
-                # Native slices remain bounded, but a busy queue must catch up
-                # instead of accumulating 16ms of extra delay on every slice.
-                await asyncio.sleep(0 if getattr(native, 'backlogged', False) else .016)
-        except (OSError, AttributeError) as exc:
-            for q in self.clients:
-                if q.empty():
-                    q.put_nowait({'error': f'Windows 입력을 열 수 없습니다. {exc}'})
+                            if time.perf_counter() - began < MAX_PRESS_AGE:
+                                self.emit(row, game)
+                last_game = game
+            idle = True
+        except (OSError, RuntimeError) as exc:
+            if getattr(self, 'speech_inputs', None):
+                self.speech_inputs.release()
+            self.input_error(f'Windows 입력을 열 수 없습니다. {exc}')
         finally:
             if getattr(self, 'speech_inputs', None):
                 self.speech_inputs.release()
-            if native:
-                native.close()
+            self._reader = None
+            self._joining = True
+            self._stopping = getattr(reader, 'thread', None)
+            await reader.close()
+            # A new socket can attach while the previous owner is joining.
+            if (idle and self.clients and not getattr(self, '_closing', False)
+                    and getattr(self, 'task', None) is asyncio.current_task()):
+                if self.input_still_owned():
+                    self.input_error('이전 휠 입력이 아직 종료되지 않았습니다. 잠시 후 다시 연결해 주세요.')
+                else:
+                    self.task = asyncio.create_task(self.pump())
 
     def emit(self, row, game):
         live = self.coach.live
@@ -440,8 +521,9 @@ class ButtonRadio:
                 self.pending['theoretical'] = live.lap_sectors.theoretical()
             if 'sector_delta' in row['items']:
                 self.pending['sector_delta'] = live.lap_sectors.delta()
+        speech = getattr(self, 'speech_inputs', None)
         for queue, capture in self.clients.items():
-            if not capture:
+            if not capture and not (speech and queue in speech.listeners):
                 if not queue.empty():
                     queue.get_nowait()
                 queue.put_nowait({'ticket': ticket, 'game': game, 'run': sample['run_id']})
@@ -453,12 +535,16 @@ class ButtonRadio:
             await ws.close(code=1008)
             return
         await ws.accept()
+        if getattr(self, '_closing', False):
+            await ws.close(code=1012)
+            return
         if os.name != 'nt':
             await ws.send_json({'error': 'Windows에서 휠 입력을 연결할 수 있습니다.'})
             await ws.close()
             return
         queue = asyncio.Queue(maxsize=1)
         self.clients[queue] = capture
+        self.refresh_input()
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self.pump())
         closed = asyncio.create_task(ws.receive())
@@ -480,6 +566,7 @@ class ButtonRadio:
         finally:
             closed.cancel()
             self.clients.pop(queue, None)
+            self.refresh_input()
             # The shared pump exits on its next tick. A new tab may already be
             # acquiring the same HID usages; keep registration under one owner.
 

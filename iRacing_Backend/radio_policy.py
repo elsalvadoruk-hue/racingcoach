@@ -31,6 +31,36 @@ def speech_seconds(text):
 HOLD_DEFAULT_S = 1.
 
 
+def prepared_speech_budget(timing, role='spotter', playback=None):
+    """Complete selected clips at an absolute playback rate, plus finish reserve."""
+    if not isinstance(timing, dict) or timing.get('version') != 1 or timing.get('basis') != 'selected_audio_bytes':
+        return None
+    parts = timing.get('part_seconds')
+    if (not isinstance(parts, list) or not 0 < len(parts) <= 32
+            or any(type(n) not in (int, float) or not math.isfinite(n) or not 0 < n <= 120 for n in parts)):
+        return None
+    total = timing.get('duration_s')
+    if type(total) not in (int, float) or not math.isfinite(total) or abs(sum(parts) - total) > .001:
+        return None
+    key = 'rate' if len(parts) > 1 else 'spotterRate' if role == 'spotter' else 'pitwallRate'
+    # Until a client supplies its applied rates use the slowest selectable rate.
+    rate = (playback or {}).get(key, 1.)
+    if type(rate) not in (int, float) or not math.isfinite(rate) or not 1 <= rate <= 1.4:
+        return None
+    return total / rate + .05 * (len(parts) - 1) + .5
+
+
+def straight_speech_fits(sample, required, age=0.):
+    """Raw learned strict window; age is elapsed time since this source sample."""
+    windows = [sample.get('workload_in_s')]
+    if 'corner_in_s' in sample:
+        windows.append(sample['corner_in_s'])
+    return (type(required) in (int, float) and math.isfinite(required) and required > 0
+            and type(age) in (int, float) and math.isfinite(age) and 0 <= age < .5
+            and all(type(n) in (int, float) and math.isfinite(n) for n in windows)
+            and min(windows) - age >= required)
+
+
 def workload_ahead(sample, brief=False):
     # Old producers lack the brief field; an explicit None means not learned.
     return sample.get('brief_workload_in_s', sample.get('workload_in_s')) if brief else sample.get('workload_in_s')
@@ -94,9 +124,15 @@ class TrackSpeechWindows:
         self.previous = None
         self.clean = False
         self.rates = deque(maxlen=6)
+        self._lap_pair = None
+        self._lap_progress_pair = None
 
     def ingest(self, sample):
         p = self.previous
+        # Separate freshness evidence; retained speed rates alone cannot attest
+        # to a consecutive current approach after a gap or a boundary.
+        self._lap_pair = None
+        self._lap_progress_pair = None
         pct, lap, at = (sample.get(k) for k in ('distance_pct', 'lap_number', 'session_time'))
         valid = (type(pct) in (float, int) and math.isfinite(pct) and 0 <= pct < 1
                  and type(lap) in (float, int) and type(at) in (float, int)
@@ -122,6 +158,12 @@ class TrackSpeechWindows:
             self.clean = pct <= .03 and not int(sample.get('session_flags') or 0) & 0xC108
         if p:
             dt, delta = at - p['session_time'], pct - p['distance_pct']
+            if (lap == p['lap_number'] and 0 < dt <= .5 and 0 < delta < .05
+                    and self._lap_driving(p) and self._lap_driving(sample)):
+                self._lap_pair = (at, lap, pct)
+            if (lap == p['lap_number'] and 0 < dt <= .5 and 0 < delta < .05
+                    and self._lap_driving(p, strict=False) and self._lap_driving(sample, strict=False)):
+                self._lap_progress_pair = (at, lap, pct)
             if not 0 < dt <= .5 or (lap == p['lap_number'] and not 0 <= delta < .05):
                 self.clean = False
             if sample.get('incidents') != p.get('incidents') or int(sample.get('session_flags') or 0) & 0xC108:
@@ -139,6 +181,55 @@ class TrackSpeechWindows:
                     self.cells[cell] = (total + dt * fraction, quiet + dt * fraction * low,
                                         brief_quiet + dt * fraction * brief_low)
         self.previous = dict(sample)
+
+    @staticmethod
+    def _lap_driving(sample, strict=True):
+        def number(key):
+            value = sample.get(key)
+            return value if type(value) in (int, float) and math.isfinite(value) else None
+        flags, speed, brake, throttle = (number(k) for k in ('session_flags', 'speed_mps', 'brake', 'throttle'))
+        return (sample.get('on_track') is True and sample.get('is_replay') is False
+                and sample.get('on_pit_road') is False and sample.get('session_state') == 4
+                and sample.get('track_surface') in (None, 3) and sample.get('car_left_right') == 1
+                and flags is not None and flags >= 0 and not int(flags) & 0xC119
+                and speed is not None and speed > 2 and brake is not None and 0 <= brake <= 1
+                and throttle is not None and 0 <= throttle <= 1 and (not strict or quiet_window(sample)))
+
+    def lap_ready(self, sample, preparation=False):
+        """Complete observed history and a fresh strict current approach."""
+        pair = self._lap_progress_pair if preparation else self._lap_pair
+        if (not self.laps or not self._lap_driving(sample, strict=not preparation)
+                or pair != tuple(sample.get(k) for k in ('session_time', 'lap_number', 'distance_pct'))):
+            return False
+        return all(len(lap) == self.BINS and all(cell in lap and len(lap[cell]) == 3
+                   and all(type(n) in (int, float) and math.isfinite(n) for n in lap[cell])
+                   and lap[cell][0] > 0 for cell in range(self.BINS)) for lap in self.laps)
+
+    def lap_budget(self, sample):
+        """Numeric CLEAR-traffic lap calls only: brief history, STRICT start.
+
+        The future hold refers to the established brief maneuver boundary,
+        allowing full-throttle gentle corrections below .30 rad. Other calls
+        and rear-only traffic retain the general strict policy. The 8s cap and
+        20%/1s margin are engineering bounds, not a prediction guarantee.
+        """
+        if not self.lap_ready(sample):
+            return None
+        pct = sample['distance_pct']
+        first, seconds, distance = int(pct * self.BINS), 0., 0.
+        for offset in range(self.BINS):
+            observations = [lap[(first + offset) % self.BINS] for lap in self.laps]
+            # Never cross observed brief workload/overlap. The ordinary 95%
+            # rule remains unchanged, including on later numeric CLEAR laps.
+            if any(not math.isclose(v[2], v[0], rel_tol=1e-12, abs_tol=1e-12) for v in observations):
+                break
+            fraction = 1 - (pct * self.BINS - first) if offset == 0 else 1.
+            seconds += min(v[0] for v in observations) * fraction
+            distance += fraction / self.BINS
+        if not self.rates or any(not math.isfinite(rate) or rate <= 0 for rate in self.rates):
+            return None
+        seconds = min(seconds, distance / max(self.rates), 30.)
+        return min(8., max(0., seconds * .8 - 1.))
 
     def view(self, sample):
         # 'corner_in_s': seconds to the next braking or turning, whoever is beside us (the spotter's

@@ -412,6 +412,7 @@ class PracticalNativeCanvasTests(unittest.TestCase):
                 self.assertTrue(all(box[0]>=0 and box[2]<=hud.x(390) and box[3]<=hud.y(129) for box in bounds))
                 self.assertTrue(all(first[3]<=second[1] for first,second in zip(bounds,bounds[1:])))
             finally:
+                hud.fonts.clear()
                 hud.root.destroy()
 
     def test_brake_difference_is_percentage_points_and_partial_metric_count_is_visible(self):
@@ -451,6 +452,7 @@ class PracticalNativeCanvasTests(unittest.TestCase):
                 native.tick(104.);hud.draw();native.paint()
                 self.assertEqual(canvas_svg(hud,hud.canvas)[0],baseline)
             finally:
+                hud.fonts.clear()
                 hud.root.destroy()
 
 

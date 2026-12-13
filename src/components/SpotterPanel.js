@@ -34,7 +34,7 @@ export function SpotterSettings({ settings, onChange: changeSettings, disabled =
 
 export default function SpotterPanel({ spotter, muted, volume, audioError, apiBase = '', voiceLocked = false }) {
   const { enabled, preparing, view, voice, error, toggle, test, settings, settingsBusy, changeSettings } = spotter;
-  const { selectedGame } = useGame();
+  const { selectedGame, activeGame } = useGame();
   const side = view?.raw_state;
   const traffic = view?.radio?.traffic;
   const box = view?.radio?.pit_box;
@@ -45,13 +45,15 @@ export default function SpotterPanel({ spotter, muted, volume, audioError, apiBa
     slower_class: '최근 랩 기준 느린 클래스', lapping_car: '한 랩 이상 앞선 차량', lapped_car: '한 랩 이상 뒤처진 차량' };
   return <Card asChild><section aria-label="한국어 스포터" className="coach-panel">
     <LiveHeader title="한국어 스포터" topic="spotter" icon={Headphones} description={`좌우 차량과 주요 경기 신호 · ${voiceLabel}`}
-      action={<Button variant={enabled || preparing ? 'outline' : 'default'} aria-pressed={enabled} onClick={toggle}>{preparing ? '음성 준비 중 · 취소' : enabled ? '스포터 끄기' : '스포터 켜기'}</Button>} />
+      action={<Button variant={enabled || preparing ? 'outline' : 'default'} aria-pressed={enabled} onClick={toggle}>{preparing ? spotter.selectionSync?.status === 'delayed' ? '응답 대기 · 시작 취소' : '음성 준비 중 · 취소' : enabled ? '스포터 끄기' : '스포터 켜기'}</Button>} />
     <div className="mt-4 grid grid-cols-3 items-stretch gap-2 text-center">
       <div className={`rounded-xl border p-3 ${[2, 4, 5].includes(side) ? 'border-warning bg-warning/10 text-warning' : 'border-border text-muted-foreground'}`}><ArrowLeft className="mx-auto mb-2" size={18} aria-hidden="true" /><p className="font-medium">왼쪽</p><p className="mt-1 text-sm">{side === 5 ? '두 대' : [2, 4].includes(side) ? '차량 있음' : '—'}</p></div>
       <div className="rounded-xl border border-success/30 bg-success/10 p-3"><CarFront className="mx-auto mb-2 text-primary" size={20} aria-hidden="true" /><p className="font-medium">내 차량</p><p className="mt-1 text-xs text-foreground">{view?.active ? '실시간 연결' : '연결 대기'}</p></div>
       <div className={`rounded-xl border p-3 ${[3, 4, 6].includes(side) ? 'border-warning bg-warning/10 text-warning' : 'border-border text-muted-foreground'}`}><ArrowRight className="mx-auto mb-2" size={18} aria-hidden="true" /><p className="font-medium">오른쪽</p><p className="mt-1 text-sm">{side === 6 ? '두 대' : [3, 4].includes(side) ? '차량 있음' : '—'}</p></div>
     </div>
-    <p role="status" className="mt-3 text-sm text-foreground">{preparing ? '짧은 안내 음성을 준비하고 있습니다. 처음 한 번은 시간이 걸립니다.' : !enabled ? '스포터 꺼짐' : !view?.active ? view?.radio?.connected ? '기본 경기 안내 연결됨 · 좌우 겹침 안내는 대기 중' : '실제 차량 연결 대기 · 리플레이에서는 안내하지 않습니다.' : view.state_label}</p>
+    <p role="status" className="mt-3 text-sm text-foreground">{preparing ? spotter.selectionSync?.status === 'delayed' ? '응답을 기다리고 있습니다. 시작 대기는 취소할 수 있습니다.' : '짧은 안내 음성을 준비하고 있습니다. 처음 한 번은 시간이 걸립니다.' : !enabled ? '스포터 꺼짐' : !view?.active ? view?.radio?.connected ? '기본 경기 안내 연결됨 · 좌우 겹침 안내는 대기 중' : '실제 차량 연결 대기 · 리플레이에서는 안내하지 않습니다.' : view.state_label}</p>
+    {selectedGame === activeGame && spotter.selectionSync?.message && <p role="status" className="mt-2 text-sm text-muted-foreground">{spotter.selectionSync.message}</p>}
+    {selectedGame === activeGame && spotter.selectionSync?.canRetry && <Button type="button" variant="outline" size="sm" onClick={spotter.retrySelection}>목소리 다시 적용</Button>}
     {view?.last_text && <p className="mt-2 text-sm text-success">마지막 안내: {view.last_text}</p>}
     {view?.last_spoken_text && view.last_spoken_text !== view.last_text && <p className="mt-1 text-xs text-muted-foreground">음성 문구: {view.last_spoken_text} · 정확한 수치는 위 안내 참조</p>}
     {view?.last_engineer && <p className="mt-1 text-xs text-muted-foreground">담당: {({ spotter: '스포터', race: '레이스 엔지니어', strategy: '전략 엔지니어', coach: '주행 코치' })[view.last_engineer]}</p>}

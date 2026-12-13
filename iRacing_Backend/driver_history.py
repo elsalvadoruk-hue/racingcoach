@@ -133,14 +133,87 @@ def _labels(value):
     return {key: _key(value[key]) for key in ('car', 'track', 'layout') if key in value}
 
 
+def _sample_range(value):
+    if (not isinstance(value,(list,tuple)) or len(value)!=2 or
+            any(type(item) is not int for item in value) or not 0<=value[0]<=value[1]):
+        _fail()
+    return list(value)
+
+
+def _support_window(value):
+    if value is None:
+        return None
+    allowed={'sample_range','source_time_s','distance_pct','segments','time_basis','sample_basis'}
+    if not isinstance(value,dict) or set(value)-allowed:
+        _fail()
+    output={}
+    for key,item in value.items():
+        if key=='sample_range': output[key]=_sample_range(item)
+        elif key=='segments':
+            if not isinstance(item,list) or len(item)>2048: _fail()
+            output[key]=[_sample_range(span) for span in item]
+        elif key in ('source_time_s','distance_pct'):
+            if not isinstance(item,(list,tuple)) or len(item)!=2: _fail()
+            first,last=map(_number,item)
+            if not 0<=first<=last or key=='distance_pct' and last>1: _fail()
+            output[key]=[first,last]
+        elif key=='time_basis': output[key]=_choice(item,_BASES)
+        else: output[key]=_choice(item,{'IRACING_NATIVE','LMU_SHARED_60HZ','LMU_NATIVE_LAP_DIST'})
+    return output
+
+
+def _observation_support_fields(value, *, current):
+    """Validate current support without adding it to legacy stored metrics."""
+    keys={'observation_contract_version','support'} & set(value)
+    if not keys: return {}
+    if not current: _fail()
+    from analysis_support import OBSERVATION_CONTRACT_VERSION
+    output={}
+    if 'observation_contract_version' in keys:
+        output['observation_contract_version']=_choice(value['observation_contract_version'],{OBSERVATION_CONTRACT_VERSION})
+    if 'support' not in keys: return output
+    supports=value['support']
+    if not isinstance(supports,dict) or len(supports)>64: _fail()
+    checked={}
+    expected={'observation_contract_version','status','required_channels','source_units','source_stage',
+              'sample_count','total_count','coverage','window','reason'}
+    for metric,item in supports.items():
+        _key(metric)
+        if not isinstance(item,dict) or set(item)!=expected: _fail()
+        token=_choice(item['observation_contract_version'],{OBSERVATION_CONTRACT_VERSION})
+        status=_choice(item['status'],{'AVAILABLE','UNAVAILABLE'})
+        count,total=item['sample_count'],item['total_count']
+        if any(type(number) is not int for number in (count,total)) or not 0<=count<=total: _fail()
+        coverage=_number(item['coverage'])
+        if not 0<=coverage<=1 or abs(coverage-(count/total if total else 0.))>1e-9: _fail()
+        required=item['required_channels'];units=item['source_units'];stage=item['source_stage']
+        if not isinstance(required,list) or len(required)>64 or not isinstance(units,dict) or len(units)>64: _fail()
+        required=[_key(name) for name in required]
+        units={_key(name):None if unit is None else _key(unit) for name,unit in units.items()}
+        if isinstance(stage,dict):
+            if len(stage)>64: _fail()
+            stage={_key(name):_enum(label) for name,label in stage.items()}
+        else: stage=_enum(stage)
+        reason=None if item['reason'] is None else _enum(item['reason'])
+        unknown_stage=stage=='UNKNOWN' if isinstance(stage,str) else not stage or 'UNKNOWN' in stage.values()
+        if status=='AVAILABLE' and (count==0 or coverage==0 or reason is not None or not required or unknown_stage): _fail()
+        checked[metric]=dict(observation_contract_version=token,status=status,required_channels=required,
+            source_units=units,source_stage=stage,sample_count=count,total_count=total,coverage=coverage,
+            window=_support_window(item['window']),reason=reason)
+    output['support']=checked
+    return output
+
+
 def _metrics(value):
     if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value['schema_version'] != 1:
         _fail()
     version = {}
     if 'calculation_version' in value:
-        version['calculation_version'] = _choice(value['calculation_version'], {'observed-metrics-v2', 'observed-metrics-v3', 'observed-metrics-v4'})
+        version['calculation_version'] = _choice(value['calculation_version'], {'observed-metrics-v2', 'observed-metrics-v3', 'observed-metrics-v4', 'observed-metrics-v5'})
     if 'input_version' in value:
         version['input_version'] = _choice(value['input_version'], {'driver-inputs-v2','driver-inputs-v3'})
+    current=version.get('calculation_version')=='observed-metrics-v5'
+    version.update(_observation_support_fields(value,current=current))
     replay_options = {'CONFIRMED_NON_REPLAY', 'UNKNOWN', 'MIXED', 'CONFIRMED_REPLAY', 'INVALID'}
 
     def replay_fields(item):
@@ -199,10 +272,12 @@ def _metrics(value):
         checked_laps.append({'lap_number': lap['lap_number'], 'start_s': start, 'end_s': end,
             'lap_time_s': lap_time, 'measurable': lap['measurable'],
             **lap_replay, **lap_reasons, **inputs,
+            **({'sample_range':_sample_range(lap['sample_range'])} if 'sample_range' in lap else {}),
+            **_observation_support_fields(lap,current=current),
             'conditions': _conditions(lap.get('conditions', {})),
             'official_validity': _choice(lap.get('official_validity'), {'UNKNOWN'})})
     extra={}
-    if version.get('calculation_version')=='observed-metrics-v4' and not {'lap_quality','incidents'}.issubset(value):
+    if version.get('calculation_version') in {'observed-metrics-v4','observed-metrics-v5'} and not {'lap_quality','incidents'}.issubset(value):
         _fail()
     if 'lap_quality' in value:
         quality=value['lap_quality']
@@ -227,6 +302,8 @@ def _metrics(value):
                     or replay in {'CONFIRMED_REPLAY','MIXED','INVALID'} and validity!='UNKNOWN'):
                 _fail()
             checked.append(dict(lap_number=item['lap_number'],start_s=start,end_s=end,
+                **({'sample_range':_sample_range(item['sample_range'])} if 'sample_range' in item else {}),
+                **_observation_support_fields(item,current=current),
                 analysis_validity=validity,replay_status=replay,reason_codes=sorted({_enum(reason) for reason in item_reasons})))
         checked_reasons=sorted({_enum(reason) for reason in quality_reasons})
         if (quality_status=='UNAVAILABLE' and checked or quality_status!='UNAVAILABLE' and not checked
@@ -234,12 +311,14 @@ def _metrics(value):
                     or row['replay_status']!='CONFIRMED_NON_REPLAY' for row in checked))):
             _fail()
         extra['lap_quality']=dict(status=quality_status,authority='ANALYSIS_POLICY',official_validity='UNKNOWN',
-                                  completed_laps=checked,reason_codes=checked_reasons)
+                                  completed_laps=checked,reason_codes=checked_reasons,
+                                  **_observation_support_fields(quality,current=current))
     if 'incidents' in value:
         from driver_history_incidents import validate_incidents
         extra['incidents']=validate_incidents(value['incidents'])
     return {'schema_version': 1, **version, **extra, 'driving': {'status': status, **facts, **driving_replay, 'intervals': windows,
-        'reason_codes': sorted({_enum(item) for item in reasons})}, 'laps': checked_laps}
+        'reason_codes': sorted({_enum(item) for item in reasons}),
+        **_observation_support_fields(driving,current=current)}, 'laps': checked_laps}
 
 
 def _observation(value, game):

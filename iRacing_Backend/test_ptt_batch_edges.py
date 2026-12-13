@@ -1,4 +1,5 @@
 """Native batch PTT edges survive batching without bypassing microphone guards."""
+from test_radio_button_budget import InlineReader
 import asyncio
 from pathlib import Path
 import tempfile
@@ -77,7 +78,7 @@ class PttBatchTests(unittest.TestCase):
 
             async def scenario():
                 with patch('radio_button_input.WindowsButtons', Native), patch('radio_buttons.asyncio.sleep', wait):
-                    await buttons.pump()
+                    await buttons.pump(InlineReader(buttons))
 
             asyncio.run(scenario())
             received = {name: [queue.get_nowait()['down'] for _ in range(queue.qsize())]

@@ -65,6 +65,11 @@ class RaceFocusTests(unittest.TestCase):
         self.assertEqual(len(result['parts']),3)
         self.assertIn('뒤차가 빠른 곳', ' '.join(result['spoken']))
 
+        with self.subTest(rear_gap='unreportable'):
+            self.context['pit_wall']['behind'].update(gap_estimate_s=.8, gap_reportable=False)
+            enrich('race_focus', self.context, self.live)
+            self.assertNotEqual(self.context.get('question_focus', {}).get('key'), 'defend_section')
+
     def test_imminent_fuel_problem_never_becomes_chasing_advice(self):
         self.context['pit_wall'].update(fuel_laps=1.5,fuel_next_stop_l=10,stops_needed=1)
         enrich('race_focus',self.context,self.live)

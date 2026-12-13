@@ -40,7 +40,7 @@ OVAL_IDENTITY_KEYS = ('track_id', 'track_type', 'track_direction', 'track_catego
                       'course_cautions', 'restarts', 'standing_start')
 FEEDBACK_FIELDS = ('session_time', 'lap_number', 'distance_pct', 'on_track', 'is_replay',
                    'on_pit_road', 'session_state', 'session_flags', 'speed_mps', 'brake', 'throttle',
-                   'steering_rad', 'steering_lock_ratio', 'workload_in_s', 'brief_workload_in_s', 'corner_in_s', 'speech_hold_s',
+                   'steering_rad', 'steering_lock_ratio', 'workload_in_s', 'lap_workload_in_s', 'brief_workload_in_s', 'corner_in_s', 'speech_hold_s',
                    'car_left_right')
 
 
@@ -75,29 +75,44 @@ class ControlTrialDiagnostics:
             return
         from race_wheelspin import MAPS
         from race_braking import BIAS_STEP, DRY_ABS
+        from temerario_controls import CAR as TEMERARIO, PRACTICE_SESSIONS
         if self.run != run:
             self.run = run
             self.identity = {k:v[:200] for k in IDENTITY_KEYS if isinstance(v := identity.get(k),str)}
             self.started = now
             self.counts = {k:Counter() for k in ('tc','abs','brake_bias')}
             self.seen = {k:{} for k in self.counts}
+            self.withheld = {k:Counter() for k in self.counts}
+            self.withheld_seen = {k:{} for k in self.counts}
+            self.practice_counts = {k:Counter() for k in self.counts}
+            self.practice_seen = {k:{} for k in self.counts}
         self.session = session
         if session:
             self.identity['session_type'] = session
         car = identity.get('car_path') if identity.get('game')=='iracing' and str(session).lower()=='race' else None
-        self.eligible = {'tc':car in MAPS, 'abs':car in DRY_ABS, 'brake_bias':car in BIAS_STEP}
+        self.eligible = {'tc':car in MAPS or car == TEMERARIO, 'abs':car in DRY_ABS, 'brake_bias':car in BIAS_STEP}
+        practice_car = (identity.get('car_path') if identity.get('game')=='iracing'
+                        and str(session).strip().lower() in PRACTICE_SESSIONS else None)
+        self.practice_eligible = {'tc':practice_car in MAPS or practice_car == TEMERARIO,
+                                  'abs':practice_car in DRY_ABS, 'brake_bias':practice_car in BIAS_STEP}
         self._changed()
 
     def _changed(self):
         self.revision += 1
-        self.dirty[self.run] = (self.revision, self.started, self.now, self.identity, self.eligible, self.counts)
+        self.dirty[self.run] = (self.revision, self.started, self.now, self.identity, self.eligible,
+                               self.counts, self.withheld, self.practice_counts, self.practice_eligible)
         if len(self.dirty) > MAX_RUNS:
             del self.dirty[next(iter(self.dirty))]
 
     def mark(self, control, opportunity, stage):
-        if self.run is None or not self.eligible[control]:
+        if self.run is None or control not in self.eligible:
             return
-        seen = self.seen[control]
+        if self.eligible[control]:
+            seen, counts = self.seen[control], self.counts[control]
+        elif self.practice_eligible[control]:
+            seen, counts = self.practice_seen[control], self.practice_counts[control]
+        else:
+            return
         stages = seen.get(opportunity)
         if stages is None:
             if len(seen) >= 128:
@@ -105,15 +120,34 @@ class ControlTrialDiagnostics:
             stages = seen[opportunity] = set()
         if stage not in stages:
             stages.add(stage)
-            self.counts[control][stage] += 1
+            counts[stage] += 1
             self._changed()
 
     def pending(self):
         snapshots = []
-        for run, (revision, started, at, identity, eligible, counts) in self.dirty.items():
+        for run, (revision, started, at, identity, eligible, counts, withheld, practice_counts, practice_eligible) in self.dirty.items():
             summary = {'version': 1, 'eligible': dict(eligible), 'counts': {k:dict(v) for k,v in counts.items()}}
+            if any(practice_eligible.values()) or any(practice_counts.values()):
+                summary['practice_counts'] = {k:dict(v) for k,v in practice_counts.items()}
+            if any(withheld.values()):
+                summary['withheld'] = {k:dict(v) for k,v in withheld.items() if v}
             snapshots.append((run, revision, started, at, dict(identity), summary))
         return snapshots
+
+    def withhold(self, control, opportunity, reason):
+        """Optional exclusion evidence, independent of legacy race eligibility/counts."""
+        if self.run is None or control not in self.withheld:
+            return
+        seen = self.withheld_seen[control]
+        reasons = seen.get(opportunity)
+        if reasons is None:
+            if len(seen)>=128:
+                del seen[next(iter(seen))]
+            reasons = seen[opportunity] = set()
+        if reason not in reasons:
+            reasons.add(reason)
+            self.withheld[control][reason] += 1
+            self._changed()
 
     def saved(self, run, revision):
         if run in self.dirty and self.dirty[run][0] == revision:
@@ -183,6 +217,9 @@ class SessionHealthRecorder:
             event = {'at': now, 'state': state, 'sample_age_s': round(age, 3),
                      'backend_version': self.backend_version,
                      **{key: scalar(sample.get(key)) for key in ('session_time', 'lap_number', 'on_track', 'is_replay', 'on_pit_road')}}
+            formation = getattr(live, 'formation', None)
+            if formation and formation.run == run_id and (formation.active or formation.origin is not None):
+                event['formation'] = formation.diagnostics()
             diagnostics = getattr(live, 'pipeline_diagnostics', None)
             pipeline = diagnostics.snapshot() if diagnostics is not None else None
             if pipeline is not None and pipeline.get('run_id') == run_id:

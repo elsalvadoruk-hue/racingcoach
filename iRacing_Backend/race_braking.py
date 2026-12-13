@@ -6,6 +6,7 @@ from typing import NamedTuple
 from live_controls import finite, pedal_ratio
 from live_corners import call_seconds
 from radio_policy import quiet_window
+from temerario_controls import CAR as TEMERARIO, DRY_ABS as TEMERARIO_DRY_ABS, rule_available, session_allowed
 
 
 # Bias increments are percentage points. ABS bands exclude the car's OFF position.
@@ -22,6 +23,7 @@ DRY_ABS = {
     'mclaren720sgt3': range(2, 8),
     'mercedesamgevogt3': range(7, 12),  # 1–5 wet, 6 unspecified, 12 OFF.
     'porsche992rgt3': range(1, 7),
+    TEMERARIO: TEMERARIO_DRY_ABS,
 }
 WET_CHECK = '웨트 ABS 맵 확인.'
 ABS_KEY = 'control_abs_wet_map'
@@ -220,22 +222,33 @@ class WetAbsReminder:
         self.event = None
         self.attempts = 0
         self.next_try = 0.
+        self.car = None
+        self.practice = False
 
-    def ingest(self, car, sample, context, radio, now, ready, occupied):
+    @staticmethod
+    def mismatch(car, s, radio, practice=False):
+        level, tire = finite(s.get('abs_setting')), finite(s.get('tire_compound'))
+        return (car in DRY_ABS and session_allowed(radio.metadata, practice) and not radio.result
+                and s.get('on_track') is True and s.get('is_replay') is False and s.get('session_state')==4
+                and radio.control_available('abs')
+                and (car != TEMERARIO and not practice or rule_available(radio.metadata, 'abs'))
+                and s.get('setup_fixed') is False and tire is not None and tire>=0
+                and (car != TEMERARIO or tire == 1)
+                and tire in (radio.metadata.get('wet_compounds') or ()) and s.get('track_wetness') in (4,5,6,7)
+                and level in DRY_ABS[car])
+
+    def ingest(self, car, sample, context, radio, now, ready, occupied, *, practice=False):
         s = sample
         t = s['session_time']
         level = finite(s.get('abs_setting'))
         tire = finite(s.get('tire_compound'))
-        mismatch = (car in DRY_ABS and str(radio.metadata.get('session_type') or '').lower()=='race' and not radio.result
-                    and s.get('on_track') is True and s.get('is_replay') is False and s.get('session_state')==4
-                    and radio.control_available('abs')
-                    and s.get('setup_fixed') is False and tire is not None and tire>=0 and
-                    tire in (radio.metadata.get('wet_compounds') or ()) and s.get('track_wetness') in (4,5,6,7)
-                    and level in DRY_ABS[car])
-        episode = (radio.run_id,car,tire) if mismatch else None
+        mismatch = self.mismatch(car, s, radio, practice)
+        episode = (radio.run_id,car,tire,radio.metadata.get('session_type'),practice,
+                   radio.metadata.get('car_rule_set'),radio.metadata.get('car_rule_set_known')) if mismatch else None
         if episode!=self.episode:
             self.__init__()
             self.episode=episode
+        self.car, self.practice = car, practice
         if episode is None:
             return
         if self.last is None or not 0<t-self.last<=.5 or self.level!=level:
@@ -285,7 +298,11 @@ class WetAbsReminder:
 
     def valid(self,s,radio,now):
         if (self.episode is None or self.mode is None or self.last!=s.get('session_time')
-                or not radio.control_available('abs')
+                or not self.mismatch(self.car,s,radio,self.practice)
+                or self.level != finite(s.get('abs_setting'))
+                or self.episode != (radio.run_id,self.car,finite(s.get('tire_compound')),
+                                    radio.metadata.get('session_type'),self.practice,
+                                    radio.metadata.get('car_rule_set'),radio.metadata.get('car_rule_set_known'))
                 or self.last-self.stable<30 or self.last-self.window_since<1):
             return False
         if self.mode=='pit':

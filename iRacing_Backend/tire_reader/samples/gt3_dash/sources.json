@@ -192,6 +192,23 @@
       "coordinate_space": "Reference image pixels, not monitor coordinates",
       "pdf_sha256": "4f8d861812b624834ed23d22baf129228cedb2d0a8e06ae5b2991b2e869fecfc",
       "pdf_bytes": 7249003
+    },
+    {
+      "car_path": "lamborghinitemerariogt3",
+      "name": "Lamborghini Temerario GT3",
+      "reference": "lamborghini_temerario_gt3_race1.png",
+      "image_sha256": "1ee82d34a036d39f6ffc454b03036daef6659ea6f60cea18d13ff85c33991c39",
+      "source_url": null,
+      "manual_page": null,
+      "checked": "2026-12-11",
+      "provenance": "User-provided in-game screenshot, dashboard-only crop; decoded and re-encoded without source metadata",
+      "image_size": [530, 219],
+      "temperature_kind": null,
+      "temperature_wheels": ["FL", "FR", "RL", "RR"],
+      "page_note": "RACE1",
+      "unit_scope": "Metric only, requires matching int DisplayUnits=1 before and after OCR; no unit labels in the screenshot",
+      "unverified": ["temperature physical kind", "color semantics", "imperial format", "setup minimum"],
+      "coordinate_space": "Reference image pixels, not monitor coordinates"
     }
   ]
 }

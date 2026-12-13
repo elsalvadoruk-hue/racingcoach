@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from voice_coach import VoiceCoach, RadioDeliveryEvent, register_voice_routes
 from voice_notes import VoiceNoteStore
+from radio_audio import RadioAudioCache
 import session_log
 import radio_phrases
 import test_engineer_variation as radio_fixtures
@@ -50,11 +51,14 @@ class OptionalRadioPartsTests(unittest.TestCase):
         def phrase(role, text):
             return 'cached:' + text if text in self.stored else self.synthesize(text, role=role)
         self.coach = VoiceCoach.__new__(VoiceCoach)
-        self.coach.custom_packs = SimpleNamespace(selected=None,has_selection=lambda role:False)
+        self.coach.custom_packs = SimpleNamespace(selected=None, selections={}, generation=0,
+                                                  has_selection=lambda role: False, has_binding=lambda role, text: False)
         self.coach.cloud_lock = asyncio.Lock()
         self.coach.speech = MagicMock()
         self.coach.fixed_audio = SimpleNamespace(cached=lambda role, text: text in self.stored,
                                                  phrase=MagicMock(side_effect=phrase))
+        self.coach.fixed_audio.custom_packs = self.coach.custom_packs
+        self.coach.fixed_audio.rendition = RadioAudioCache.rendition.__get__(self.coach.fixed_audio)
         self.coach.live = SimpleNamespace(lock=threading.RLock(), clock=lambda: 1,
                                           radio=SimpleNamespace(get=lambda *args: self.event))
         app = SimpleNamespace(include_router=lambda router: setattr(app, 'routes', router.routes))
@@ -121,7 +125,7 @@ class OptionalRadioPartsTests(unittest.TestCase):
 
     def test_stale_event_after_preparation_is_discarded(self):
         calls = iter([self.event, self.event, None])
-        self.coach.live.radio.get = lambda *args: next(calls)
+        self.coach.live.radio.get = lambda *args: next(calls, None)
         self.assertEqual(asyncio.run(self.render('run:1')), {'event': None})
 
     def test_dropped_parts_is_validated_integer_and_exported(self):

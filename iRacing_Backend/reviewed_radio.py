@@ -65,8 +65,30 @@ class ReviewedRadio:
             self.cursors[group] = index + 1
             return audio
 
+    def rendition(self, role, voice, text):
+        """Read and describe the chosen take atomically, without a second lookup."""
+        with self.lock:
+            group = self._group(role, voice, text)
+            choices = self.groups[group]
+            index = self.cursors.get(group, 0) % len(choices)
+            row = choices[index]
+            audio = self._audio(row)
+            from custom_voice_packs import decode_audio
+            decode_audio(row, base64.b64decode(audio.partition(',')[2], validate=True))
+            self.cursors[group] = index + 1
+            return {'audio_base64': audio, 'spoken_text': row['spoken'], 'source': 'reviewed_sentence',
+                    'path': self.directory / row['audio'], 'sha256': row['sha256'],
+                    'source_text':text,'role':role,'voice':group[1],'style':'reviewed',
+                    'source_texts':tuple(row['sourceTexts']),'event_key':row['eventKey'],
+                    'clip_id':row.get('id'),'clip_revision':row.get('revision',row.get('clipRevision'))}
+
     def choices(self, role, voice, event):
         with self.lock:
             group = self._group(role, voice, event=event)
             rows = self.groups.get(group, [])
-            return [{'text': row['text'], 'audio_base64': self._audio(row), 'reviewed': True} for row in rows]
+            return [{'text': row['text'], 'source_text':row['sourceText'], 'spoken':row['spoken'],
+                     'spoken_text':row['spoken'],'audio_base64':self._audio(row),'reviewed':True,
+                     'role':role,'voice':group[1],'style':'reviewed','sha256':row['sha256'],
+                     'source_texts':tuple(row['sourceTexts']),'event_key':row['eventKey'],
+                     'clip_id':row.get('id'),'clip_revision':row.get('revision',row.get('clipRevision'))}
+                    for row in rows]

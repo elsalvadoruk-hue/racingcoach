@@ -3,6 +3,7 @@ shortcuts; callers choose the foreground policy for radio and speech separately.
 import ctypes as c
 from ctypes import wintypes as w
 import hashlib
+from time import perf_counter
 from pathlib import Path
 import time
 
@@ -43,6 +44,11 @@ class WindowsButtons:
         kernel = c.WinDLL('kernel32', use_last_error=True)
         hid = c.WinDLL('hid', use_last_error=True)
         pointer = c.POINTER
+        self.wait_messages = function(user, 'MsgWaitForMultipleObjectsEx', w.DWORD,
+                                      w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.DWORD)
+        create_event = function(kernel, 'CreateEventW', w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR)
+        self.signal = function(kernel, 'SetEvent', w.BOOL, w.HANDLE)
+        self.tick_count = function(kernel, 'GetTickCount', w.DWORD)
         self.info = function(user, 'GetRawInputDeviceInfoW', w.UINT, w.HANDLE, w.UINT, w.LPVOID, pointer(w.UINT))
         self.raw = function(user, 'GetRawInputData', w.UINT, w.HANDLE, w.UINT, w.LPVOID, pointer(w.UINT), w.UINT)
         self.register = function(user, 'RegisterRawInputDevices', w.BOOL, pointer(Registration), w.UINT, w.UINT)
@@ -70,8 +76,15 @@ class WindowsButtons:
         regs = (Registration * len(self.usages))(*(Registration(p, u, 0x2100, self.window) for p, u in self.usages))
         if not self.register(regs, len(regs), c.sizeof(Registration)):
             error = c.WinError(c.get_last_error())
-            self.destroy(self.window)
+            if not self.destroy(self.window):
+                error.unclosed_input = self
             raise error
+        self.control = create_event(None, False, False, None)
+        if not self.control:
+            error = c.WinError(c.get_last_error())
+            self.close()
+            raise error
+        self.wait_handles = (w.HANDLE * 1)(self.control)
         self.devices = {}
         self._pending_reports = None
         self.backlogged = False
@@ -82,8 +95,13 @@ class WindowsButtons:
     def close(self):
         self._pending_reports = None
         regs = (Registration * len(self.usages))(*(Registration(p, u, 1, None) for p, u in self.usages))
-        self.register(regs, len(regs), c.sizeof(Registration))
-        self.destroy(self.window)
+        unregistered = self.register(regs, len(regs), c.sizeof(Registration))
+        destroyed = self.destroy(self.window)
+        closed = not self.control or self.close_handle(self.control)
+        if not (unregistered and destroyed and closed):
+            error = OSError('입력 장치 연결 정리를 확인할 수 없습니다.')
+            error.unclosed_input = self
+            raise error
 
     def foreground_game(self):
         pid = w.DWORD()
@@ -137,13 +155,16 @@ class WindowsButtons:
         if entry is None:
             return []
         descriptor, identity, maximum, hat = entry
+        watched = getattr(self, 'watched', None)
+        if watched is not None and identity not in watched:
+            return []
         prefix = f'hid:{identity}:'
         changes = []
         usages = (w.USHORT * maximum)()
         count = w.ULONG(maximum)
         if self.get_usages(0, 9, 0, usages, c.byref(count), descriptor, report, len(report)) >= 0:
             changes.append((prefix + f'buttons:{report[0]}', {prefix + f'b{n}' for n in usages[:count.value]}))
-        if hat:
+        if hat and (watched is None or identity in self.hats):
             value = w.ULONG()
             if self.get_hat(0, 1, 0, 0x39, c.byref(value), descriptor, report, len(report)) >= 0:
                 active = set()
@@ -152,8 +173,57 @@ class WindowsButtons:
                 changes.append((prefix + 'hat', active))
         return changes
 
+    def _packet(self, handle):
+        # A DWORD-aligned scratch buffer serves normal wheel reports in one call.
+        # Never retain a pointer into this storage across a dispatch.
+        data = getattr(self, '_buffer', None)
+        if data is None:
+            self._buffer = data = (w.DWORD * 1024)()
+        header_size = c.sizeof(Header)
+        size = w.UINT(c.sizeof(data))
+        used = self.raw(handle, 0x10000003, data, c.byref(size), header_size)
+        if used == 0xffffffff:
+            size = w.UINT()
+            if (self.raw(handle, 0x10000003, None, c.byref(size), header_size) != 0
+                    or not c.sizeof(data) < size.value <= 16 * 1024 * 1024):
+                return None
+            data = (w.DWORD * ((size.value+3)//4))()
+            if size.value <= 65536:
+                self._buffer = data
+            used = self.raw(handle, 0x10000003, data, c.byref(size), header_size)
+        if not header_size + 8 <= used <= c.sizeof(data):
+            return None
+        header = Header.from_buffer(data)
+        stride, count = (w.DWORD * 2).from_buffer(data, header_size)
+        if (header.kind != 2 or not stride or not count or header.size > used
+                or stride * count > header.size - header_size - 8):
+            return None
+        payload = c.string_at(c.addressof(data) + header_size + 8, stride * count)
+        return header.device, payload, stride, 0
+
+    def message_age(self, stamp):
+        # MSG.time and GetTickCount share the 32-bit millisecond clock.
+        if stamp is None or not hasattr(self, 'tick_count'):
+            return None
+        age = (self.tick_count() - stamp) & 0xffffffff
+        return age if age < 0x80000000 else None
+
+    def wake(self):
+        # Called under the reader lock, never after the owner closes the handle.
+        if not self.signal(self.control):
+            raise c.WinError(c.get_last_error())
+
+    def wait_for_input(self):
+        # Wake immediately for queued WM_INPUT, including previously seen data.
+        # The timeout also bounds idle keyboard polling and shutdown latency.
+        result = self.wait_messages(1, self.wait_handles, 16, 0x0400, 0x0004)
+        if result == 0xffffffff:
+            raise c.WinError(c.get_last_error())
+
     def changes(self):
         changes = []
+        self.change_times = []
+        self.read_times = []
         # An exhausted slice must resume after yielding to ASGI, rather than
         # adding the idle poll delay while old wheel reports are still queued.
         self.backlogged = True
@@ -166,7 +236,10 @@ class WindowsButtons:
                 if reports >= POLL_REPORTS:
                     break
                 device, payload, stride, offset = pending
-                changes.extend(self.report(device, payload[offset:offset + stride]))
+                decoded = self.report(device, payload[offset:offset + stride])
+                changes.extend(decoded)
+                self.change_times.extend([self._packet_time] * len(decoded))
+                self.read_times.extend([self._read_time] * len(decoded))
                 reports += 1
                 offset += stride
                 self._pending_reports = ((device, payload, stride, offset)
@@ -178,25 +251,21 @@ class WindowsButtons:
                 self.backlogged = False
                 break
             messages += 1
-            if message.message == 0xfe and message.wParam == 2:
+            if message.message == 0xfe and message.wParam in (1, 2):
+                # Arrival can reuse a handle or follow an early descriptor miss.
                 entry = self.devices.pop(message.lParam, None)
                 if entry:
                     changes.append(('removed', 'hid:' + entry[1] + ':'))
+                    self.change_times.append(None)
+                    self.read_times.append(None)
             elif message.message == 0xff:
-                size = w.UINT()
-                header_size = c.sizeof(Header)
-                if self.raw(message.lParam, 0x10000003, None, c.byref(size), header_size) == 0 and size.value >= header_size + 8:
-                    data = c.create_string_buffer(size.value)
-                    if self.raw(message.lParam, 0x10000003, data, c.byref(size), header_size) == size.value:
-                        header = Header.from_buffer(data)
-                        stride, count = (w.DWORD * 2).from_buffer(data, header_size)
-                        payload = data.raw[header_size + 8:]
-                        if header.kind == 2 and stride and count and stride * count <= len(payload):
-                            # Own these bytes before dispatch releases the native
-                            # message. Resume every remaining report in FIFO order
-                            # before peeking another message; press/release edges
-                            # must survive a yield, including multi-report packets.
-                            self._pending_reports = (header.device, payload[:stride * count], stride, 0)
+                self._packet_time = message.time
+                self._read_time = perf_counter()
+                try:
+                    self._pending_reports = self._packet(message.lParam)
+                finally:
+                    self.dispatch(c.byref(message))
+                continue
             self.dispatch(c.byref(message))
         return changes
 

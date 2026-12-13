@@ -129,23 +129,27 @@ class PrecisionAudioTests(unittest.TestCase):
         from custom_voice_packs import CustomVoicePacks
         from builtin_radio import PACKS
         from spotter import SpotterAudio
+        from test_lap_radio_audio import LapRadioAudioTests
         text=wording('blue_line')[1]
         with tempfile.TemporaryDirectory() as folder,patch.dict('os.environ',IRACING_SPOTTER_AUDIO_DIR=folder):
-            packs=CustomVoicePacks(Path(folder)/'packs')
-            default=SpotterAudio(None,lambda:'ko-KR-Chirp3-HD-Fenrir')
+            packs=CustomVoicePacks(Path(folder)/'packs',Path(folder)/'short_radio')
+            fixture=SimpleNamespace(coach=SimpleNamespace(custom_packs=packs))
+            speech=Mock()
+            default=SpotterAudio(speech,lambda:'ko-KR-Chirp3-HD-Fenrir')
             for key,(role,voice) in PACKS.items():
                 if role!='spotter':continue
                 expected=b'ID3'+voice.encode()*60
-                selected=SpotterAudio(None,lambda:'ko-KR-Chirp3-HD-'+voice)
+                selected=SpotterAudio(speech,lambda:'ko-KR-Chirp3-HD-'+voice)
                 selected.path(text).write_bytes(expected)
-                packs.selections={'spotter':key};packs.loaded={key:({'name':'QA','entries':[]},{})}
+                # Bind only neutral repair to synthetic PCM. Blue must use its own prepared file.
+                LapRadioAudioTests.pack(fixture,key=key,bindings=[('repair','repair')],voice=voice)
                 with patch('spotter.VARIANTS',{'blue':(text,),'repair':('pit','repair')}), \
-                     patch('oval_spotter.OPTIONAL_CLIPS',{}), \
-                     patch.object(packs,'has',side_effect=lambda role,t: t=='repair'), \
-                     patch.object(packs,'audio',return_value='x'), \
-                     patch.object(packs.reviewed,'choices',side_effect=lambda role,v,k: [] if k=='blue' else [{'text':'repair','audio_base64':'x'}]):
+                     patch('oval_spotter.OPTIONAL_CLIPS',{}):
                     result=packs.spotter(default)
                 self.assertEqual(base64.b64decode(result['clips']['blue']['audio_base64']),expected)
+                self.assertEqual(result['clips']['blue']['voice'],selected.voice())
+                self.assertEqual(result['clips']['repair']['source'],'selected_sentence')
+                speech.synthesize.assert_not_called()
 
     def test_optional_repair_without_loss_evidence_adds_uncertainty_once(self):
         from live_coaching import LiveCoaching

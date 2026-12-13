@@ -110,3 +110,46 @@ test('oval observations retry independently without actual playback records', as
   await act(async () => jest.advanceTimersByTime(1000));
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual(body);
 });
+
+test('a stalled delivery cannot indefinitely block newer urgent feedback or replay old receipts', async () => {
+  let resolve;
+  fetch.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const { result, unmount } = renderHook(() => useRadioDiagnostics('http://synthetic'));
+  act(() => result.current({ key: 'left', event_id: 'old' }, 'started'));
+  await act(async () => jest.advanceTimersByTime(1000));
+  act(() => result.current({ key: 'control_abs_more', event_id: 'new' }, 'started'));
+  await act(async () => jest.advanceTimersByTime(1600));
+  expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  const records = JSON.parse(fetch.mock.calls[1][1].body).events;
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatchObject({ event_id: 'new', diagnostics_dropped: 0, diagnostics_unconfirmed: 1 });
+  await act(async () => resolve({ ok: true }));
+  await act(async () => jest.advanceTimersByTime(3000));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  unmount();
+});
+
+test('ordinary feedback drains existing backlog in order without extra one-second ticks', async () => {
+  const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
+  const ids = Array.from({ length: 129 }, (_, i) => String(i));
+  act(() => ids.forEach(event_id => result.current({ event_id, key: 'left' }, 'started')));
+  await act(async () => jest.advanceTimersByTime(1000));
+  const batches = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).events);
+  expect(batches.map(rows => rows.length)).toEqual([64, 64, 1]);
+  expect(batches.flat().map(row => row.event_id)).toEqual(ids);
+});
+
+test('unknown receipts are not attributed to another drive or counted as queue drops', async () => {
+  fetch.mockImplementationOnce(() => new Promise(() => {}));
+  const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
+  const send = run_id => result.current({ event_id: 'item', run_id, key: 'control_abs_more' }, 'started');
+  act(() => send('A'));
+  await act(async () => jest.advanceTimersByTime(1550));
+  await act(async () => send('B'));
+  await act(async () => send('C'));
+  await act(async () => send('A'));
+  const events = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).events[0]);
+  expect(events.map(e => e.diagnostics_unconfirmed || 0)).toEqual([0, 0, 0, 1]);
+  expect(events.map(e => e.diagnostics_dropped)).toEqual([0, 0, 0, 0]);
+});

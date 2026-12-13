@@ -22,6 +22,34 @@ from practice import PracticeStore
 from test_practice import FOCUS, run
 
 
+def setUpModule():
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from live_drill import CornerDrill
+    from practice_live import LivePractice
+
+    # Bare TestClient requests do not enter the application's managed lifespan.
+    stack = unittest.enterModuleContext(ExitStack())
+    drill, practice = CornerDrill(), LivePractice()
+    history = api.DrillHistory(_root / "practice-drills.jsonl")
+    drill.history = history
+    practice.configure([], history)
+
+    def close_history():
+        worker = history.worker
+        history.close()
+        if worker is not None and worker.is_alive():
+            raise TimeoutError("Practice history writer survived close")
+        if history.queue.unfinished_tasks or history.error:
+            raise RuntimeError(history.error or "Unfinished practice history writes")
+
+    stack.enter_context(patch.object(api.live_telemetry, "drill", drill))
+    stack.enter_context(patch.object(api.live_telemetry, "practice", practice))
+    stack.callback(close_history)
+    stack.callback(practice.reset, "APP_CLOSED")
+    stack.callback(drill.stop)
+
+
 class PracticeRouteTests(unittest.TestCase):
     def setUp(self):
         self.default_path = api.practice_store.path

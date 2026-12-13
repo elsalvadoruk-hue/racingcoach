@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from instant_answers import number
+from race_engineer import rival_closing
 
 PLAN_ORDER = (
     ('plan_both_early', '피트 시점 앞당기기'), ('plan_fuel_early', '피트 시점 앞당기기'),
@@ -59,8 +60,8 @@ def prepare(context, live):
     behind = pit.get('behind') or {}
     remaining = number(pit.get('remaining_laps'))
     gap, change = number(behind.get('gap_at_line_s')), number(behind.get('gap_change_s_per_lap'))
-    closing = (remaining is not None and remaining > 0 and gap is not None and gap > 0
-               and change is not None and change < 0 and behind.get('gap_trend') == 'closing'
+    closing = (remaining is not None and remaining > 0 and rival_closing(behind)
+               and gap is not None and change is not None
                and math.ceil(gap / -change) <= remaining)
     # A closing rival gets priority over the front-car opportunity.
     side, metric = ('behind', 'loss') if closing else ('ahead', 'gain')

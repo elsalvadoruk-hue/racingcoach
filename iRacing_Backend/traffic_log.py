@@ -166,6 +166,10 @@ class TrafficLog:
         # Only detached primitive values cross threads; SDK arrays are never queued.
         row = {'t': round(session_time, 3),
                'own': [rounded(sample.get(k), d) for k, d in zip(OWN_FIELDS, OWN_DIGITS)], 'c': cars}
+        if self._run.header.get('game') == 'lmu':
+            # LMU can supply normalized steering without a wheel angle. Keep missing values unknown.
+            ratio = sample.get('steering_lock_ratio')
+            row['own'].append(rounded(ratio, 9) if type(ratio) in (int, float) else None)
         if oval:
             row['oval'] = [rounded(sample.get(key), 6) for key in OVAL_FIELDS]
         with self._condition:
@@ -188,6 +192,8 @@ class TrafficLog:
                 'car': identity.get('car_path'), 'player_idx': snapshot.get('player_idx'),
                 'classes': snapshot.get('classes') or {}, 'rate_s': self.RATE_S,
                 'near_m': self.NEAR_M, 'fields': FIELDS, 'own_fields': OWN_FIELDS}
+        if header['game'] == 'lmu':
+            header['own_fields'] = OWN_FIELDS + ['steering_lock_ratio']
         if is_oval(identity):
             header.update(version=3, spotter_profile='ASPHALT_OVAL', spotter_policy=POLICY_VERSION,
                           track_type=identity.get('track_type'), track_direction=identity.get('track_direction'),

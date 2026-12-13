@@ -35,12 +35,31 @@ class CornerControlTests(unittest.TestCase):
             self.corners.ingest(dict(self.s, traffic_context=context), {}, self.s['session_time'], 4000)
             self.controls.ingest(self.corners, self.s, context, brake_correction if braking else correction)
 
-    def approach(self, lap, corner=0, *, session='Race', **fields):
+    def approach(self, lap, corner=0, *, session='Race', ledger=None, **fields):
         self.s.update(dict(lap_number=lap, distance_pct=CORNERS[corner]['entry_pct']-.11,
                            brake=0., throttle=1., steering_rad=0., speed_mps=40.), **fields)
         self.s['session_time'] += .3
-        self.controls.update_card(self.corners, self.s, self.s['session_time'], 4000, session, 'SOLO', self.radio, False)
+        self.controls.update_card(self.corners, self.s, self.s['session_time'], 4000, session, 'SOLO', self.radio, False, ledger)
         return self.controls.view()
+
+    def test_screen_only_corner_trial_respects_observation_limit(self):
+        from control_recommendations import ControlRecommendations
+        for lap in range(1, 4):
+            self.pass_corner(lap, correction=True)
+        ledger = ControlRecommendations()
+        item = dict(control='tc', action='observe', screen_only=True, call=None)
+        ledger.present(ledger.choose([item], self.s, {}, 15.), 15.)
+        ledger.observe(self.s, 45., set())
+        self.assertFalse(ledger.occupied())
+        self.assertTrue(ledger.available('tc', 45.))
+        self.s['session_time'] = 614.4
+        self.assertIsNone(self.approach(4, session='Practice', ledger=ledger))
+        self.assertEqual(ledger.sent, {})
+        self.s['session_time'] = 614.7
+        card = self.approach(4, session='Practice', ledger=ledger)
+        self.assertEqual((card['action'], card['delivery']), ('tc', 'screen'))
+        self.assertEqual(ledger.sent, {'tc': 615.})
+        self.assertFalse(self.radio.pending)
 
     def test_two_corners_prefer_opposite_values_and_the_return_is_observed(self):
         for lap in range(1,9):
@@ -75,6 +94,14 @@ class CornerControlTests(unittest.TestCase):
         self.pass_corner(3, context='TRAFFIC_PRESENT')
         self.pass_corner(4, alter=lambda s,i:s.update(track_surface=0 if i==12 else 3))
         self.assertEqual(len(self.controls.rows['C7']),1)
+
+    def test_later_lap_verdict_retracts_only_that_laps_strict_control_rows(self):
+        self.pass_corner(1,correction=True)
+        self.pass_corner(2,correction=True)
+        self.assertEqual([r['lap'] for r in self.controls.rows['C7']],[1,2])
+        self.s.update(lmu_lap_invalidated=True,session_time=self.s['session_time']+.1)
+        self.controls.ingest(self.corners,self.s,'SOLO',False)
+        self.assertEqual([r['lap'] for r in self.controls.rows['C7']],[1])
 
     def test_abs_trial_requires_sustained_axle_slip_without_abs(self):
         for lap in range(1,4):
@@ -140,7 +167,7 @@ class CornerControlTests(unittest.TestCase):
         self.radio.allows=lambda k:False
         self.assertIsNone(self.approach(4,session='Practice'))
 
-    def test_newly_named_track_invalidates_waiting_general_audio_on_first_sample(self):
+    def test_named_track_alone_does_not_cancel_still_valid_general_candidate(self):
         from live_telemetry import LiveTelemetry
         live=LiveTelemetry(clock=lambda:self.s['session_time'])
         identity=dict(game='lmu',car_id='1',track_id='1')
@@ -155,6 +182,11 @@ class CornerControlTests(unittest.TestCase):
         live.corners.lookup=lambda _:CORNERS
         live.corners.checked_at=-100.
         self.s['session_time']+=.1
+        live.ingest(identity,self.s.copy())
+        self.assertTrue(live.radio.valid(queued,self.s['session_time']))
+        # Retraction is about evidence, not the mere presence of a corner name.
+        live.controls.view.return_value=dict(ready=False,advice=[])
+        self.s['session_time']+=1.1
         live.ingest(identity,self.s.copy())
         self.assertFalse(live.radio.valid(queued,self.s['session_time']))
 
@@ -210,6 +242,10 @@ class CornerControlTests(unittest.TestCase):
             with self.subTest(game=game):
                 sample=self.s.copy()
                 live=LiveTelemetry(clock=lambda:sample['session_time'])
+                # Isolate strict corner learning from the new general observation
+                # card's shared occupancy/cooldown; the estimator itself stays real.
+                original_view=live.controls.view
+                live.controls.view=lambda:dict(original_view(),advice=[])
                 live.corners.lookup=lambda identity:CORNERS
                 identity=dict(game=game,car_id='1',track_id='2')
                 seen=set()

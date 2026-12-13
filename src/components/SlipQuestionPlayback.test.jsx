@@ -21,7 +21,7 @@ beforeEach(() => {
   output = { play: jest.fn(async () => true), stop: jest.fn(), refresh: jest.fn(), isPlaying: false, standby: false, volume: 1, muted: false };
   useAudioOutput.mockReturnValue(output);
   useLocalRadio.mockImplementation(options => { result = options.onResult; return { phase: 'idle', busy: false, engine: { owner: 'owner' } }; });
-  useSpotter.mockReturnValue({ enabled: false, view: null });
+  useSpotter.mockReturnValue({ enabled: false, view: null, settings: { voice: 'Fenrir', voice_packs: {} } });
   current = { connected: true, snapshot: { run_id: 'run', lap_number: 7, distance_pct: .31, session_time: 100 },
     slip_question_scope: { game: 'iracing', run_id: 'run', generation: 2, lap: 7, corner_id: 'C2',
       observed_at: 1000, next_corner_pct: .5, corner_in_progress: false },

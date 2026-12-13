@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock,patch
 from garage61_filename import garage61_filename_metadata
-from garage61_reader import Garage61ReferenceReader
+from garage61_reader import Garage61ReferenceReader,RegisteredGarage61Provider
 from overlay_reference import OverlayReference,live_request
 from test_overlay_reference import live,wait_for,metadata
 
@@ -14,11 +14,25 @@ class WebReferenceTests(unittest.TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.fetch=Mock(side_effect=AssertionError('No API calls for local CSVs'))
-        self.loader=lambda path:Garage61ReferenceReader(path,metadata_lookup=garage61_filename_metadata).parse()
-        self.service=OverlayReference(self.root,self.loader,fetch=self.fetch)
-        self.addCleanup(self.service.close)
+        self.loader=RegisteredGarage61Provider(garage61_filename_metadata)
         self.enterContext(patch('overlay_reference.g61._token_from_sources',return_value=(None,None)))
+        self.service=OverlayReference(self.root,self.loader,fetch=self.fetch,web_provider=self.loader)
+
+        def settle_worker(service):
+            worker=service.worker
+            if worker is not None and worker.is_alive():
+                debt=RuntimeError('Cleanup overrun: overlay reference worker survived close')
+                try:
+                    print(debt,flush=True)
+                finally:
+                    # Keep the resolver mock and directory until this worker exits.
+                    worker.join()
+                raise debt
+
+        self.addCleanup(settle_worker,self.service)
+        self.addCleanup(self.service.close)
         self.view=live();self.view['identity'].update(car_name='Test Car',track_name='Test Track',track_config='Full')
+        self.view['identity']['game']='iracing'
 
     def csv(self,ident='WEB',car='Test Car',track='Test Track (Full)',time='01.40.000'):
         path=self.root/f'Garage 61 - Driver - {car} - {track} - {time} - {ident}.csv'

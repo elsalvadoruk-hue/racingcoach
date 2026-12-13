@@ -258,9 +258,13 @@ class AutomaticCoachingTests(unittest.TestCase):
     def test_recurring_corner_loss_beats_one_outlier(self):
         from live_corners import LiveCornerCoach
         coach=LiveCornerCoach();coach.key=('iracing','car','track','layout')
-        coach.best[coach.key]={k:dict(id=k,duration_s=10.,brake_pct=.2) for k in ('C1','C2')}
+        scope=dict(comparison_clean=True,comparison_traffic_context='CLEAR',comparison_key=('synthetic',),
+                   comparison_generation=0,comparison_conditions=(30.,24.,0,1),entry_speed_mps=40.,run_id='recurring-fixture')
+        coach.best[coach.key]={k:dict(id=k,duration_s=10.,brake_pct=.2,lap=1,exit_at=120.+i*20,**scope) for i,k in enumerate(('C1','C2'))}
+        for key,reference in coach.best[coach.key].items():coach.references[key].append(reference)
         for lap in (2,3,4):
-            coach.lap={k:dict(id=k,duration_s=10.3,entry_pct=.2,clean=True,traffic_context='SOLO') for k in ('C1','C2')}
+            coach.lap={k:dict(id=k,duration_s=10.3,entry_pct=.2,clean=True,traffic_context='SOLO',lap=lap,
+                              exit_at=lap*100.+20.3+i*20,**scope) for i,k in enumerate(('C1','C2'))}
             def comparison(p,reference,length):
                 return dict(id=p['id'],number=int(p['id'][1:]),delta_s=.3 if p['id']=='C1' else 2. if lap==4 else 0.,
                             cause='time',findings=[])

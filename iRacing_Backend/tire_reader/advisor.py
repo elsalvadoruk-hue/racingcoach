@@ -2,6 +2,8 @@
 from collections import deque
 import time
 import uuid
+from .performance import FRESH_S, TirePerformance, measured_now, pressure_only, states_allow
+from .sdk import finite
 from .snapshot import TireSnapshot, WHEELS
 from race_call_audio import CALLS
 
@@ -43,7 +45,6 @@ class TireAdvisor:
     """No universal targets, inferred pressure, or wear-to-grip predictions."""
     def __init__(self, *, clock=time.monotonic):
         self.clock = clock
-        from .performance import TirePerformance
         self.performance = TirePerformance()
         # Advice calls live outside reset(): the garage is not an active cockpit.
         self.advice_event, self.advice_sent = None, set()
@@ -57,7 +58,8 @@ class TireAdvisor:
         if (key, token) in self.advice_sent or current and (current['key'], current['token']) == (key, token):
             return
         self.advice_event = dict(id=uuid.uuid4().hex, key=key, token=token, text=ADVICE_PHRASES[key], family=key,
-            created_at=now, expires_at=now + 60, garage=garage, game=game, engineer='coach', priority=0)
+            created_at=now, expires_at=now + 60, garage=garage, game=game, engineer='coach', priority=0,
+            owner=self.latest.identity if self.latest else None)
 
     def withdraw(self, key):
         if self.advice_event and self.advice_event['key'] == key:
@@ -70,6 +72,7 @@ class TireAdvisor:
         return bool(s and s.in_garage is True and 0 <= now - s.observed_at < 2.5)
 
     def reset(self):
+        self.advice_event = None
         self.identity = None
         self.last_t = None
         self.latest = None
@@ -91,6 +94,9 @@ class TireAdvisor:
         now = self.clock()
         if not (enabled or analyze) or not isinstance(data, dict):
             self.pending = None
+            self.history.pop(('tires', 'all'), None)
+            self.advice_event = None
+            self.latest = None
             self.coaching.reset()
             self.performance.reset('disabled_or_missing_observation')
             return
@@ -98,22 +104,37 @@ class TireAdvisor:
             snapshot = TireSnapshot.from_dict(data)
         except (ValueError, TypeError, KeyError):
             self.pending = None
+            self.history.pop(('tires', 'all'), None)
+            self.advice_event = None
+            self.latest = None
             self.performance.reset('invalid_observation')
             return
-        if (snapshot.identity != self.identity or not snapshot.active or
+        if (snapshot.identity != self.identity or not snapshot.active and snapshot.in_garage is not True or
                 self.last_t is not None and snapshot.t is not None and snapshot.t < self.last_t):
             self.reset()
+        advancing = finite(snapshot.t) is not None and (self.last_t is None or snapshot.t > self.last_t)
         self.identity, self.last_t, self.latest = snapshot.identity, snapshot.t, snapshot
         if not snapshot.active:
+            if snapshot.game == 'iracing':
+                self.performance.observe(snapshot, None)
+                self.history.pop(('tires', 'all'), None)
+                if self.pending and self.pending['key'] == 'tires_ok':
+                    self.pending = None
             return
         self.coaching.observe(snapshot, context)
-        self.performance.observe(snapshot, context)
+        fresh = snapshot.game != 'iracing' or self._fresh_tires(now)
+        self.performance.observe(snapshot, context if fresh else None)
         self.post_enabled = bool(context and context.get('post_pit_voice', True))
         self._track_replacement(snapshot)
         self._track_warmup(snapshot)
         if not enabled:
             self.pending=None
+            self.history.pop(('tires', 'all'), None)
             return
+        if snapshot.game == 'iracing':
+            # Count complete normal frames, not independent votes from different wheels.
+            normal = advancing and fresh and self._normal_frame()
+            self.history.setdefault(('tires', 'all'), deque(maxlen=3)).append(('ok' if normal else None, now))
         for wheel in WHEELS:
             value = snapshot.wheels[wheel]
             for field, state, numeric in (('pressure', value.pressure_state, value.pressure_kpa),
@@ -142,8 +163,8 @@ class TireAdvisor:
         post_call = self._post_call(now)
         if post_call and post_call not in self.post_sent:
             candidates.append(post_call)
-        if not (self.post_enabled and self.post_pit) and (learned_ok or not self.ok_sent and all(self.state(field, w, now) == 'ok'
-                                   for field in ('pressure', 'temperature') for w in WHEELS)):
+        if (not (self.post_enabled and self.post_pit) and (learned_ok or not self.ok_sent)
+                and self._tires_ok(now, learned_ok)):
             candidates.append('tires_ok')
         if self.coaching.candidate:
             candidates.append(self.coaching.candidate)
@@ -182,6 +203,30 @@ class TireAdvisor:
             and s.brake is not None and s.brake <= .03
             and s.speed_mps is not None and s.speed_mps >= 8)
 
+    def _fresh_tires(self, now):
+        s = self.latest
+        return bool(s and s.active and s.on_pit_road is False and finite(s.observed_at) is not None
+                    and 0 <= now - s.observed_at < FRESH_S)
+
+    def _normal_frame(self):
+        return measured_now(self.latest, False) and all(
+            v.temp_state == v.pressure_state == 'ok' for v in self.latest.wheels.values())
+
+    def _tires_ok(self, now, learned):
+        s = self.latest
+        if not s:
+            return False
+        if s.game == 'iracing':
+            if not self._fresh_tires(now):
+                return False
+            if not learned:
+                return self.state('tires', 'all', now) == 'ok' and self._normal_frame()
+            if not measured_now(s, pressure_only(s)) or not states_allow(s):
+                return False
+        if learned:
+            return 0 <= now-s.observed_at < FRESH_S and self.performance.view.get('status') == 'ready'
+        return all(self.state(f, w, now) == 'ok' for f in ('pressure', 'temperature') for w in WHEELS)
+
     def applicable(self, event, now):
         key = event['key']
         if key in POST_PIT:
@@ -191,10 +236,8 @@ class TireAdvisor:
         if key == 'temperature_cold':
             return all(self.state('temperature', w, now) == 'cold' for w in WHEELS)
         if key == 'tires_ok':
-            if event.get('basis') == 'learned_performance':
-                return bool(self.latest and 0 <= now-self.latest.observed_at < 2.5
-                    and self.performance.view.get('status') == 'ready' and event.get('token') == self.performance.token)
-            return all(self.state(f, w, now) == 'ok' for f in ('pressure', 'temperature') for w in WHEELS)
+            learned = event.get('basis') == 'learned_performance'
+            return (not learned or event.get('token') == self.performance.token) and self._tires_ok(now, learned)
         field, state, wheel = key.split('_')
         if state == 'low' and self.warming(wheel, now):
             return False
@@ -271,7 +314,8 @@ class TireAdvisor:
         if event:
             return {**event, 'quiet': self.quiet(now), 'remaining_s': event['expires_at'] - now}
         advice = self.advice_event
-        if advice and now >= advice['expires_at']:
+        if advice and (now >= advice['expires_at'] or self.latest is None or advice.get('owner') != self.latest.identity
+                       or not 0 <= now-self.latest.observed_at < 2.5):
             self.advice_event = advice = None
         return {**advice, 'quiet': self._advice_quiet(advice, now), 'remaining_s': advice['expires_at'] - now} if advice else None
 

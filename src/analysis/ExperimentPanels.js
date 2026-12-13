@@ -335,11 +335,17 @@ export function FileSelect({ label, value, onChange, files, disabled = false, hi
   const selectedLapCount = Number(selectedFile?.lap_count || 0);
 
   useEffect(() => {
+    if (!open) return undefined;
     const handlePointerDown = (event) => {
       if (!containerRef.current?.contains(event.target)) setOpen(false);
     };
     const handleKeyDown = (event) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key !== 'Escape' || event.defaultPrevented || !containerRef.current?.contains(event.target)) return;
+      const dialog = event.target.closest?.('[role="dialog"], [role="alertdialog"]');
+      if (dialog && !dialog.contains(containerRef.current)) return;
+      event.preventDefault(); event.stopPropagation();
+      setOpen(false);
+      if (triggerRef.current?.isConnected) triggerRef.current.focus();
     };
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -347,7 +353,7 @@ export function FileSelect({ label, value, onChange, files, disabled = false, hi
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;

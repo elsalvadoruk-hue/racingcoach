@@ -1,0 +1,1049 @@
+{
+  "schema": 1,
+  "recorded": [
+    {
+      "source_id": "IRACING_IBT_6cb6b9b464ad",
+      "provenance": {
+        "source_sha256": "987c88b79f28a49dc53585b84dacbeddbd0dc8836d5a83a24a75718dbc34872e",
+        "record_pointer": "/performance/corners/0",
+        "evidence_level": "RECORDED_BASE_D_V5_VALUE_PROJECTION_NOT_LATEST_RUNTIME"
+      },
+      "corner": {
+        "delta_s": null,
+        "measurement_usable": true,
+        "issue_type": "NO_REFERENCE"
+      }
+    },
+    {
+      "source_id": "IRACING_IBT_a1b515e2bc62",
+      "provenance": {
+        "source_sha256": "7f4dacdff939c69d1916477e51121fb8897c2e16453d6c163aa8a1cc9d510f3c",
+        "record_pointer": "/performance/corners/0",
+        "evidence_level": "RECORDED_BASE_D_V5_VALUE_PROJECTION_NOT_LATEST_RUNTIME"
+      },
+      "corner": {
+        "delta_s": 0.11,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "phases": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "approach": null,
+          "braking": {
+            "delta_s": 0.0,
+            "start_pct": 0.7998129,
+            "end_pct": 0.7998129,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.7998129,
+                    0.7998129
+                  ],
+                  "sample_range": [
+                    38982,
+                    46467
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.7998129,
+                    0.7998129
+                  ],
+                  "sample_range": [
+                    31481,
+                    38981
+                  ]
+                }
+              }
+            }
+          },
+          "rotation": {
+            "delta_s": 0.085825,
+            "start_pct": 0.7998129,
+            "end_pct": 0.8095255494117737,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 34,
+                "total_count": 34,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.7998129,
+                    0.8095255494117737
+                  ],
+                  "sample_range": [
+                    38982,
+                    46467
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 34,
+                "total_count": 34,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.7998129,
+                    0.8095255494117737
+                  ],
+                  "sample_range": [
+                    31481,
+                    38981
+                  ]
+                }
+              }
+            }
+          },
+          "drive": {
+            "delta_s": 0.024023,
+            "start_pct": 0.8095255494117737,
+            "end_pct": 0.815092,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 20,
+                "total_count": 20,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.8095255494117737,
+                    0.815092
+                  ],
+                  "sample_range": [
+                    38982,
+                    46467
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 20,
+                "total_count": 20,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.8095255494117737,
+                    0.815092
+                  ],
+                  "sample_range": [
+                    31481,
+                    38981
+                  ]
+                }
+              }
+            }
+          },
+          "straight_after": {
+            "delta_s": 0.001147,
+            "start_pct": 0.815092,
+            "end_pct": 0.8154038,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.815092,
+                    0.8154038
+                  ],
+                  "sample_range": [
+                    38982,
+                    46467
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.815092,
+                    0.8154038
+                  ],
+                  "sample_range": [
+                    31481,
+                    38981
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "source_id": "IRACING_IBT_a7090a5effba",
+      "provenance": {
+        "source_sha256": "dd175e5303e1ea73b04ea8cf558da476fc2c3d096ae2599a401d4f49805ef703",
+        "record_pointer": "/performance/corners/0",
+        "evidence_level": "RECORDED_BASE_D_V5_VALUE_PROJECTION_NOT_LATEST_RUNTIME"
+      },
+      "corner": {
+        "delta_s": null,
+        "measurement_usable": true,
+        "issue_type": "NO_REFERENCE"
+      }
+    },
+    {
+      "source_id": "LMU_DUCKDB_044c18644d7c",
+      "provenance": {
+        "source_sha256": "4207f23efd43fddb1200a001f882c2b3d59604d42a39e765e8e0d333d08f2ade",
+        "record_pointer": "/performance/corners/0",
+        "evidence_level": "RECORDED_BASE_D_V5_VALUE_PROJECTION_NOT_LATEST_RUNTIME"
+      },
+      "corner": {
+        "delta_s": 0.162,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "first_deviation": {
+          "event": "brake_release",
+          "delta_m": 10.697561652892382,
+          "threshold_m": 3.0,
+          "then": [
+            {
+              "event": "min_speed",
+              "delta_m": 0.0013020731390057218,
+              "threshold_m": 3.0
+            },
+            {
+              "event": "throttle_first",
+              "delta_m": -8.333615659118058,
+              "threshold_m": 3.0
+            }
+          ]
+        },
+        "phases": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "approach": {
+            "delta_s": -1e-06,
+            "start_pct": 0.34445928689489463,
+            "end_pct": 0.3445291,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 3,
+                "total_count": 3,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.34445928689489463,
+                    0.3445291
+                  ],
+                  "sample_range": [
+                    35346,
+                    42299
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 3,
+                "total_count": 3,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.34445928689489463,
+                    0.3445291
+                  ],
+                  "sample_range": [
+                    49384,
+                    56355
+                  ]
+                }
+              }
+            }
+          },
+          "braking": {
+            "delta_s": 0.162356,
+            "start_pct": 0.3445291,
+            "end_pct": 0.365651,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 63,
+                "total_count": 63,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.3445291,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    35346,
+                    42299
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 63,
+                "total_count": 63,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.3445291,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    49384,
+                    56355
+                  ]
+                }
+              }
+            }
+          },
+          "rotation": {
+            "delta_s": 0.0,
+            "start_pct": 0.365651,
+            "end_pct": 0.365651,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.365651,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    35346,
+                    42299
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.365651,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    49384,
+                    56355
+                  ]
+                }
+              }
+            }
+          },
+          "drive": {
+            "delta_s": 0.0,
+            "start_pct": 0.365651,
+            "end_pct": 0.365651,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.365651,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    35346,
+                    42299
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.365651,
+                    0.365651
+                  ],
+                  "sample_range": [
+                    49384,
+                    56355
+                  ]
+                }
+              }
+            }
+          },
+          "straight_after": null
+        }
+      }
+    },
+    {
+      "source_id": "LMU_DUCKDB_bc46cbd2cf6c",
+      "provenance": {
+        "source_sha256": "54e1f5fa4cae35a62a87cd0bfcc4e3d5f2621ab50fa292e55c80c9cae6e72e8d",
+        "record_pointer": "/performance/corners/0",
+        "evidence_level": "RECORDED_BASE_D_V5_VALUE_PROJECTION_NOT_LATEST_RUNTIME"
+      },
+      "corner": {
+        "delta_s": 0.24,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "first_deviation": {
+          "event": "min_speed",
+          "delta_m": 23.713468129930778,
+          "threshold_m": 3.0,
+          "then": [
+            {
+              "event": "throttle_first",
+              "delta_m": 0.7761395796286271,
+              "threshold_m": 3.0
+            },
+            {
+              "event": "full_throttle",
+              "delta_m": -7.972707860272716,
+              "threshold_m": 3.0
+            }
+          ]
+        },
+        "phases": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "approach": {
+            "delta_s": 0.010799,
+            "start_pct": 0.4230125031317094,
+            "end_pct": 0.4319363,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 28,
+                "total_count": 28,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4230125031317094,
+                    0.4319363
+                  ],
+                  "sample_range": [
+                    51804,
+                    58738
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 28,
+                "total_count": 28,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4230125031317094,
+                    0.4319363
+                  ],
+                  "sample_range": [
+                    44808,
+                    51803
+                  ]
+                }
+              }
+            }
+          },
+          "braking": {
+            "delta_s": 0.240001,
+            "start_pct": 0.4319363,
+            "end_pct": 0.4447523,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 38,
+                "total_count": 38,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4319363,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    51804,
+                    58738
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 38,
+                "total_count": 38,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4319363,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    44808,
+                    51803
+                  ]
+                }
+              }
+            }
+          },
+          "rotation": {
+            "delta_s": 0.0,
+            "start_pct": 0.4447523,
+            "end_pct": 0.4447523,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4447523,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    51804,
+                    58738
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4447523,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    44808,
+                    51803
+                  ]
+                }
+              }
+            }
+          },
+          "drive": {
+            "delta_s": 0.0,
+            "start_pct": 0.4447523,
+            "end_pct": 0.4447523,
+            "observation_contract_version": "units-validity-support-segment-v1",
+            "support": {
+              "target": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4447523,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    51804,
+                    58738
+                  ]
+                }
+              },
+              "reference": {
+                "observation_contract_version": "units-validity-support-segment-v1",
+                "status": "AVAILABLE",
+                "required_channels": [
+                  "SessionTime"
+                ],
+                "source_units": {
+                  "SessionTime": "s"
+                },
+                "source_stage": "DISTANCE_GRID_FROM_SOURCE_TIME",
+                "sample_count": 2,
+                "total_count": 2,
+                "coverage": 1.0,
+                "reason": null,
+                "window": {
+                  "distance_pct": [
+                    0.4447523,
+                    0.4447523
+                  ],
+                  "sample_range": [
+                    44808,
+                    51803
+                  ]
+                }
+              }
+            }
+          },
+          "straight_after": null
+        }
+      }
+    }
+  ],
+  "legacy": [
+    {
+      "source_id": "IRACING_IBT_a7090a5effba",
+      "provenance": {
+        "source_sha256": "632c937c40597dd89c1549ded8917609d75201898e72c9618df50873b0a98caf",
+        "record_pointer": "/analyses/0/corners/0",
+        "evidence_level": "RECORDED_OLD_CACHED_VALUE_PROJECTION_LEGACY_UNVERIFIED"
+      },
+      "corner": {
+        "delta_s": null,
+        "measurement_usable": true,
+        "issue_type": "NO_REFERENCE"
+      }
+    },
+    {
+      "source_id": "IRACING_IBT_6cb6b9b464ad",
+      "provenance": {
+        "source_sha256": "632c937c40597dd89c1549ded8917609d75201898e72c9618df50873b0a98caf",
+        "record_pointer": "/analyses/1/corners/0",
+        "evidence_level": "RECORDED_OLD_CACHED_VALUE_PROJECTION_LEGACY_UNVERIFIED"
+      },
+      "corner": {
+        "delta_s": null,
+        "measurement_usable": true,
+        "issue_type": "NO_REFERENCE"
+      }
+    },
+    {
+      "source_id": "LMU_DUCKDB_bc46cbd2cf6c",
+      "provenance": {
+        "source_sha256": "632c937c40597dd89c1549ded8917609d75201898e72c9618df50873b0a98caf",
+        "record_pointer": "/analyses/2/corners/0",
+        "evidence_level": "RECORDED_OLD_CACHED_VALUE_PROJECTION_LEGACY_UNVERIFIED"
+      },
+      "corner": {
+        "delta_s": 0.24,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "phases": {
+          "approach": {
+            "delta_s": 0.010799,
+            "start_pct": 0.4230125031317094,
+            "end_pct": 0.4319363
+          },
+          "braking": {
+            "delta_s": 0.240001,
+            "start_pct": 0.4319363,
+            "end_pct": 0.4447523
+          },
+          "rotation": {
+            "delta_s": 0.0,
+            "start_pct": 0.4447523,
+            "end_pct": 0.4447523
+          },
+          "drive": {
+            "delta_s": 0.0,
+            "start_pct": 0.4447523,
+            "end_pct": 0.4447523
+          },
+          "straight_after": null
+        }
+      }
+    },
+    {
+      "source_id": "LMU_DUCKDB_044c18644d7c",
+      "provenance": {
+        "source_sha256": "632c937c40597dd89c1549ded8917609d75201898e72c9618df50873b0a98caf",
+        "record_pointer": "/analyses/3/corners/0",
+        "evidence_level": "RECORDED_OLD_CACHED_VALUE_PROJECTION_LEGACY_UNVERIFIED"
+      },
+      "corner": {
+        "delta_s": 0.162,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "phases": {
+          "approach": {
+            "delta_s": -1e-06,
+            "start_pct": 0.34445928689489463,
+            "end_pct": 0.3445291
+          },
+          "braking": {
+            "delta_s": 0.162356,
+            "start_pct": 0.3445291,
+            "end_pct": 0.365651
+          },
+          "rotation": {
+            "delta_s": 0.0,
+            "start_pct": 0.365651,
+            "end_pct": 0.365651
+          },
+          "drive": {
+            "delta_s": 0.0,
+            "start_pct": 0.365651,
+            "end_pct": 0.365651
+          },
+          "straight_after": null
+        }
+      }
+    },
+    {
+      "source_id": "IRACING_IBT_a1b515e2bc62",
+      "provenance": {
+        "source_sha256": "632c937c40597dd89c1549ded8917609d75201898e72c9618df50873b0a98caf",
+        "record_pointer": "/analyses/4/corners/0",
+        "evidence_level": "RECORDED_OLD_CACHED_VALUE_PROJECTION_LEGACY_UNVERIFIED"
+      },
+      "corner": {
+        "delta_s": 0.11,
+        "measurement_usable": true,
+        "issue_type": "DRIVER_VARIANCE",
+        "phases": {
+          "approach": null,
+          "braking": {
+            "delta_s": 0.0,
+            "start_pct": 0.7998129,
+            "end_pct": 0.7998129
+          },
+          "rotation": {
+            "delta_s": 0.085825,
+            "start_pct": 0.7998129,
+            "end_pct": 0.8095255494117737
+          },
+          "drive": {
+            "delta_s": 0.024023,
+            "start_pct": 0.8095255494117737,
+            "end_pct": 0.815092
+          },
+          "straight_after": {
+            "delta_s": 0.001147,
+            "start_pct": 0.815092,
+            "end_pct": 0.8154038
+          }
+        }
+      }
+    }
+  ],
+  "synthetic_channel_removal": {
+    "classification": "SYNTHETIC_CHANNEL_REMOVAL_FROM_PINNED_RECORDED_CONTEXT",
+    "historical_claim": false,
+    "provenance": {
+      "source_sha256": "ed8d9f9730ebe674bfaf9058879233cfb12f31a2ebdaa60f5e569ccbe37fc417",
+      "record_pointer": "/fingerprint/aggregate"
+    },
+    "aggregate": {
+      "observation_contract_version": "units-validity-support-segment-v1",
+      "brake_events_median": null,
+      "steering_work_deg_median": null,
+      "surface_temp_delta_c_median": 7.33,
+      "pressure_delta_kpa_median": 7.12,
+      "support": {
+        "brake_events_median": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "status": "UNAVAILABLE",
+          "required_channels": [
+            "brake_events"
+          ],
+          "source_units": {},
+          "source_stage": "SUPPORTED_RUN_AGGREGATE",
+          "sample_count": 0,
+          "total_count": 1,
+          "coverage": 0.0,
+          "reason": "INSUFFICIENT_OBSERVED_SUPPORT",
+          "window": {
+            "segments": [
+              [
+                8696,
+                16376
+              ]
+            ]
+          }
+        },
+        "steering_work_deg_median": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "status": "UNAVAILABLE",
+          "required_channels": [
+            "steering_work_deg"
+          ],
+          "source_units": {},
+          "source_stage": "SUPPORTED_RUN_AGGREGATE",
+          "sample_count": 0,
+          "total_count": 1,
+          "coverage": 0.0,
+          "reason": "INSUFFICIENT_OBSERVED_SUPPORT",
+          "window": {
+            "segments": [
+              [
+                8696,
+                16376
+              ]
+            ]
+          }
+        },
+        "surface_temp_delta_c_median": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "status": "AVAILABLE",
+          "required_channels": [
+            "surface_temp_delta_c"
+          ],
+          "source_units": {},
+          "source_stage": "SUPPORTED_RUN_AGGREGATE",
+          "sample_count": 1,
+          "total_count": 1,
+          "coverage": 1.0,
+          "reason": null,
+          "window": {
+            "segments": [
+              [
+                8696,
+                16376
+              ]
+            ]
+          }
+        },
+        "pressure_delta_kpa_median": {
+          "observation_contract_version": "units-validity-support-segment-v1",
+          "status": "AVAILABLE",
+          "required_channels": [
+            "pressure_delta_kpa"
+          ],
+          "source_units": {},
+          "source_stage": "SUPPORTED_RUN_AGGREGATE",
+          "sample_count": 1,
+          "total_count": 1,
+          "coverage": 1.0,
+          "reason": null,
+          "window": {
+            "segments": [
+              [
+                8696,
+                16376
+              ]
+            ]
+          }
+        }
+      }
+    }
+  }
+}

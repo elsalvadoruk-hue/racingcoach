@@ -21,6 +21,25 @@ class DeliveryRegressionTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000.
         self.live = LiveTelemetry(clock=lambda: self.now)
+        self.live.brief_audio_ready = lambda role, parts: True  # synthetic ready catalog
+        # Complete synthetic WAV bytes supply duration/hash, not a ready boolean.
+        import base64
+        import hashlib
+        from test_speech_duration import pcm
+        clip = pcm(1.)
+        raw = base64.b64decode(clip.split(',', 1)[-1])
+        seconds = voice_coach._prepared_clip_seconds(clip)
+        generation = 'log002-prepared-fixture-v1'
+        self.live.radio.brief_audio_generation = lambda role: generation
+        self.live.radio.brief_audio_revision = lambda: 1
+        def prepared_state(role, parts):
+            ready = self.live.brief_audio_ready(role, parts)
+            return dict(pending=False, timing=(dict(version=1, basis='selected_audio_bytes',
+                duration_s=seconds * len(parts), part_seconds=[seconds] * len(parts),
+                part_sha256=[hashlib.sha256(raw).hexdigest()] * len(parts),
+                selection_generation=generation) if ready else None))
+        self.live.radio.brief_audio_state = prepared_state
+        self.live.radio.brief_audio_timing = lambda role, parts: prepared_state(role, parts)['timing']
         self.live.run_id = 'log002-run'
         self.live.identity = {'game': 'lmu'}
         self.radio = self.live.radio
@@ -145,7 +164,11 @@ class DeliveryRegressionTests(unittest.TestCase):
         self.feedback(event, 'cancelled')
         self.assertNotIn('delta_lap', self.live._briefed)
         self.assertNotIn('delta', self.live._briefed)
-        self.assertIn('at', self.live._briefed)  # attempt pacing still prevents repeated retries
+        self.assertNotIn('at', self.live._briefed)  # only delivery consumes the 40-second interval
+        serial = self.radio.serial
+        self.radio.pending.clear()
+        self.live._brief_straight(self.current, self.now + .1)
+        self.assertEqual(self.radio.serial, serial)  # attempts still have a separate bounded interval
 
     def test_only_complete_straight_delivery_commits_topic_after_ack(self):
         event = self.brief()
