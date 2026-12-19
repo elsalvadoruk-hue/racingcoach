@@ -48,6 +48,28 @@ def feed(value, samples):
 
 
 class LivePassTests(unittest.TestCase):
+    def test_worker_uses_detached_setup_without_reparsing_and_respects_explicit_yaml(self):
+        from slip_vehicle_geometry import geometry
+        value = producer()
+        jobs, _, _ = feed(value, [sample(i) for i in range(401)])
+        def shape(job):
+            return analyze_live_pass(job)['observations'][0]['summary']['provenance']['geometry']
+
+        altered = deepcopy(SETUP)
+        altered['Chassis']['LF']['CornerWeight'] = '310 kg'
+        for setup in (SETUP, altered, {}, {'Chassis': {'LF': {'CornerWeight': 'bad'}}}):
+            text = json.dumps({'CarSetup': setup})
+            expected = geometry(IDENTITY['car_path'], text)
+            with patch('slip_vehicle_geometry.yaml.load', side_effect=AssertionError('redundant setup parse')):
+                for job in jobs:
+                    result = shape(replace(job, setup=setup))
+                    self.assertEqual(result, expected)
+                    result['reason_codes'].clear()
+        # An explicitly supplied SDK dump still takes precedence over detached data.
+        duplicate = 'CarSetup:\n  LF: {}\n  LF: {}\n'
+        self.assertEqual(shape(replace(jobs[-1], session_text=duplicate)),
+                         geometry(IDENTITY['car_path'], duplicate))
+
     def test_once_per_exit_and_result_boundary_and_no_tick_analysis(self):
         value=producer()
         with patch('slip_live_passes.corner_summary',side_effect=AssertionError('analysis on ingest')):

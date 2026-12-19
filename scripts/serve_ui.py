@@ -18,12 +18,20 @@ class ScreenHandler(SimpleHTTPRequestHandler):
         target = Path(self.translate_path(self.path))
         if not target.exists() and not target.suffix:
             self.path = "/index.html"
+            target = Path(self.directory) / "index.html"
+        # Worktrees and restored builds share the same origin. A newer cached
+        # document can otherwise get a 304 even after its bundles disappeared.
+        self.entry_page = target in (Path(self.directory), Path(self.directory) / "index.html")
+        if self.entry_page:
+            for header in ("If-Modified-Since", "If-None-Match"):
+                if header in self.headers:
+                    del self.headers[header]
         return super().send_head()
 
     def end_headers(self):
         # Hashed assets may be cached; the entry page must always be re-read.
-        if self.path in ("/", "/index.html"):
-            self.send_header("Cache-Control", "no-cache")
+        if getattr(self, "entry_page", False):
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def log_message(self, format, *args):

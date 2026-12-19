@@ -67,6 +67,11 @@ class ControlRecommendations:
     def occupied(self, owner=None):
         return bool(self.active or self.pending or any(owner is None or v.get('owner')!=owner for v in self.external.values()))
 
+    def blocks_action(self, owner=None):
+        """A factual observation may yield to a supported trial without consuming it."""
+        return bool((self.active and self.active.get('action') != 'observe') or self.pending
+                    or any(owner is None or v.get('owner')!=owner for v in self.external.values()))
+
     def reserve_external(self, identifier, control, corner=None, expires_at=None, owner=None):
         if identifier not in self.external and identifier not in self.external_done and len(self.external)<16:
             self.external[identifier]=dict(control=control,corner=corner,owner=owner,expires_at=expires_at,started=False)
@@ -94,7 +99,9 @@ class ControlRecommendations:
 
     def reconcile(self, radio, now):
         """One reservation contract for existing specialized control producers."""
-        keys={'control_bias_corner':'brake_bias','control_tc_wheelspin':'tc','control_tc_exit':'tc','control_abs_wet_map':'abs'}
+        keys={'control_bias_corner':'brake_bias','control_tc_wheelspin':'tc','control_tc_exit':'tc',
+              'control_abs_wet_map':'abs','control_abs_more':'abs','control_bias_forward':'brake_bias',
+              'control_tc_more':'tc'}
         pending=set()
         for event in radio.pending:
             if event.get('group')!='control_advice' or event.get('control_recommendation'):
@@ -169,7 +176,17 @@ class ControlRecommendations:
 
     def delivery(self,event_id,status,now):
         tracked=self._receipt(event_id)
-        if self.radio is not None and (not tracked or tracked['terminal']):return
+        if self.radio is not None and not tracked:return
+        if tracked and tracked['terminal']:
+            # A late positive from a retired control attempt may invalidate its
+            # sibling, but cannot revive the card or spend the cooldown twice.
+            attempt = self.radio._deliveries.get(event_id, {}).get('control_attempt')
+            external = tracked['external']
+            if (external and not tracked['started'] and attempt and attempt.started_id == event_id
+                    and status in ('started','completed')):
+                self.sent[external['control']] = now
+                tracked['started'] = True
+            return
         if status not in ('started','completed','failed','expired','cancelled','muted','interrupted'):return
         first_start=not tracked or not tracked['started']
         if tracked:
@@ -216,6 +233,12 @@ class ControlRecommendations:
         # Only distinct telemetry samples can confirm the change. Unknown is not success.
         stamp=finite(sample.get('session_time'))
         if stamp is None or stamp==self.last_sample:return
+        if ((self.last_sample is not None and stamp < self.last_sample)
+                or sample.get('input_fresh') is False or sample.get('input_after_gap')
+                or sample.get('input_held') or sample.get('input_stale') or sample.get('input_rewound')
+                or sample.get('input_retransmitted')):
+            self.applied_samples = 0
+            return
         self.last_sample=stamp
         if not field.endswith('_raw'):a['current']=current
         target=finite(a.get('target'))

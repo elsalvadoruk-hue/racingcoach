@@ -182,6 +182,7 @@ class RaceRadio:
         self.pit_box_enabled = False
         self.qualifying = False
         self.serial = 0
+        self.control_revision = 0
         self.variant_counts = {}
         self.control_trials = ControlTrialDiagnostics()
         self.spoken_counts = {}
@@ -190,6 +191,7 @@ class RaceRadio:
         self.reset()
 
     def reset(self, *, keep_run=False, keep_flags=False):
+        self.control_revision += 1
         retained = ({key: getattr(self, key) for key in
                      ('run_id', 'source_game', 'briefed', 'briefing_delivered', 'position_said', '_position_delivery_serial', '_deliveries',
                       'result_called', 'result', 'finish_issued', 'class_notices',
@@ -276,6 +278,8 @@ class RaceRadio:
         if 'spotter.overlap' in changed:
             changed.update(('spotter.clear', 'spotter.repeat'))
         self.alerts, self.wall_alerts = new
+        if changed.intersection(('pitwall.tc', 'pitwall.abs', 'pitwall.bbal')):
+            self.control_revision += 1
         # Remove the whole old composition, including in-flight render sources. Re-enabling cannot revive it.
         self.pending = deque((e for e in self.pending if not changed.intersection(e.get('alert_categories') or [category(e['key'])])), maxlen=48)
 
@@ -1449,6 +1453,10 @@ class RaceRadio:
                             for car in self.traffic.view(now)['nearby']))
 
     def valid(self, event, now):
+        if event.get('control_attempt'):
+            attempt = self._deliveries.get(event['id'], {}).get('control_attempt')
+            if attempt is None or not attempt.valid(self, self.latest, event, now):
+                return False
         if self.lap_safety_revoked and event.get('lap_delivery_key'):
             return False
         if event.get('key') == 'yellow' and not self._local_yellow_allowed():
@@ -1641,6 +1649,7 @@ class RaceRadio:
                 **({'lap_workload_in_s': s['lap_workload_in_s']} if 'lap_workload_in_s' in s else {}),
                 'source_age_s': now - self.last_sample if self.last_sample is not None else None,
                 **({'corner_in_s': self.latest['corner_in_s']} if 'corner_in_s' in self.latest else {}),
+                **({'control_workload_in_s': s['control_workload_in_s']} if 'control_workload_in_s' in s else {}),
                 **({'brief_workload_in_s': self.latest['brief_workload_in_s']} if 'brief_workload_in_s' in self.latest else {}),
                 'session_time': self.latest.get('session_time'), 'lap_number': self.latest.get('lap_number'), 'distance_pct': self.latest.get('distance_pct'),
                 'connected': self.last_sample is not None and 0 <= now - self.last_sample < .5,

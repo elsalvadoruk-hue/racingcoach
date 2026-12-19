@@ -43,7 +43,7 @@ def rule_available(metadata, control):
     if metadata.get('car_rule_set_known') is not True or not isinstance(rule, str):
         return False
     rule = rule.strip().upper()
-    if rule not in ('', 'NONE', 'DEFAULT', 'IMSA', 'NOTC', 'NOABS', 'NOABSTC'):
+    if rule not in ('', 'NONE', 'DEFAULT', 'IMSA', 'NEC', 'DTM', 'NOTC', 'NOABS', 'NOABSTC'):
         return False
     if control == 'tc':
         return rule not in ('NOTC', 'NOABSTC')

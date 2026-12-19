@@ -48,10 +48,11 @@ def practical_source_allowed(row):
             and all(row['checks'].get(key) is False for key in CHECKS))
 
 
-def _clean(raw, *, exit_only=False):
+def _clean(raw, *, exit_only=False, retain_incomplete=False):
     if (not isinstance(raw, dict) or raw.get('sample') is True
             or raw.get('replay_only') is True):
         return None
+    exit_observation = raw.get('observation_kind') == 'exit' or raw.get('outcome_ready') is False
     if exit_only:
         if (raw.get('observation_kind') != 'exit' or raw.get('outcome_ready') is not False
                 or raw.get('lap_valid_so_far') is not True
@@ -59,7 +60,7 @@ def _clean(raw, *, exit_only=False):
                 or any(raw['metrics'].get(key) is not None for key in
                        ('time_s', 'time_error_s', 'end_speed', 'corrections', 'relifts', 'settling_s'))):
             return None
-    elif raw.get('observation_kind') == 'exit' or raw.get('outcome_ready') is False:
+    elif exit_observation and not retain_incomplete:
         return None
     try:
         row = clean_pass(raw)
@@ -67,6 +68,17 @@ def _clean(raw, *, exit_only=False):
         return None
     if row is None or not practical_source_allowed(row):
         return None
+    if retain_incomplete and not exit_only:
+        # Coaching needs the newest incomplete traversal to block reuse of an
+        # older cue. Keep only a validated, detached invalidation marker.
+        checked = row.get('practical', {})
+        if checked.get('window_complete') is False or checked.get('phase_complete') is False:
+            if raw.get('sample') or raw.get('replay_only'):
+                return None
+            row['validity'] = 'INVALID'
+            return row
+        if exit_observation:
+            return None
     meta = raw.get('practical')
     if (not isinstance(meta, dict) or type(meta.get('schema_version')) is not int
             or meta['schema_version'] != 1
@@ -188,7 +200,15 @@ def _build(row, previous_rows, *, epoch, exit_at, run_id, kind,
         return _unavailable('HISTORY_LIMIT_OR_FORMAT')
     group = _group(current)
     unique, conflicts = {}, set()
+    corner, phase, window = current['corner'], current['phase'], current['window']
     for raw in previous_rows:
+        # These identities are required verbatim by clean_pass and _group.
+        # Skip only impossible matches, still fully validating every candidate.
+        if (not isinstance(raw, dict) or not isinstance(raw.get('corner'), str)
+                or raw['corner'] != corner or not isinstance(raw.get('phase'), str)
+                or raw['phase'] != phase or not isinstance(raw.get('window'), str)
+                or raw['window'] != window):
+            continue
         candidate = _clean(raw)
         if candidate is None or _group(candidate) != group:
             continue

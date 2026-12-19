@@ -218,6 +218,8 @@ class FormationRadioTests(unittest.TestCase):
                     live.radio.ack(event['id'], now[0])
         self.assertGreaterEqual(len(heard), 1)
         first = heard[0]
+        self.assertIs(first.get('formation_opening'), True)
+        self.assertFalse(any(e.get('formation_opening') for e in heard[1:]))
         self.assertEqual(first['engineer'], 'race')
         self.assertIn('45분', first['speech_text'])
         self.assertIn('클래스 7위', first['speech_text'])
@@ -234,6 +236,7 @@ class FormationRadioTests(unittest.TestCase):
         live.ingest(identity, {**sample(.2), **base, 'session_time': now[0]})
         waiting = [e for e in live.radio.pending if e['key'] == 'formation_brief']
         self.assertTrue(waiting)
+        self.assertFalse(any(e.get('formation_opening') for e in waiting))
         now[0] += .3
         live.ingest(identity, {**sample(.21, state=4), **base, 'session_time': now[0]})
         self.assertFalse(any(live.radio.valid(e, now[0]) for e in waiting))

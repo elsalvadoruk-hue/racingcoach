@@ -281,10 +281,13 @@ class RacePlan:
         saving_to_flag = saving_percent is not None
         if urgent_fuel and saving_to_flag and (ready := getattr(live, 'finish_save_audio_ready', None)):
             saving_to_flag = ready(saving_percent)
+        # Defer just the fuel-dependent choices while the pack is busy. A
+        # confirmed missing clip (False) still allows urgent stop advice.
+        fuel_pending = saving_to_flag is None
         if saving_to_flag:
             urgent_fuel = False
         urgent_energy = live.game=='lmu' and ve is not None and ve<1
-        if target_active and pit.get('active'):
+        if target_active and pit.get('active') and not fuel_pending:
             joint = [(f,e) for wet,f,e in self.joint_laps if wet==s.get('track_wetness')]
             result.update(pit_target(pit,distance,live.energy.history,self.curves,joint))
             if (urgent_fuel or urgent_energy) and result.get('target_call') in ('plan_fuel_save','energy_save_plan','plan_both_save'):
@@ -293,7 +296,7 @@ class RacePlan:
         override = result.get('target_call')
         if override:
             choices.append((override,target,f'예정 {target}랩 피트'))
-        plan = fuel_plan(pit,self.curves,max(1,floor or 0) if target_active else floor) if pit.get('active') and not override else {}
+        plan = fuel_plan(pit,self.curves,max(1,floor or 0) if target_active else floor) if pit.get('active') and not override and not fuel_pending else {}
         if (urgent_fuel or urgent_energy) and plan.get('cue') == 'save_stop':
             plan = {}
         if saving_to_flag and plan.get('cue') in ('normal_pace', 'save_fill'):
@@ -318,7 +321,7 @@ class RacePlan:
                 choices.insert(0,(opt['cue'],(lap,opt['zone']),opt['label']))
         planned_now = target_active and target==lap
         automatic = not target_active and not saving_to_flag and pit.get('stops_needed') and reach is not None and reach<=2.3
-        if (not override and (planned_now or automatic) and reach is not None
+        if (not fuel_pending and not override and (planned_now or automatic) and reach is not None
                 and reach>=1+(location-p)%1+.15 and (live.game!='lmu' or ve is not None and ve>=1+(location-p)%1+.15)
                 and (planned_now or plan.get('cue')!='save_stop') and (num(pit.get('remaining_laps')) or 0)>1+(location-p)%1):
             decision=self.traffic.rejoin(pit,s,self.corners.zones)

@@ -179,6 +179,34 @@ class CornerDefinitionStore:
         self._items = None
         self._tracks = {}
         self._lock = threading.RLock()
+        self._live = ({}, {})
+
+    def prepare_live(self):
+        """Warm the read-only view before starting the SDK reader."""
+        with self._lock:
+            self._load()
+
+    def _publish_live(self):
+        # Writers replace entire layouts. Publish both indexes together only
+        # after loading or a successful save, never while replacing the file.
+        index = {}
+        for key, definitions in self._items.items():
+            try:
+                identity = json.loads(key)
+                if isinstance(identity, list) and len(identity) >= 7:
+                    index[str(identity[0]), str(identity[3]), str(identity[6] or '')] = definitions
+            except (TypeError, ValueError):
+                continue
+        self._live = index, self._tracks.copy()
+
+    def live_segments(self, car_id, track_id, track_config):
+        """No file access or writer lock while telemetry owns the live lock."""
+        index, tracks = self._live
+        if not car_id or not track_id:
+            return None, {}
+        definitions = index.get((str(car_id), str(track_id), str(track_config or '')))
+        saved = tracks.get(self._track_key(track_id, track_config))
+        return definitions, self._names_for(definitions or [], saved)
 
     def find(self, car_id, track_id, track_config):
         """Definitions for the car on track now; the live SDK has no file-style identity."""
@@ -203,6 +231,7 @@ class CornerDefinitionStore:
                 self._tracks = dict(data.get("tracks") or {}) if data.get("version") == self.VERSION else {}
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 self._items, self._tracks = {}, {}
+            self._publish_live()
         return self._items
 
     def _save(self):
@@ -210,6 +239,7 @@ class CornerDefinitionStore:
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps({"version": self.VERSION, "items": self._items, "tracks": self._tracks}, ensure_ascii=False), encoding="utf-8")
         temporary.replace(self.path)
+        self._publish_live()
 
     # Confirmed turn numbers and names belong to the layout, not to one car: they are
     # kept as positions on the lap and laid over whatever segments a car produced.
@@ -227,12 +257,21 @@ class CornerDefinitionStore:
             raise ValueError("트랙 ID가 없어 코너 번호를 저장할 수 없습니다.")
         with self._lock:
             self._load()
+            previous = self._tracks
+            self._tracks = previous.copy()
             self._tracks[self._track_key(track_id, track_config)] = {"confirmed": True, "points": points}
-            self._save()
+            try:
+                self._save()
+            except Exception:
+                self._tracks = previous
+                raise
 
     def names_for(self, definitions, track_id, track_config):
         """{segment id: {number, name, spoken}} from the confirmed positions, or {} when nothing is confirmed."""
-        saved = self.track_names(track_id, track_config)
+        return self._names_for(definitions, self.track_names(track_id, track_config))
+
+    @staticmethod
+    def _names_for(definitions, saved):
         if not saved or not saved.get("confirmed"):
             return {}
         names = {}
@@ -252,8 +291,13 @@ class CornerDefinitionStore:
             items = self._load()
             if self._key(identity) in items:
                 return
-            items[self._key(identity)] = definitions
-            self._save()
+            key = self._key(identity)
+            items[key] = definitions
+            try:
+                self._save()
+            except Exception:
+                del items[key]
+                raise
 
 
 def _native_clean_interval_support(metadata):

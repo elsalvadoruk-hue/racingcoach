@@ -110,6 +110,16 @@ class TrafficLog:
             run.failed = run.failure_logged = True
             self._queue = deque((r, row) for r, row in self._queue if r is not run)
 
+    def snapshot_due(self, run_id, session_time):
+        """Skip SDK array copies for frames the rate limiter will discard."""
+        if self.folder is None or self._closed:
+            return False
+        # The first snapshot owns the run header, even if time is missing.
+        if run_id != self.run_id:
+            return True
+        return (not self.failed and finite(session_time)
+                and (self.last_time is None or session_time - self.last_time >= self.RATE_S - 1e-8))
+
     def record(self, snapshot, run_id, session_time):
         if self.folder is None or self._closed:
             return
@@ -123,15 +133,13 @@ class TrafficLog:
             self.flush()
             self.run_id, self.last_time, self.flushed_at = run_id, None, None
             self._run = _Run(run_id, self._header(snapshot)) if snapshot else None
-        if self.failed or not snapshot or not finite(session_time):
+        if not snapshot or not self.snapshot_due(run_id, session_time):
             return
         sample = snapshot['sample']
         oval = self._run.header.get('spotter_profile') == 'ASPHALT_OVAL' if self._run else False
         kind = str(snapshot.get('session_type') or '').strip().lower()
         if ((kind != 'race' and not (oval and kind == 'practice'))
                 or not sample.get('on_track') or sample.get('is_replay')):
-            return
-        if self.last_time is not None and session_time - self.last_time < self.RATE_S - 1e-8:
             return
         length, own_pct = snapshot.get('track_length_m'), sample.get('distance_pct')
         if not finite(length) or length <= 0 or not finite(own_pct) or not 0 <= own_pct <= 1:

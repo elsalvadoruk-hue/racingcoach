@@ -63,11 +63,13 @@ def frame(et=100., *, phase=5, session=10, speed=50., others=(), flag=0, yellow=
 class Source:
     def __init__(self, frames):
         self.frames = list(frames)
+        self.read_diagnostics = None
 
     def open(self):
         return {}
 
     def read(self, timeout_ms=0):
+        self.read_diagnostics = {'total_ms': 1., 'header_ms': .1, 'decode_ms': .2}
         return self.frames.pop(0) if self.frames else None
 
     def close(self):
@@ -90,6 +92,19 @@ def read_all(sdk, now, count, step=1 / 30):
 
 
 class TranslationTests(unittest.TestCase):
+    def test_broken_optional_timing_cannot_drop_a_frame_or_reuse_old_stages(self):
+        from unittest.mock import PropertyMock, patch
+        sdk, now = adapter([frame(), frame(et=101., speed=64.)])
+        read_all(sdk, now, 1)
+        self.assertIn('decode_ms', sdk.read_diagnostics)
+        with patch.object(Source, 'read_diagnostics', new_callable=PropertyMock, create=True) as timing:
+            timing.side_effect = [None, RuntimeError('diagnostics unavailable')]
+            sdk.freeze_var_buffer_latest()
+        self.assertEqual(sdk['Speed'], 64.)
+        self.assertEqual(set(sdk.read_diagnostics), {'source_total_ms', 'adapter_ms', 'total_ms'})
+        sdk.shutdown()
+        self.assertIsNone(sdk.read_diagnostics)
+
     def test_driving_inputs_and_session_info_use_iracing_names(self):
         sdk = read_all(*adapter([frame()]), 1)
         self.assertTrue(sdk.is_connected)
@@ -109,6 +124,8 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(sdk['DriverInfo']['DriverCarFuelMaxLtr'], 120.)
         self.assertEqual(sdk['SessionInfo']['Sessions'][0]['SessionType'], 'Race')
         self.assertNotIn('PitSvFuel', sdk.var_headers_names)  # unpublished channels stay unknown
+        self.assertGreaterEqual(sdk.read_diagnostics['source_total_ms'], 0.)
+        self.assertIn('adapter_ms', sdk.read_diagnostics)
 
     def test_flags_follow_lmu_phase_and_flag_fields(self):
         cases = [(dict(flag=6), 0x20), (dict(sectors=(1, 0, 0)), 0x8), (dict(phase=6), 0x4000),

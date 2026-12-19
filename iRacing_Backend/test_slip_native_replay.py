@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 from slip_history import digest
 from overlay_studio import normalize
-from overlay_slip import draw_slip
-from overlay_slip_replay import NativeSlipReplay, render_replay_frames
+from scripts.overlay_slip import draw_slip
+from scripts.overlay_slip_replay import NativeSlipReplay, render_replay_frames
 from scripts.overlay_preview import PreviewHud, sample_packet, canvas_svg, render
 
 

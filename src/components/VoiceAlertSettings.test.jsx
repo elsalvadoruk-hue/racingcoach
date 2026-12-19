@@ -37,3 +37,19 @@ test('attached categories take precedence over the containing event key', () => 
   expect(voiceEventAllowed({ key: 'lap_time', alert_categories: ['spotter.position'] }, { lap_time: false, position: true })).toBe(true);
   expect(voiceEventAllowed({ key: 'lap_time', alert_categories: ['spotter.lap_time', 'spotter.position'] }, { position: false })).toBe(false);
 });
+
+test('LMU explains the screen observations without changing the three saved alert choices', () => {
+  const options = { scope: 'pitwall', alerts: { tc: false, abs: true, bbal: true }, onChange: jest.fn() };
+  const { rerender } = render(<VoiceAlertSettings {...options} game="lmu" />);
+  fireEvent.click(screen.getByText('차량 설정 추천', { selector: 'summary span' }));
+  expect(screen.getAllByText(/LMU에서는 화면으로만/)).toHaveLength(3);
+  expect(screen.getByLabelText('TC 관측')).not.toBeChecked();
+  expect(screen.getByLabelText('ABS 관측')).toBeChecked();
+  expect(screen.getByLabelText('제동 안정성 관측')).toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: 'TC 관측 예시' }));
+  expect(screen.getByText(/가속 중 TC 작동 신호/)).toBeVisible();
+  rerender(<VoiceAlertSettings {...options} game="iracing" />);
+  expect(screen.getByLabelText('TC 조절')).not.toBeChecked();
+  expect(screen.queryByText(/LMU에서는 화면으로만/)).not.toBeInTheDocument();
+  expect(options.onChange).not.toHaveBeenCalled();
+});

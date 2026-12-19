@@ -12,14 +12,18 @@ from race_braking import BIAS_STEP, DRY_ABS as ABS_MAPS, WetAbsReminder, WET_CHE
 from race_engineer import read_race
 from race_wheelspin import MAPS, RaceWheelspin, SYMPTOM, trial
 from session_health import ControlTrialDiagnostics
+from race_radio import RaceRadio
 from temerario_controls import (BB_POSITIONS, CAR, DRY_ABS, PRACTICE_SESSIONS,
                                 bb_neighbor, rule_available, session_allowed, tc_positions)
 
 
-class Radio:
+class Radio(RaceRadio):
     def __init__(self, session='Race', *, known=True, rule='IMSA', wet=(1,)):
+        super().__init__()
+        from test_race_wheelspin import measured_clips
+        measured_clips(self)
         self.run_id, self.result = 'offline-run', None
-        self.metadata = dict(session_type=session, car_rule_set=rule, car_rule_set_known=known,
+        self.metadata = dict(session_type=session, car_rule_set=rule, car_rule_set_known=known, track_length_m=4300.,
                              wet_compounds=list(wet))
         self.pending = []
         self.control_trials = ControlTrialDiagnostics()
@@ -38,7 +42,9 @@ class Radio:
         return True
 
     def emit(self, key, now, text, **fields):
-        event = dict(id=str(len(self.pending)+1),key=key,text=text,**fields)
+        self.serial += 1
+        event = dict(id=str(self.serial), serial=self.serial, run_id=self.run_id, expires_at=now+fields['ttl'],
+                     key=key, text=text, **fields)
         self.pending.append(event)
         return event
 
@@ -134,7 +140,8 @@ class TemerarioWheelspinTests(unittest.TestCase):
                    steering_rad=.25 if power else 0.,LF_wheel_speed=40.,RF_wheel_speed=40.,
                    LR_wheel_speed=44. if power else 40.,RR_wheel_speed=44. if power else 40.,
                    tire_compound=compound,track_wetness=wetness,track_temp_c=23.,setup_fixed=False,
-                   tc_setting=observed if lap==1 and index<16 else current,incidents=0,workload_in_s=30.)
+                   fuel_l=35.-lap,abs_setting=3,brake_bias=59.,tc_setting=observed if lap==1 and index<16 else current,
+                   incidents=0,workload_in_s=30.)
             if lap==1 and index<16 and observed_tire is not None:
                 s['tire_compound']=observed_tire
             if change:
@@ -188,36 +195,58 @@ class TemerarioWheelspinTests(unittest.TestCase):
         for elapsed,expected in ((.299,False),(.300,True)):
             monitor=RaceWheelspin()
             monitor.gear,monitor.gear_since=3,-1.
-            s=dict(speed_mps=40.,session_time=0.,distance_pct=.26,track_temp_c=23.,throttle=.9,brake=0.,
+            s=dict(speed_mps=40.,gear=3,session_time=0.,distance_pct=.26,track_temp_c=23.,throttle=.9,brake=0.,
                    LF_wheel_speed=40.,RF_wheel_speed=40.,LR_wheel_speed=44.,RR_wheel_speed=44.)
             monitor._sample_pass(active,s,True,(),False)
+            for t in (.1,.2):
+                s['session_time']=t
+                monitor._sample_pass(active,s,True,(),False)
             s['session_time']=elapsed
             monitor._sample_pass(active,s,True,(),False)
             self.assertEqual(monitor.current['spin'],expected)
 
-    def test_practice_requires_explicit_mode_and_only_reports_symptoms(self):
+    def test_practice_requires_explicit_mode_and_confirmed_tire_family(self):
         for session in PRACTICE_SESSIONS:
             _,_,_,event=self.drive(session=session)
             self.assertIsNone(event)
             _,_,_,event=self.drive(session=session,practice=True)
-            self.assertEqual(event['text'],'1번 코너. '+SYMPTOM)
+            self.assertEqual(event['text'],'1번 코너. '+trial(3))
         for session in ('Race','Qualify','unknown',''):
             _,_,_,event=self.drive(session=session,practice=True)
             self.assertIsNone(event)
         _,_,_,event=self.drive(session='Practice',practice=True,known=False)
         self.assertEqual(event['text'],'1번 코너. '+SYMPTOM)
 
-    def test_practice_needs_three_spin_passes_and_refuses_numeric_delivery(self):
+    def test_practice_three_spin_passes_without_loss_only_report_symptoms(self):
         def quiet_second_lap(s, lap, index):
+            s['long_accel_mps2']=5.
             if lap == 2:
                 s.update(LR_wheel_speed=40., RR_wheel_speed=40.)
         _, _, _, event = self.drive(session='Practice', practice=True, change=quiet_second_lap)
         self.assertIsNone(event)
-        monitor, radio, s, event = self.drive(session='Practice', practice=True)
+        monitor, radio, s, event = self.drive(session='Practice', practice=True,
+                                              change=lambda s,*_:s.update(long_accel_mps2=5.))
         token = event['condition'][1]
         self.assertIsNone(token[-1])
         self.assertTrue(monitor.valid(token, s, s['session_time'], radio, event['text']))
         self.assertFalse(monitor.valid((*token[:3], 3), s, s['session_time'], radio, event['text']))
+
+    def test_practice_first_trial_without_any_previous_change_and_recheck(self):
+        monitor, radio, s, event = self.drive(session='Practice', practice=True, current=3, observed=3)
+        self.assertEqual(event['control_level'], 'B')
+        self.assertEqual(event['text'], '1번 코너. '+trial(4))
+        self.assertNotIn(4, monitor.observed[0])
+        self.assertTrue(monitor.valid(event['condition'][1],s,s['session_time'],radio,event['text']))
+        s['tc_setting_2'] = 0
+        self.assertFalse(monitor.valid(event['condition'][1],s,s['session_time'],radio,event['text']))
+
+    def test_no_trial_from_bumps_unilateral_spin_shifts_or_confounded_inputs(self):
+        for changes in ({'LR_rumble':1.}, {'vert_accel_mps2':17.}, {'LR_wheel_speed':52.},
+                        {'gear':0}, {'input_held':True}, {'fuel_l':None}, {'setup_fixed':None}):
+            with self.subTest(changes=changes):
+                _,_,_,event=self.drive(session='Practice',practice=True,
+                                       change=lambda s,*_:s.update(changes))
+                self.assertTrue(event is None or event['control_level']=='A')
 
     def test_delivery_rechecks_weather_tire_rules_and_fresh_wheels(self):
         for field,value in (('tire_compound',1),('track_wetness',4),('LF_wheel_speed',None),

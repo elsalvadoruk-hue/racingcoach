@@ -2,7 +2,8 @@
 
 The two-second sampler is not a playback monitor or a precise disconnect clock.
 It writes on state changes and every 30 seconds while receiving fresh samples.
-No names, questions, audio, settings or external calls are collected here.
+Control snapshots include three server-side alert flags. They contain no
+driver names, questions, audio, device identifiers or voice pack names.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import logging
 import math
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 
 logger = logging.getLogger(__name__)
 MAX_RUNS, MAX_SAMPLES = 64, 128
@@ -48,6 +49,30 @@ def scalar(value):
     return value if value is None or isinstance(value, bool) or type(value) in (int, float) and math.isfinite(value) else None
 
 
+def control_inputs(sample, radio):
+    """Availability on the current heartbeat, independent of any radio event."""
+    def measured(key):
+        value = sample.get(key)
+        return type(value) in (int,float) and math.isfinite(value)
+
+    flags = getattr(radio,'wall_alerts',None)
+    flags = flags if isinstance(flags,dict) else {}
+    known = radio.metadata.get('car_rule_set_known') is True
+    rule = radio.metadata.get('car_rule_set')
+    return {
+        'wheels': sum(measured(w+'_wheel_speed') for w in ('LF','RF','LR','RR')),
+        'tc_value': measured('tc_setting'), 'tc2_value': measured('tc_setting_2'),
+        'abs_value': measured('abs_setting'), 'bias_value': measured('brake_bias'),
+        'abs_signal': type(sample.get('abs_active')) is bool, 'tc_signal': type(sample.get('tc_active')) is bool,
+        'control_window': measured('control_workload_in_s'),
+        'rule_known': known,
+        'restriction': rule if known and rule in ('NOABSTC','NOTC','NOABS') else None,
+        'fixed': sample.get('setup_fixed') if type(sample.get('setup_fixed')) is bool else None,
+        'alert_flags': {name: flags[key] if type(flags.get(key)) is bool else None
+                        for name,key in (('tc','tc'),('abs','abs'),('brake_bias','bbal'))},
+    }
+
+
 def feedback_context(live, run_id, now):
     """Caller holds live.lock. Latest state is explicitly NOT the original decision."""
     context = {'captured_at': now, 'scope': 'LATEST_AT_FEEDBACK', 'matched_run': bool(run_id and run_id == live.run_id)}
@@ -62,8 +87,39 @@ def feedback_context(live, run_id, now):
     return context
 
 
+_ROUTINE_PATH_REASONS = frozenset(('candidate', 'no_candidate'))
+
+
+def routine_radio_observation(event):
+    """Only compact validated queue deltas which contain no exceptional counters."""
+    obs = event.observation
+    return (event.status == 'observed' and event.key == 'radio_path_observation'
+            and obs is not None and obs.reason in _ROUTINE_PATH_REASONS
+            and obs.reason in obs.counts and _ROUTINE_PATH_REASONS.issuperset(obs.counts))
+
+
+def compact_feedback_context(live, run_id, now, *, event_at=None):
+    """Client observation to batch capture lag, independent of telemetry freshness."""
+    context = {'captured_at': now, 'scope': 'RADIO_PATH_OBSERVATION',
+               'matched_run': bool(run_id and run_id == live.run_id)}
+    if context['matched_run']:
+        lag = now - event_at if type(event_at) in (int, float) else None
+        context['context_lag_ms'] = round(lag * 1000., 3) if lag is not None and 0 <= lag <= 120 else None
+    return context
+
+
+CONTROL_STAGES = frozenset((
+    'measured', 'rejected', 'general_pass', 'unknown_inputs', 'traffic', 'gap', 'uncalibrated',
+    'trial_evidence', 'observation', 'conditions_changed', 'no_window', 'disabled', 'unverified_map',
+    'map_unobserved', 'cooldown', 'missing_signals', 'engaged', 'insufficient_support', 'screen_only',
+    'audio_pending', 'audio_missing', 'audio_ready', 'occupied', 'displayed', 'queued', 'retry',
+    'started', 'completed', 'partial', 'failed', 'expired', 'interrupted', 'cancelled', 'muted',
+    'applied', 'not_applied', 'inconclusive', 'worse', 'recheck', 'no_repeat', 'conflict', 'retracted',
+))
+
+
 class ControlTrialDiagnostics:
-    """Per-run GT3 race opportunities. Rechecking one opportunity counts each reason once."""
+    """Keep legacy GT3 counts separate from all-game passage and delivery observations."""
     def __init__(self):
         self.run = None
         self.dirty = {}
@@ -86,6 +142,11 @@ class ControlTrialDiagnostics:
             self.withheld_seen = {k:{} for k in self.counts}
             self.practice_counts = {k:Counter() for k in self.counts}
             self.practice_seen = {k:{} for k in self.counts}
+            self.paths = {k:Counter() for k in self.counts}
+            self.path_seen = {k:{} for k in self.counts}
+            self.levels = {k:{} for k in self.counts}
+            self.sequence = 0
+            self.recent = deque(maxlen=32)
         self.session = session
         if session:
             self.identity['session_type'] = session
@@ -100,7 +161,8 @@ class ControlTrialDiagnostics:
     def _changed(self):
         self.revision += 1
         self.dirty[self.run] = (self.revision, self.started, self.now, self.identity, self.eligible,
-                               self.counts, self.withheld, self.practice_counts, self.practice_eligible)
+                               self.counts, self.withheld, self.practice_counts, self.practice_eligible,
+                               self.paths, self.recent, self.levels)
         if len(self.dirty) > MAX_RUNS:
             del self.dirty[next(iter(self.dirty))]
 
@@ -123,10 +185,62 @@ class ControlTrialDiagnostics:
             counts[stage] += 1
             self._changed()
 
+    def trace(self, control, key, stage, sample=None, level=None, attempt=None, *,
+              initial=None, target=None, required=None, serial=None):
+        # Never retain input frames, corner names, arbitrary event IDs or text
+        # in the exported trail. The deduplication key is local to this run.
+        if not self.run or control not in self.paths or stage not in CONTROL_STAGES:
+            return
+        seen = self.path_seen[control]
+        entry = seen.get(key)
+        if entry is None:
+            if len(seen)>=128:
+                del seen[next(iter(seen))]
+            self.sequence += 1
+            entry = seen[key] = self.sequence, set()
+        sequence, stages = entry
+        token = (stage, attempt) if attempt in (1, 2) else stage
+        if token in stages:
+            return
+        stages.add(token)
+        self.paths[control][stage]+=1
+        if level in ('A','B','C'):
+            counts = self.levels[control].get(level)
+            if counts is None:
+                counts = self.levels[control][level] = Counter()
+            counts[stage] += 1
+        if stage not in ('measured','rejected','general_pass','unknown_inputs','traffic','gap','uncalibrated',
+                         'engaged','missing_signals','insufficient_support'):
+            row = {'control':control,'stage':stage,'opportunity':sequence}
+            if level in ('A','B','C'):
+                row['level'] = level
+            if attempt in (1,2):
+                row['attempt'] = attempt
+            # The run-local suffix of radio.jsonl event_id is sufficient for a
+            # join. Never copy the UUID, user text, audio names or input dict.
+            if type(serial) is int and 0 < serial < 100_000_000:
+                row['event_serial'] = serial
+            for field,v in (('initial',initial),('target',target),('speech_required_s',required)):
+                if type(v) in (float,int) and math.isfinite(v) and 0 <= v <= 100:
+                    row[field] = round(v,4)
+            for field in ('session_time','lap_number','distance_pct','workload_in_s','control_workload_in_s'):
+                v = (sample or {}).get(field)
+                if type(v) in (float,int) and math.isfinite(v) and abs(v)<1.e8:
+                    row[field] = round(v,4)
+            self.recent.append(row)
+        self._changed()
+
     def pending(self):
         snapshots = []
-        for run, (revision, started, at, identity, eligible, counts, withheld, practice_counts, practice_eligible) in self.dirty.items():
+        for run, (revision, started, at, identity, eligible, counts, withheld, practice_counts,
+                  practice_eligible, paths, recent, levels) in self.dirty.items():
             summary = {'version': 1, 'eligible': dict(eligible), 'counts': {k:dict(v) for k,v in counts.items()}}
+            if any(paths.values()):
+                summary['paths'] = {k:dict(v) for k,v in paths.items()}
+                summary['levels'] = {k:{level:dict(counts) for level,counts in rows.items()}
+                                     for k,rows in levels.items() if rows}
+                # "recent" is reserved for private free-form voice-note context.
+                summary['trial_steps'] = list(recent)
             if any(practice_eligible.values()) or any(practice_counts.values()):
                 summary['practice_counts'] = {k:dict(v) for k,v in practice_counts.items()}
             if any(withheld.values()):
@@ -217,6 +331,9 @@ class SessionHealthRecorder:
             event = {'at': now, 'state': state, 'sample_age_s': round(age, 3),
                      'backend_version': self.backend_version,
                      **{key: scalar(sample.get(key)) for key in ('session_time', 'lap_number', 'on_track', 'is_replay', 'on_pit_road')}}
+            if (state == 'CONNECTED' and age < .5 and event['on_track'] is True and event['is_replay'] is False
+                    and sample.get('input_fresh') is not False):
+                event['control_inputs'] = control_inputs(sample, live.radio)
             formation = getattr(live, 'formation', None)
             if formation and formation.run == run_id and (formation.active or formation.origin is not None):
                 event['formation'] = formation.diagnostics()
@@ -224,6 +341,15 @@ class SessionHealthRecorder:
             pipeline = diagnostics.snapshot() if diagnostics is not None else None
             if pipeline is not None and pipeline.get('run_id') == run_id:
                 event['pipeline'] = pipeline
+                probe = getattr(live, '_delay_probe', None)
+                if probe is not None:
+                    try:
+                        event['delay_probe'] = probe.status()
+                    except Exception:
+                        event['delay_probe'] = 'unavailable'
+                counts = diagnostics.full_gc_summary()
+                if counts is not None:
+                    event['gen2_since_first_read'] = counts
             if identity.get('spotter_profile') == 'ASPHALT_OVAL':
                 from oval_spotter import OVAL_FIELDS
                 event['oval'] = {key: scalar(sample.get(key)) for key in OVAL_FIELDS}
@@ -280,6 +406,8 @@ class SessionHealthRecorder:
             try:
                 trials = getattr(getattr(self.live, 'radio', None), 'control_trials', None)
                 summaries = trials.pending() if trials is not None else []
+                diagnostics = getattr(self.live, 'pipeline_diagnostics', None)
+                gaps = diagnostics.pending_gaps() if diagnostics is not None else []
             finally:
                 self.live.lock.release()
             for run, revision, started, at, identity, summary in summaries:
@@ -292,3 +420,15 @@ class SessionHealthRecorder:
                     if self.clock() - self.last_error >= 60:
                         self.last_error = self.clock()
                         logger.exception('Setting recommendation counts could not be saved')
+            # The same periodic, shutdown and pre-export flush also runs after
+            # run_id and the live buffer have been cleared. No I/O on the reader.
+            for run, peaks in gaps:
+                try:
+                    self.store.record_session_health(run, {'game': peaks['game']}, None,
+                        read_gaps=dict(peaks, backend_version=self.backend_version))
+                    with self.live.lock:
+                        diagnostics.gaps_saved(run, peaks)
+                except Exception:
+                    if self.clock() - self.last_error >= 60:
+                        self.last_error = self.clock()
+                        logger.exception('Read gap diagnostics could not be saved')

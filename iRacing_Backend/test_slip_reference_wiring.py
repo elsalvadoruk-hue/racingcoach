@@ -140,8 +140,10 @@ class LifespanReferenceWiringTests(unittest.TestCase):
             local_speech_runtime=None,drill=SimpleNamespace(stop=Mock(),history=SimpleNamespace(close=Mock())),
             practice=SimpleNamespace(reset=Mock()))
         overlay=SimpleNamespace(slip_reference_observer=None,close=Mock())
+        live.overlay_updated = object()
         def start_monitor(*args):
             self.assertIs(overlay.slip_reference_observer,live.observe_slip_reference)
+            self.assertIs(args[2], live.overlay_updated)
         overlay.start_monitor=Mock(side_effect=start_monitor)
         async def use():
             async with managed_lifespan(live,overlay,Mock()):

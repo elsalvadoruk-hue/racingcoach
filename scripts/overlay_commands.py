@@ -1,8 +1,13 @@
 """Private parent/child command transport; all Tk mutations stay on its UI thread."""
 from __future__ import annotations
+import base64
+from itertools import chain, repeat
 import json
+import math
 import queue
+import struct
 import sys
+
 if __package__:
     from .overlay_theme import SCENES
     from .overlay_demo_data import GOAL_BY_KEY
@@ -17,6 +22,56 @@ COMMAND_POLL_INTERVAL_MS = 8
 COMPARISON_FIELDS = ('offset', 'brake', 'throttle', 'break', 'steering_deg')
 
 
+def _comparison_channel(key, value, length=None):
+    """The offset column defines the trace length, even when it ends in integer 0."""
+    if isinstance(value, list):
+        if length is not None and len(value) != length:
+            raise ValueError('Invalid comparison columns')
+        if key == 'break':
+            valid = all(type(v) is bool for v in value)
+        else:
+            nullable = key != 'offset'
+            valid = all((nullable and v is None) or type(v) is int
+                        or (type(v) is float and math.isfinite(v)) for v in value)
+        if valid:
+            return value
+        raise ValueError('Invalid comparison values')
+    if not isinstance(value, dict):
+        raise ValueError('Invalid comparison columns')
+    # Ordinary empty lists are valid. A packed marker always describes data.
+    if length and value.keys() == {'same'} and key in ('brake', 'throttle', 'steering_deg'):
+        item = value['same']
+        if item is None or (type(item) is float and item != 0 and math.isfinite(item)):
+            return repeat(item, length)
+    if length and key == 'break' and value.keys() == {'first'} and value['first'] is True:
+        return chain((True,), repeat(False, length - 1))
+    if key in ('offset', 'steering_deg') and 'f64le' in value:
+        last_zero = key == 'offset' and value.get('last_zero') is True
+        encoded = value['f64le']
+        if len(value) != 1 + last_zero or not isinstance(encoded, str) or not encoded:
+            raise ValueError('Invalid packed comparison column')
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            count, remainder = divmod(len(raw), 8)
+            if remainder or not count or (length is not None and count != length):
+                raise ValueError
+            items = struct.unpack(f'<{count}d', raw)
+        except (ValueError, struct.error):
+            raise ValueError('Invalid packed comparison column') from None
+        if all(map(math.isfinite, items)):
+            return items + (0,) if last_zero else items
+    raise ValueError('Invalid comparison columns')
+
+
+def _unpack_comparison_trace(trace):
+    if not isinstance(trace, dict) or trace.keys() != set(COMPARISON_FIELDS):
+        raise ValueError('Invalid comparison columns')
+    offsets = _comparison_channel('offset', trace['offset'])
+    channels = (_comparison_channel(key, trace[key], len(offsets)) for key in COMPARISON_FIELDS[1:])
+    return [{'offset': offset, 'brake': brake, 'throttle': throttle, 'break': gap, 'steering_deg': steering}
+            for offset, brake, throttle, gap, steering in zip(offsets, *channels, strict=True)]
+
+
 def merge_display_patch(previous, changes):
     changes = dict(changes)
     if 'point_patch' in changes:
@@ -27,6 +82,11 @@ def merge_display_patch(previous, changes):
             key: [dict(zip(COMPARISON_FIELDS, row)) for row in rows]
             for key, rows in changes.pop('comparison_rows').items()
         }
+    if 'comparison_columns' in changes:
+        traces = changes.pop('comparison_columns')
+        if 'comparison' in changes or not isinstance(traces, dict) or set(traces) != {'reference', 'current'}:
+            raise ValueError('Invalid comparison columns')
+        changes['comparison'] = {key: _unpack_comparison_trace(data) for key, data in traces.items()}
     return {**previous, **changes}
 
 
@@ -49,7 +109,9 @@ class OverlayCommands:
         if renderer is not None:
             state['slip'] = renderer.status()
         if request_id is not None or state != self.last_published:
-            print(json.dumps({"state": state, "id": request_id, "error": error}, ensure_ascii=True), flush=True)
+            print(json.dumps({"state": state, "id": request_id, "error": error,
+                              "comparison_columns": True, "packed_columns": True},
+                       ensure_ascii=True, separators=(',', ':')), flush=True)
             self.last_published = state
 
     def poll_commands(self):

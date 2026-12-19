@@ -1,5 +1,9 @@
 """Independent passes, changing fuel and confounded controls: synthetic only."""
 import copy
+import io
+import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +27,211 @@ def passes(feature='release_m', kind='corner'):
 
 
 class DrivingLearningTests(unittest.TestCase):
+    def test_byte_limit_keeps_exact_utf8_suffix_without_rewriting_each_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            template = passes()[0]
+            rows = [dict(template, id=str(i), members=['구간', str(i)], setup='시험조건') for i in range(171)]
+            full = DrivingHistory().update(rows)
+            def encode(part):
+                return json.dumps(dict(version=1, rows=part), ensure_ascii=False,
+                                  allow_nan=False, separators=(',', ':')).encode('utf8')
+
+            for first in (31, 32, 33, 128, 170, 171):
+                expected = encode(full[first:])
+                with self.subTest(first=first), patch('driving_learning.MAX_BYTES', len(expected)):
+                    history = DrivingHistory(path)
+                    path.unlink(missing_ok=True)
+                    with patch('driving_learning.json.dumps', wraps=json.dumps) as dumps:
+                        kept = history.update(rows)
+                        # Bound total rows serialized, including the clipping boundary.
+                        work = 0
+                        for call in dumps.call_args_list:
+                            value = call.args[0]
+                            if isinstance(value, dict):
+                                value = value.get('rows', [value])
+                            work += len(value)
+                        self.assertLessEqual(work, 3*len(rows))
+                    self.assertEqual(kept, full[first:])
+                    self.assertEqual(path.read_bytes(), expected)
+                    self.assertEqual(DrivingHistory().update(rows), kept)
+                    self.assertEqual(DrivingHistory(path).rows(), kept)
+                    self.assertFalse(list(path.parent.glob('*.tmp')))
+
+    def test_partial_history_write_leaves_previous_file_and_cache_intact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history = DrivingHistory(path)
+            before = history.update(passes()[:2])
+            raw = path.read_bytes()
+            real_open = Path.open
+            class ShortWrite:
+                def __init__(self, handle):
+                    self.handle = handle
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self.handle.close()
+
+                def write(self, block):
+                    return self.handle.write(block[:-1])
+
+            def open_target(target, *args, **kwargs):
+                handle = real_open(target, *args, **kwargs)
+                if target.suffix == '.tmp':
+                    return ShortWrite(handle)
+                return handle
+            with patch.object(Path, 'open', open_target):
+                with self.assertRaises(OSError):
+                    history.update(passes()[2:4])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(history.rows(), before)
+            self.assertFalse(list(path.parent.glob('*.tmp')))
+
+    def test_malformed_row_cannot_hide_valid_history_or_block_the_next_save(self):
+        valid = passes()
+        for bad in (dict(lap=10**400), dict(members=None), dict(members=4),
+                    dict(members='C1'), dict(members={'C1':1}),
+                    dict(metrics={'time_s':10**400})):
+            with self.subTest(field=next(iter(bad))), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'history.json'
+                rows = [valid[0], dict(valid[1], **bad), valid[2]]
+                path.write_text(json.dumps(dict(version=1, rows=rows)), encoding='utf8')
+                history = DrivingHistory(path)
+                self.assertEqual([r['id'] for r in history.rows()], ['1', '3'])
+                self.assertEqual(learn(rows)['observations'], 2)
+                self.assertEqual([r['id'] for r in history.update([valid[3]])], ['1', '3', '4'])
+                self.assertEqual(history.rows(), DrivingHistory(path).rows())
+
+    def test_invalid_nested_document_keeps_last_valid_profile_and_recovers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history = DrivingHistory(path)
+            expected = history.update(passes()[:1])
+            path.write_bytes(b'{"version":1,"rows":' + b'[' * 8000)
+            self.assertEqual(history.rows(), expected)
+            self.assertEqual(DrivingHistory(path).rows(), [])
+            path.write_text(json.dumps(dict(version=1, rows=passes()[1:3])), encoding='utf8')
+            self.assertEqual([r['id'] for r in history.rows()], ['2', '3'])
+
+    def test_members_are_bounded_after_filtering_and_unknown_metrics_are_unavailable(self):
+        item = passes()[0]
+        item['members'] = (None, 'C1', 'bad.', '한글', '3', 'extra')
+        item['metrics']['entry_speed'] = 10**400
+        rows = DrivingHistory().update([item])
+        self.assertEqual(rows[0]['members'], ['C1', '한글', '3'])
+        self.assertIsNone(rows[0]['metrics']['entry_speed'])
+
+    def test_private_history_and_each_returned_snapshot_have_independent_fields(self):
+        history = DrivingHistory()
+        source = passes()[:3]
+        source[1]['scope'] = 'other'
+        with patch('driving_learning.deepcopy', side_effect=AssertionError('recursive history copy')):
+            added = history.update(source, scope='car-track')
+            entire = history.rows()
+            scoped = history.rows(scope='car-track')
+        self.assertEqual([r['id'] for r in scoped], ['1', '3'])
+        self.assertEqual(added, scoped)
+        expected = copy.deepcopy(entire)
+        for result in (source, added, scoped, entire):
+            result[0]['id'] = 'edited'
+            for value in result[0].values():
+                if isinstance(value, (dict, list)):
+                    value.clear()
+            self.assertEqual(history.rows(), expected)
+            if result is not entire:
+                self.assertEqual(entire, expected)
+
+    def test_unchanged_history_hashes_all_bytes_in_bounded_reads(self):
+        class ReadProbe(io.BytesIO):
+            def __init__(self, raw):
+                super().__init__(raw)
+                self.requests = []
+                self.consumed = 0
+
+            def read(self, size=-1):
+                self.requests.append(size)
+                data = super().read(size)
+                self.consumed += len(data)
+                return data
+
+            def readinto(self, target):
+                self.requests.append(len(target))
+                # Even short reads must continue until EOF or the size limit.
+                count = super().readinto(target[:31001])
+                self.consumed += count
+                return count
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history = DrivingHistory(path)
+            template = passes()[0]
+            expected = history.update([dict(template,id=str(i)) for i in range(800)])
+            raw = path.read_bytes()
+            self.assertGreater(len(raw), 256*1024)
+            stream = ReadProbe(raw)
+            with patch.object(Path, 'open', return_value=stream):
+                self.assertEqual(history.rows(), expected)
+            self.assertEqual(stream.consumed, len(raw))
+            self.assertGreater(min(stream.requests), 0)
+            self.assertLessEqual(max(stream.requests), 256*1024)
+            boundary = len(raw)-5
+            oversized = ReadProbe(raw)
+            with patch('driving_learning.MAX_BYTES', boundary), patch.object(Path, 'open', return_value=oversized):
+                self.assertEqual(history.rows(), [])
+            self.assertEqual(oversized.consumed, boundary+1)
+            self.assertEqual(history.rows(), expected)
+
+    def test_scope_reads_skip_reparsing_but_detect_same_size_edit_and_other_writer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history = DrivingHistory(path)
+            rows = passes()[:3]
+            rows[1]['scope'] = 'elsewhere'
+            selected = history.update(rows, scope='car-track')
+            self.assertEqual([r['id'] for r in selected], ['1','3'])
+            selected[0]['members'].clear()
+            selected[0]['metrics']['time_s'] = 0
+            rows[0]['conditions'].clear()
+            with patch('driving_learning.json.loads', wraps=json.loads) as loads:
+                one = history.rows(scope='car-track')
+                self.assertEqual(one[0]['members'], ['C1'])
+                self.assertTrue(one[0]['conditions'])
+                self.assertEqual(one[0]['metrics']['time_s'], 10.)
+                loads.assert_not_called()
+                stat = path.stat()
+                path.write_bytes(path.read_bytes().replace(b'car-track', b'new-track'))
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                self.assertEqual(history.rows(scope='car-track'), [])
+                self.assertEqual(len(history.rows(scope='new-track')), 2)
+                self.assertEqual(loads.call_count, 1)
+            DrivingHistory(path).update(passes()[3:4])
+            history.update(passes()[4:5])
+            self.assertEqual(history.rows(), DrivingHistory(path).rows())
+            self.assertEqual([r['id'] for r in history.rows()], ['1','2','3','4','5'])
+
+    def test_failed_replace_keeps_previous_ordinals_and_input_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history = DrivingHistory(path, limit=3)
+            before = history.update(passes()[:3])
+            raw = path.read_bytes()
+            with patch.object(Path,'replace',side_effect=OSError('synthetic')):
+                with self.assertRaises(OSError):
+                    history.update(passes()[3:5])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(history.rows(), before)
+            self.assertFalse(list(path.parent.glob('*.tmp')))
+            self.assertEqual(history.update([{},*passes()[:1]]), before)
+            path.write_text('bad',encoding='utf8')
+            self.assertEqual(history.rows(), before)
+            with patch('driving_learning.MAX_BYTES', 2):
+                self.assertEqual(history.rows(), [])
+            path.write_bytes(raw)
+            self.assertEqual(history.rows(), before)
+
     def test_fuel_burn_keeps_local_matched_pairs_and_independent_confirmation(self):
         result = learn(passes())
         item = result['technique'][0]
@@ -67,10 +276,25 @@ class DrivingLearningTests(unittest.TestCase):
         for row in rows:
             row['controls']['abs'] = 7. if row['lap'] % 2 else 3.
             row['metrics']['release_m'] = 20.
+            row['metrics']['end_speed'] = 47. if row['lap'] % 2 else 45.
         item = learn(rows)['settings'][0]
         self.assertEqual(item['control'], 'abs')
         self.assertEqual(item['preferred_value'], 7.)
         self.assertFalse(item['causal'])
+        self.assertFalse(item['actionable'])
+
+    def test_setting_time_alone_and_one_way_warmup_are_inconclusive(self):
+        for alternating in (True, False):
+            rows = passes()
+            for row in rows:
+                row['conditions']['fuel'] = 20.
+                first = row['lap']%2 == 1 if alternating else row['lap']<=8
+                row['controls']['tc'] = 3 if first else 4
+                row['metrics'].update(time_s=10. if first else 9.5,
+                                      end_speed=45 if alternating or first else 47)
+            item = learn(rows)['settings'][0]
+            self.assertIsNone(item['preferred_value'])
+            self.assertEqual(item['state'], 'INCONCLUSIVE')
 
     def test_two_control_changes_do_not_become_a_single_setting_result(self):
         rows = passes()

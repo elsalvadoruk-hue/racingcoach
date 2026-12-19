@@ -46,11 +46,27 @@ class ControlEventsTests(unittest.TestCase):
         self.assertEqual(set(comparison_controls(None, telemetry, lap, lap)), {'abs'})
 
     def test_abs_cut_signal_is_supported(self):
-        telemetry = self.telemetry({'BrakeABScutPct': np.array([0, .05, 0])})
+        telemetry = self.telemetry({'BrakeABScutPct': np.array([1, .85, 1])})
         lap = SimpleNamespace(lap_number=1, start_idx=0, end_idx=2, valid=True)
         result = lap_controls(None, telemetry, lap)
         self.assertEqual(result['abs']['events'], [[.101, .102, .1]])
         self.assertEqual(result['abs']['source'], 'BrakeABScutPct')
+        self.assertTrue(result['abs']['estimated'])
+        telemetry.channels['BrakeABSactive'] = np.zeros(3)
+        other = SimpleNamespace(lap_number=1, start_idx=1, end_idx=2, valid=True)
+        actual = lap_controls(None, telemetry, other)['abs']
+        self.assertEqual(actual['events'], [])
+        self.assertEqual(actual['source'], 'BrakeABSactive')
+        self.assertFalse(actual['estimated'])
+
+    def test_cut_boundary_invalid_range_and_external_polarity_are_unknown(self):
+        telemetry = self.telemetry({'BrakeABScutPct': np.array([-1, np.float32(.95), 1.1])})
+        lap = SimpleNamespace(lap_number=1, start_idx=0, end_idx=2, valid=True)
+        external = SimpleNamespace(channels={'BrakeABScutPct': np.array([1, .5, 1])},
+            distance_pct=telemetry.channels['LapDistPct'], sample_time_s=telemetry.channels['SessionTime'])
+        pair = comparison_controls(None, telemetry, lap, None, external=external)['abs']
+        self.assertFalse(pair['target']['available'])
+        self.assertFalse(pair['reference']['available'])
 
     def test_aggregate_reference_is_not_a_representative_laps_flags(self):
         telemetry = self.telemetry({'BrakeABSactive': np.ones(3)})

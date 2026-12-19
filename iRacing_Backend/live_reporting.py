@@ -212,8 +212,14 @@ class LiveReporting:
             draw = lambda key: random.Random(f'{self.run_id}:{key}').randrange(1000)
             parts = [radio_phrases.build(key, draw(key), **values)['text'] for key, values in sentences]
             shown = ' '.join(shown_text(part) for part in parts)
-            if self.radio.emit('formation_brief', now, shown, role=role, ttl=20, cooldown=0, group='formation_brief',
-                               condition=('formation', None), speech_text=' '.join(parts), speech_parts=parts):
+            event = self.radio.emit('formation_brief', now, shown, role=role, ttl=20, cooldown=0, group='formation_brief',
+                               condition=('formation', None), speech_text=' '.join(parts), speech_parts=parts)
+            # Only the first race topic is eligible for the prepared generic
+            # fallback. Later formation topics carry different engineer roles
+            # and must never be replayed as an opening introduction.
+            if event is not None and name == 'race' and self.formation.said == 1:
+                event['formation_opening'] = True
+            if event:
                 self.formation.queued += 1
         except Exception:
             if not self._briefed.get('formation_failed'):

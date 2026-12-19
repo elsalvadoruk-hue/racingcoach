@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from overlay_control import OverlayController, routes
 from overlay_studio import defaults, normalize, StudioStore
-from overlay_slip import sample_feedback, draw_slip, MARKS
+from scripts.overlay_slip import sample_feedback, draw_slip, MARKS
 from scripts.overlay_preview import PreviewHud, sample_packet, canvas_svg, render
 
 

@@ -38,28 +38,36 @@ def front_weight_share(session_text):
         root = yaml.load(session_text, Loader=_UniqueLoader)
     except (yaml.YAMLError, ValueError, TypeError, RecursionError):
         return None, 'WEIGHTS_INVALID'
+    return _setup_weight_share(root.get('CarSetup', root) if isinstance(root, dict) else None)
+
+
+_CORNERS = dict(LF='LF', RF='RF', LR='LR', RR='RR', LeftFront='LF', RightFront='RF',
+                LeftRear='LR', RightRear='RR')
+
+
+def _collect_weights(node, seen, found, corner=None, depth=0):
+    if depth > 64 or len(seen) > 10000:
+        raise ValueError('setup nesting exceeds supported limits')
+    if isinstance(node, (dict, list)):
+        if id(node) in seen:
+            raise ValueError('aliased corner weights are ambiguous')
+        seen.add(id(node))
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'CornerWeight' and corner:
+                found.setdefault(corner, []).append(value)
+            else:
+                _collect_weights(value, seen, found, _CORNERS.get(key, corner), depth+1)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_weights(value, seen, found, corner, depth+1)
+
+
+def _setup_weight_share(setup):
+    """Apply the same corner, unit and alias checks to an already decoded setup."""
     found = {}
-    corners = dict(LF='LF', RF='RF', LR='LR', RR='RR', LeftFront='LF', RightFront='RF',
-                   LeftRear='LR', RightRear='RR')
-    seen = set()
-    def visit(node, corner=None, depth=0):
-        if depth > 64 or len(seen) > 10000:
-            raise ValueError('setup nesting exceeds supported limits')
-        if isinstance(node, (dict, list)):
-            if id(node) in seen:
-                raise ValueError('aliased corner weights are ambiguous')
-            seen.add(id(node))
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == 'CornerWeight' and corner:
-                    found.setdefault(corner, []).append(value)
-                else:
-                    visit(value, corners.get(key, corner), depth+1)
-        elif isinstance(node, list):
-            for value in node:
-                visit(value, corner, depth+1)
     try:
-        visit(root.get('CarSetup', root) if isinstance(root, dict) else None)
+        _collect_weights(setup, set(), found)
     except (ValueError, RecursionError):
         return None, 'WEIGHTS_INVALID'
     weights, units = {}, set()
@@ -81,9 +89,12 @@ def front_weight_share(session_text):
     return (weights['LF']+weights['RF'])/total, None
 
 
-def geometry(car_path, session_text):
+def geometry(car_path, session_text, *, setup=None):
     wheelbase = WHEELBASE_M.get(str(car_path).strip().lower())
-    share, reason = front_weight_share(session_text)
+    if session_text is None and isinstance(setup, dict):
+        share, reason = _setup_weight_share(setup)
+    else:
+        share, reason = front_weight_share(session_text)
     reasons = ['ORIGIN_UNVERIFIED', 'GEOMETRY_UNVERIFIED']
     if wheelbase is None:
         reasons.append('GEOMETRY_UNKNOWN')

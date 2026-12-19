@@ -10,6 +10,7 @@ app_update.RESTART_EXIT and this launcher starts itself again, so the new launch
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import importlib.util
@@ -134,14 +135,14 @@ PROMOTION_LOCK = '.production-promotion.lock'
 
 def _build_file_state(path: Path, contents: bool = True) -> dict:
     """Metadata identity plus optional content hash; dotenv values are never read."""
-    if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+    before = path.lstat()
+    if stat.S_ISLNK(before.st_mode) or getattr(before, 'st_reparse_tag', None) == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', -1):
         raise ValueError('Build input/output aliases are not supported.')
-    before = path.stat()
     if not (stat.S_ISREG(before.st_mode) or stat.S_ISDIR(before.st_mode)):
         raise ValueError('Build inputs and outputs must be ordinary files or directories.')
     state = {'device': before.st_dev, 'inode': before.st_ino, 'bytes': before.st_size,
              'mtime_ns': before.st_mtime_ns, 'ctime_ns': before.st_ctime_ns,
-             'kind': 'directory' if path.is_dir() else 'file'}
+             'kind': 'directory' if stat.S_ISDIR(before.st_mode) else 'file'}
     if contents and state['kind'] == 'file':
         if (path.name.casefold() == '.env' or path.name.casefold().startswith('.env.') or path.name.casefold() in ('gcp-key.json', 'garage61_api_token.txt')
                 or path.suffix.casefold() in ('.db', '.sqlite', '.sqlite3')):
@@ -151,29 +152,46 @@ def _build_file_state(path: Path, contents: bool = True) -> dict:
             for block in iter(lambda: stream.read(1 << 20), b''):
                 sha.update(block)
         state['sha256'] = sha.hexdigest()
-    after = path.stat()
+    after = path.lstat()
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise ValueError('Build input/output changed while being captured.')
     return state
 
 
-def production_input_state(root: Path) -> dict:
+def _file_states(root, paths, *, inputs, pool):
+    """Batch the same per-file checks without sharing a mutable result across workers."""
+    def capture(batch):
+        result = {}
+        for path in batch:
+            name = path.relative_to(root).as_posix()
+            if inputs:
+                dotenv = path.name == '.env' or path.name.startswith('.env.')
+                result[name] = _build_file_state(path, not dotenv) if path.exists() else None
+            elif path.name != BUILD_RECEIPT and path.is_file():
+                result[name] = _build_file_state(path)
+        return result
+
+    if pool is None or len(paths) < 64:
+        return capture(paths)
+    batches = (paths[i:i+32] for i in range(0, len(paths), 32))
+    result = {}
+    for batch in pool.map(capture, batches):
+        result.update(batch)
+    return result
+
+
+def production_input_state(root: Path, *, pool=None) -> dict:
     """Include absent optional root inputs and every src/public member.
 
     No project-root directory time, process environment or installed dependency
     identity is inferred from this receipt. Root-relative names contain no values.
     """
-    state = {}
-    for path in sorted(production_inputs(root)):
-        dotenv = path.name == '.env' or path.name.startswith('.env.')
-        state[path.relative_to(root).as_posix()] = _build_file_state(path, not dotenv) if path.exists() else None
-    return state
+    return _file_states(root, sorted(production_inputs(root)), inputs=True, pool=pool)
 
 
-def _production_output_state(build_dir: Path) -> dict:
-    return {p.relative_to(build_dir).as_posix(): _build_file_state(p)
-            for p in sorted(build_dir.rglob('*')) if p.is_file() and p.name != BUILD_RECEIPT}
+def _production_output_state(build_dir: Path, *, pool=None) -> dict:
+    return _file_states(build_dir, sorted(build_dir.rglob('*')), inputs=False, pool=pool)
 
 
 def _cleanup_build(primary, actions):
@@ -595,10 +613,12 @@ def build_is_current(root: Path | None = None, build_dir: Path | None = None) ->
         if receipt.stat().st_size > 16 << 20:
             return False
         value = json.loads(receipt.read_text(encoding='utf-8'))
-        return (value.get('format') == BUILD_RECEIPT_FORMAT and value.get('producer') == 'launch_app.build_production'
-                and isinstance(value.get('started_utc'), str) and isinstance(value.get('completed_utc'), str)
-                and value.get('inputs') == production_input_state(root)
-                and value.get('outputs') == _production_output_state(build_dir))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return (value.get('format') == BUILD_RECEIPT_FORMAT and value.get('producer') == 'launch_app.build_production'
+                    and isinstance(value.get('started_utc'), str) and isinstance(value.get('completed_utc'), str)
+                    and value.get('inputs') == production_input_state(root, pool=pool)
+                    and value.get('outputs') == _production_output_state(build_dir, pool=pool)
+                    and not (root / BUILD_LOCK).exists())
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -615,10 +635,10 @@ def commands(need_api: bool, need_ui: bool) -> dict[str, list[str]]:
         result["backend"] = [sys.executable, str(ROOT / "iRacing_Backend" / "backend_api.py")]
     if need_ui:
         node = shutil.which("node")
-        current = build_is_current()
         # A shared copy has no node_modules: its build is the screen even when an unzip tool that does not
         # keep file times makes src/ look newer, or when the receiver happens to have Node.js installed.
         dev_tools = (ROOT / "node_modules" / "react-scripts").is_dir()
+        current = not USE_DEV_SERVER and dev_tools and build_is_current()
         if not USE_DEV_SERVER and (current or ((not node or not dev_tools) and (BUILD_DIR / "index.html").is_file())):
             if not current and dev_tools:
                 print("화면 입력·빌드 기록을 확인할 수 없습니다. Node.js가 없어 기존 빌드를 사용합니다.", flush=True)
@@ -684,15 +704,22 @@ def stop_process(process: subprocess.Popen) -> None:
 
 
 def run(startup_timeout: float, open_browser: bool) -> int:
-    api_running, ui_running = api_ready(), ui_ready()
+    print("기존 실행 상태 확인 중…", flush=True)
+    # On Windows a GET to an absent localhost service can wait for both IPv6
+    # and IPv4 timeouts. Check both ports once before any expensive HTTP work.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        api_busy, ui_busy = pool.map(port_busy, (API_PORT, UI_PORT))
+    api_running, ui_running = api_busy and api_ready(), ui_busy and ui_ready()
     if api_running:
         require_current_api()
-    if not api_running and not ui_running:
-        apply_update()
-    for port, ready in ((API_PORT, api_running), (UI_PORT, ui_running)):
-        if not ready and port_busy(port):
+    for port, busy, ready in ((API_PORT, api_busy, api_running), (UI_PORT, ui_busy, ui_running)):
+        if busy and not ready:
             raise RuntimeError(f"{port}번 포트를 다른 프로그램이 사용 중이거나 서버가 아직 준비 중입니다."
                                "\n해당 프로그램을 확인하거나 잠시 후 다시 실행하세요.")
+    if not api_running and not ui_running:
+        apply_update()
+    if not ui_running:
+        print("화면 파일 확인 중…", flush=True)
     launch_commands = commands(not api_running, not ui_running)
     processes: dict[str, subprocess.Popen] = {}
     logs = []
@@ -721,8 +748,10 @@ def run(startup_timeout: float, open_browser: bool) -> int:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"시작 대기 시간이 지났습니다. 로그를 확인하세요: {LOG_DIR}")
             time.sleep(.5)
-        print(f"\n준비 완료: {UI_URL}", flush=True)
-        if open_browser and not webbrowser.open(UI_URL):
+        # Also bypass stale entry pages when reusing an older running server.
+        entry_url = f"{UI_URL}/?launch={uuid.uuid4().hex}"
+        print(f"\n준비 완료: {entry_url}", flush=True)
+        if open_browser and not webbrowser.open(entry_url):
             print("브라우저에서 위 주소를 직접 열어주세요.", flush=True)
         if not processes:
             return 0

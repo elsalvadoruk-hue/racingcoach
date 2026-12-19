@@ -59,6 +59,53 @@ def candidates(fixture):
 
 
 class PracticalCoachingTests(unittest.TestCase):
+    def test_incomplete_latest_pass_blocks_reuse_without_cleaning_twice(self):
+        import slip_history
+        from slip_practical import _clean
+        for field in ('phase_complete', 'window_complete'):
+            with self.subTest(field=field):
+                fixture = prepared()
+                coach, shadow, producer, rows, _, _ = fixture
+                self.assertTrue(candidates(fixture))
+                latest = deepcopy(rows[-1])
+                latest.update(lap=latest['lap']+1, start_s=latest['start_s']+30, end_s=latest['end_s']+30)
+                latest['practical'][field] = False
+                latest = clean_pass(latest)
+                self.assertIsNone(_clean(latest))
+                shadow.rows[latest['id']] = latest
+                shadow.processed += 1
+                with patch.object(slip_history, 'digest', wraps=slip_history.digest) as digests:
+                    coach.process(shadow, producer, producer.definitions, now=NOW)
+                self.assertEqual(candidates(fixture), [])
+                self.assertEqual(coach._published['readiness'][0]['stage'], 'SOURCE_INVALID')
+                self.assertEqual(digests.call_count, 2 * len(shadow.rows))
+                self.assertNotEqual(latest['validity'], 'INVALID')
+
+    def test_malformed_source_rejected_without_second_unprotected_parse(self):
+        coach, shadow, producer, rows, _, _ = prepared()
+        for field in ('method', 'source'):
+            with self.subTest(field=field):
+                shadow.rows['broken'] = dict(rows[-1], **{field: []})
+                coach.process(shadow, producer, producer.definitions, now=NOW)
+                self.assertEqual(sum(coach._published['source_rejections'].values()), 1)
+                self.assertEqual(len(coach._published['models']), 1)
+
+    def test_selection_and_diagnostics_use_one_evaluation_per_action_and_pass(self):
+        import slip_practical_coaching as coaching
+        fixture = prepared()
+        coach, shadow, producer, rows, _, _ = fixture
+        expected = deepcopy(coach._published)
+        with patch.object(coaching, '_pair_checks', wraps=coaching._pair_checks) as checks:
+            coach.process(shadow, producer, producer.definitions, now=NOW)
+        self.assertEqual(coach._published, expected)
+        comparisons = [item for item in expected['readiness'][0]['actions'] if not item['shadow_only']]
+        self.assertEqual(checks.call_count, sum(item['comparison_count'] for item in comparisons))
+        self.assertEqual([m['action'] for m in candidates(fixture)], ['slip_turnin_brake_lower'])
+        rows[-1]['practical']['traffic_clear'] = False
+        coach.process(shadow, producer, producer.definitions, now=NOW)
+        self.assertEqual(candidates(fixture), [])
+        self.assertIn('LATEST_TRAFFIC_UNCONFIRMED', coach._published['readiness'][0]['actions'][0]['failed_checks'])
+
     def test_two_ordinary_passes_enable_prepared_trial_without_physical_flags(self):
         fixture=prepared();coach,_,_,rows,_,_=fixture
         before=deepcopy(rows)

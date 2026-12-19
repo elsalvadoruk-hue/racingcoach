@@ -24,7 +24,8 @@ FRAME_CHANNELS = {
     'lat_accel_mps2': 'LatAccel', 'long_accel_mps2': 'LongAccel',
     'fuel_l': 'FuelLevel', 'track_temp_c': 'TrackTempCrew', 'tire_compound': 'PlayerTireCompound',
     'track_wetness': 'TrackWetness', 'brake_bias': 'dcBrakeBias', 'abs_setting': 'dcABS',
-    'tc_setting': 'dcTractionControl', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
+    'tc_setting': 'dcTractionControl', 'tc_setting_2': 'dcTractionControl2',
+    'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
     'is_replay': 'IsReplayPlaying', 'incidents': 'PlayerCarMyIncidentCount',
     'session_flags': 'SessionFlags', 'car_left_right': 'CarLeftRight', 'track_surface': 'PlayerTrackSurface',
     'engine_warnings': 'EngineWarnings', 'pit_repair_left_s': 'PitRepairLeft',
@@ -161,7 +162,17 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
             elif lifted and p >= peak_pedal-.05:
                 lifted = False
         metrics['relifts'] = relifts if np.all(np.isfinite(driver_throttle)) else None
-        for metric, channel, scale in (('abs_duty','abs_active',1.), ('yaw_rms','yaw_rate',1.),
+        # A flag holds only until the next observed sample. Clip the two
+        # boundary intervals to the same spatial window as the timing metric.
+        intervals = np.diff(np.clip(clock, at(clock, start), at(clock, end)))
+        braking = (brake[:-1] > .2) & (speed[:-1] > 22.) & (intervals > 0.)
+        if braking.any() and np.max(intervals[braking]) <= .12 + 1e-9:
+            flags = [frames[i].get('abs_active') for i in np.flatnonzero(braking)]
+            if all(type(flag) in (bool, int, float) and flag in (0, 1) for flag in flags):
+                durations = intervals[braking]
+                metrics['abs_brake_s'] = float(durations.sum())
+                metrics['abs_duty'] = float(durations[np.asarray(flags, dtype=bool)].sum() / durations.sum())
+        for metric, channel, scale in (('yaw_rms','yaw_rate',1.),
                                        ('lat_g','lat_accel_mps2',9.80665), ('long_g','long_accel_mps2',9.80665)):
             samples = [finite(float(f[channel])) if type(f.get(channel)) is bool else finite(f.get(channel)) for f in frames]
             if all(v is not None for v in samples):
@@ -195,7 +206,7 @@ def observation(frames, window, identity, run, lap, length, *, source='LIVE', se
             if key in ('compound', 'wet') and len(set(samples)) != 1:
                 return None, 'CONDITION_CHANGED'
         controls = {}
-        for key, channel in (('bb', 'brake_bias'), ('abs', 'abs_setting'), ('tc', 'tc_setting')):
+        for key, channel in (('bb', 'brake_bias'), ('abs', 'abs_setting'), ('tc', 'tc_setting'), ('tc2', 'tc_setting_2')):
             samples = [finite(f.get(channel)) for f in frames]
             if all(v is None for v in samples):
                 continue

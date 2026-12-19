@@ -120,6 +120,11 @@ class TrackSpeechWindows:
 
     def reset(self):
         self.laps = deque(maxlen=3)
+        # Only shorten driver-adjustment windows. Keep this separate from
+        # the persisted three-field bins and from the spotter's speech rules.
+        self._bends = deque(maxlen=3)
+        self._bend_mask = bytearray(self.BINS)
+        self._current_bends = bytearray(self.BINS)
         self.cells = {}
         self.previous = None
         self.clean = False
@@ -141,6 +146,7 @@ class TrackSpeechWindows:
         if not valid:
             self.previous = None
             self.cells = {}
+            self._current_bends = bytearray(self.BINS)
             self.clean = False
             self.rates.clear()
             return
@@ -149,10 +155,14 @@ class TrackSpeechWindows:
                     and sample.get('incidents') == p.get('incidents')
                     and 0 < at - p['session_time'] <= .5 and not int(sample.get('session_flags') or 0) & 0xC108):
                 self.laps.append(self.cells)
+                self._bends.append(self._current_bends)
+                self._bend_mask = bytearray(map(max, zip(*self._bends)))
             self.cells = {}
+            self._current_bends = bytearray(self.BINS)
             self.clean = True
         elif p is None or lap != p['lap_number']:
             self.cells = {}
+            self._current_bends = bytearray(self.BINS)
             # The first observed sample has no previous frame below. A real
             # caution on that sample must still disqualify the learned lap.
             self.clean = pct <= .03 and not int(sample.get('session_flags') or 0) & 0xC108
@@ -175,12 +185,22 @@ class TrackSpeechWindows:
                 low = clear and quiet_window(p) and quiet_window(sample)
                 brief_low = clear and quiet_window(p, brief=True) and quiet_window(sample, brief=True)
                 first, last = int(p['distance_pct'] * self.BINS), int(pct * self.BINS)
+                bend = self._loaded(p) or self._loaded(sample)
                 for cell in range(first, min(last, self.BINS - 1) + 1):
+                    if bend:
+                        self._current_bends[cell] = 1
                     fraction = max(0., min(pct, (cell + 1) / self.BINS) - max(p['distance_pct'], cell / self.BINS)) / delta
                     total, quiet, brief_quiet = self.cells.get(cell, (0., 0., 0.))
                     self.cells[cell] = (total + dt * fraction, quiet + dt * fraction * low,
                                         brief_quiet + dt * fraction * brief_low)
         self.previous = dict(sample)
+
+    @staticmethod
+    def _loaded(sample):
+        # A small steering input at speed can still mean a fast bend.
+        # This extra veto uses ~0.4 g when the channel is available.
+        lat = sample.get('lat_accel_mps2')
+        return type(lat) in (float, int) and math.isfinite(lat) and abs(lat) >= 4.
 
     @staticmethod
     def _lap_driving(sample, strict=True):
@@ -241,7 +261,11 @@ class TrackSpeechWindows:
         pct = sample.get('distance_pct')
         if len(self.laps) < 2 or type(pct) not in (float, int) or not 0 <= pct < 1:
             return result
-        seconds = self._quiet_ahead(pct) if quiet_window(sample) else 0.
+        seconds, control = self._quiet_ahead(pct, include_control=True) if quiet_window(sample) else (0., 0.)
+        # Disk history has no lateral-acceleration evidence. It can still
+        # support routine reports, but must not authorize a manual adjustment.
+        result['control_workload_in_s'] = (None if len(self._bends) < 2 else
+                                           0. if self._loaded(sample) else round(control, 2))
         brief_seconds = self._quiet_ahead(pct, brief=True) if quiet_window(sample, brief=True) else 0.
         if sample.get('car_left_right') in (2, 3, 4, 5, 6):
             return {**result, 'speech_window_s': 0., 'workload_in_s': 0., 'brief_workload_in_s': 0., 'corner_in_s': round(seconds, 2)}
@@ -249,14 +273,17 @@ class TrackSpeechWindows:
         return {**result, 'speech_window_s': round(max(0., seconds * .8 - 1.), 2), 'workload_in_s': round(seconds, 2),
                 'brief_workload_in_s': round(brief_seconds, 2), 'corner_in_s': round(seconds, 2)}
 
-    def _quiet_ahead(self, pct, brief=False):
+    def _quiet_ahead(self, pct, brief=False, include_control=False):
         """Seconds of learned low-workload road ahead of this point, at most 30."""
         first, seconds, distance = int(pct * self.BINS), 0., 0.
+        control = None
         for offset in range(self.BINS):
             cell = (first + offset) % self.BINS
             observations = [lap.get(cell) for lap in self.laps]
             if any(v is None or v[0] <= 0 or v[2 if brief and len(v) > 2 else 1] / v[0] < .95 for v in observations):
                 break
+            if include_control and control is None and self._bend_mask[cell]:
+                control = min(seconds, distance/max(self.rates)) if self.rates else seconds
             duration = min(v[0] for v in observations)
             if offset == 0:
                 duration *= 1 - (pct * self.BINS - first)
@@ -265,4 +292,7 @@ class TrackSpeechWindows:
         # A faster current approach must shorten the budget, never extend it.
         if self.rates:
             seconds = min(seconds, distance / max(self.rates))
-        return min(seconds, 30.)
+        seconds = min(seconds, 30.)
+        if include_control:
+            return seconds, seconds if control is None else min(seconds, control)
+        return seconds

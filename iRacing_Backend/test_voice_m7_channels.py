@@ -697,6 +697,10 @@ class M7JournalAndRotationTests(unittest.TestCase):
     def test_mrotation_decoded_only_when_slip_enabled_and_sdk_supports_it(self):
         layout = load_layout()
         builder = reader_frame(layout)
+        builder.set('telemetry.telemInfo[0].mTCMax', 5)
+        builder.set('telemetry.telemInfo[0].mABSMax', 5)
+        builder.set('telemetry.telemInfo[0].mTC', 3)
+        builder.set('telemetry.telemInfo[0].mABS', 2)
         builder.set('telemetry.telemInfo[0].mTCActive', True)
         builder.set('telemetry.telemInfo[0].mABSActive', False)
         builder.set('telemetry.telemInfo[0].mEngineRPM', 6750.0)

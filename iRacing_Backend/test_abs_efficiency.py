@@ -30,6 +30,10 @@ class Feed:
                  control_segment=CORNER if CORNER['entry_pct'] <= distance/5000. < CORNER['exit_pct'] else None,
                  fuel_l=40., track_temp_c=25., steering_rad=None, yaw_rate=None,
                  input_fresh=True, input_retransmitted=False, input_stale=False)
+        if self.identity['game']=='lmu':
+            s.update(incidents=None, lmu_count_lap_flag=2, lmu_lap_invalidated=False,
+                     lmu_telemetry_sample_time=at, lmu_scoring_sample_time=at-.05, lmu_scoring_held=False,
+                     lmu_parts_detached=False, lmu_overheating=False)
         s.update(changes)
         if mutate:
             s.update(mutate(index, s) or {})
@@ -72,6 +76,72 @@ class Feed:
 
 
 class AbsEfficiencyTests(unittest.TestCase):
+    def test_live_corner_keeps_only_complete_same_set_profiles_across_abs_changes(self):
+        from control_evidence import common_braking
+        from live_telemetry import LiveTelemetry
+
+        feed = Feed()
+        now = [0.]
+        live = LiveTelemetry(clock=lambda: now[0])
+        self.addCleanup(live.driving_learning.close)
+        live.run_id = live.radio.run_id = 'offline-run'
+        live.game = live.radio.source_game = 'iracing'
+        live.corners.lookup = lambda _: [dict(CORNER, call='1번 코너')]
+        live._coach_driving = lambda *_: False
+        live.controls.agree[1] = 25.  # steering sign learned before the approach
+        live._corner_failure = False
+
+        def drive(lap, duration, held=False):
+            feed.samples.clear()
+            feed.passage(lap, duration=duration, abs_setting=lap+2, steering_rad=0., yaw_rate=0.,
+                         gear=4, setup_fixed=False, vert_accel_mps2=9.81)
+            for sample in feed.samples:
+                now[0] = sample['session_time']
+                for wheel in ('LF','RF','LR','RR'):
+                    sample[wheel+'_wheel_speed'] = sample['speed_mps']
+                if held and .12 < sample['distance_pct'] < .122:
+                    sample['input_held'] = True
+                player = dict(idx=0, lap_completed=lap-1, distance_pct=sample['distance_pct'],
+                              on_pit_road=False, track_surface=3, class_est_lap_s=100.)
+                live.radio.metadata = dict(player_idx=0, sample_time=now[0], session_type='Practice',
+                    track_length_m=5000., cars=[player], car_rule_set_known=True, car_rule_set='IMSA',
+                    wet_compounds=[1])
+                sample['tire_set_id'] = live.tyres.fitted_lap
+                live.radio.latest, live.radio.last_sample = sample, now[0]
+                live._coach_corners(IDENTITY, sample, now[0])
+                self.assertFalse(live._corner_failure)
+            return list(live.corner_controls.rows['C1'])
+
+        # An unknown set cannot be filled in from the first lap seen at connection.
+        self.assertIsNone(drive(2, 3.)[0]['profile'])
+        live.tyres.fitted_lap = 3
+        self.assertEqual(len(drive(3, 3.)), 1)
+        before, after = drive(4, 3.3)
+        self.assertEqual([row['controls']['abs'] for row in (before, after)], [5, 6])
+        first, last = common_braking(before, after)
+        self.assertGreater(last[0]-first[0], 10.)
+        self.assertAlmostEqual(last[1]-first[1], .15)
+        self.assertEqual([row['lap'] for row in drive(5, 3., held=True)], [3, 4])
+        live.tyres.fitted_lap = 6
+        self.assertEqual([row['lap'] for row in drive(6, 3.)], [6])
+
+    def test_map_evaluation_retains_a_common_speed_interval_across_a_change(self):
+        from control_evidence import common_braking
+        feed = Feed()
+        feed.passage(1)
+        before = feed.advisor.brake_profile(1, 'C1')
+        self.assertIsNone(feed.advisor.brake_profile(1, 'C2'))
+        feed.passage(2, duration=3.3, abs_setting=5)
+        after = feed.advisor.brake_profile(2, 'C1')
+        self.assertIsNone(feed.advisor.brake_profile(1, 'C1'))
+        first, last = common_braking({'profile':before}, {'profile':after})
+        self.assertAlmostEqual(last[0]/first[0], 1.1, delta=.002)
+        self.assertGreater(last[0]-first[0], 10.)
+        self.assertAlmostEqual(first[1], 1.5)
+        self.assertAlmostEqual(last[1], 1.65)
+        feed.passage(3, mutate=lambda i,s: {'input_held':True} if i==17 else {})
+        self.assertIsNone(feed.advisor.brake_profile(3, 'C1'))
+
     def test_observed_distance_and_duty_use_the_same_interpolated_speed_interval(self):
         feed = Feed()
         view = feed.four()

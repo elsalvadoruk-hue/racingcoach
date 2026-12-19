@@ -6,6 +6,47 @@ answering is used until it disconnects.
 """
 from __future__ import annotations
 
+import gc
+import sys
+import threading
+
+
+# On CPython 3.12 a single pyirsdk YAML tree can span many nursery
+# collections. Most nodes die before __getitem__ returns. Keep collection
+# enabled, with a finite budget for just this call, including on large grids.
+_DEFAULT = (700, 10, 10)
+_YAML_BUDGET = (16384, 10, 10)
+_tune_yaml = sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)
+_budget_owner = threading.Lock()
+_section = threading.local()
+
+
+def reader_section():
+    return getattr(_section, 'name', None)
+
+
+def _read_section(sdk, key):
+    previous = reader_section()
+    _section.name = key
+    try:
+        # Thresholds are process-wide. Never wait behind another reader,
+        # override custom settings, or reset a concurrent policy change.
+        if not _tune_yaml or not gc.isenabled() or not _budget_owner.acquire(False):
+            return sdk[key]
+        try:
+            if gc.get_threshold() != _DEFAULT:
+                return sdk[key]
+            try:
+                gc.set_threshold(*_YAML_BUDGET)
+                return sdk[key]
+            finally:
+                if gc.get_threshold() == _YAML_BUDGET:
+                    gc.set_threshold(*_DEFAULT)
+        finally:
+            _budget_owner.release()
+    finally:
+        _section.name = previous
+
 
 class AutoGameSdk:
     def __init__(self, candidates):
@@ -56,6 +97,12 @@ class AutoGameSdk:
     def freeze_var_buffer_latest(self):
         self.active.freeze_var_buffer_latest()
 
+    @property
+    def read_diagnostics(self):
+        active = self.active
+        details = getattr(active, 'read_diagnostics', None) if active is not None else None
+        return details if isinstance(details, dict) else None
+
     def unfreeze_var_buffer_latest(self):
         self.active.unfreeze_var_buffer_latest()
 
@@ -86,7 +133,34 @@ class AutoGameSdk:
         # LmuIrsdk owns and replaces the already-frozen normalized frame.
         return self._active_mapping('lmu', 'snapshot')
 
+    def explicit_blank_asset_tag(self, weekend):
+        """Verify the documented blank value that pyirsdk parses as YAML null.
+
+        Only requested by the 1 Hz race reader for a present, null-valued
+        key. Do not infer permissions from missing data, or rewrite SDK data.
+        """
+        sdk = self.active
+        try:
+            if (self.game != 'iracing' or 'AltAssetTag' not in weekend or weekend['AltAssetTag'] is not None
+                    or sdk.parse_yaml_async is not False or not sdk.is_initialized or not sdk.is_connected):
+                return False
+            update = sdk.session_info_update
+            if (type(update) is not int or update != sdk.last_session_info_update
+                    or sdk['WeekendInfo'] is not weekend):
+                return False
+            # Optional pyirsdk 1.3.7 section accessor. No second YAML parse.
+            raw = sdk._get_session_info_binary('WeekendInfo')
+            return (type(raw) is bytes and raw.startswith(b'WeekendInfo:\n')
+                    and raw.count(b'AltAssetTag') == 1 and b'\n AltAssetTag: \n' in raw
+                    and self.active is sdk and sdk.is_initialized and sdk.is_connected
+                    and sdk.last_session_info_update == update == sdk.session_info_update)
+        except Exception:
+            # Unavailable API, disconnect or changed SDK format stays unknown.
+            return False
+
     def __getitem__(self, name):
+        if name in ('DriverInfo', 'SessionInfo') and self.game == 'iracing':
+            return _read_section(self.active, name)
         return self.active[name]
 
 

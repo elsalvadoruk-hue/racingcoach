@@ -12,6 +12,49 @@ from unittest.mock import Mock, patch
 import launch_app
 
 
+class ScreenCacheTests(unittest.TestCase):
+    def test_rollback_always_serves_current_document_but_assets_still_revalidate(self):
+        from functools import partial
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        from serve_ui import ScreenHandler
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = root / 'index.html'
+            index.write_bytes(b'newer-screen')
+            (root / 'main.12345678.js').write_bytes(b'script')
+            server = ThreadingHTTPServer(('127.0.0.1', 0), partial(ScreenHandler, directory=folder))
+            self.addCleanup(server.server_close)
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 2)
+            self.addCleanup(server.shutdown)
+
+            def request(path, headers=None):
+                client = HTTPConnection(*server.server_address, timeout=2)
+                try:
+                    client.request('GET', path, headers=headers or {})
+                    response = client.getresponse()
+                    return response.status, response.headers, response.read()
+                finally:
+                    client.close()
+
+            _, cached, _ = request('/')
+            index.write_bytes(b'restored-screen')
+            os.utime(index, (1000, 1000))
+            conditional = {'If-Modified-Since': cached['Last-Modified']}
+            for path in ('/', '/?launch=123', '/index.html?v=2', '/history?x=3'):
+                with self.subTest(path=path):
+                    status, headers, data = request(path, conditional)
+                    self.assertEqual((status, data), (200, b'restored-screen'))
+                    self.assertIn('no-store', headers['Cache-Control'])
+            _, asset, _ = request('/main.12345678.js')
+            self.assertEqual(request('/main.12345678.js', {'If-Modified-Since': asset['Last-Modified']})[0], 304)
+            with patch.object(ScreenHandler, 'log_message'):
+                self.assertEqual(request('/main.missing.js')[0], 404)
+
+
 class LauncherTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -21,7 +64,8 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(log_dir.stop)
 
     def test_existing_app_is_reused_without_launching_or_stopping_processes(self):
-        with patch.object(launch_app, "api_ready", return_value=True), \
+        with patch.object(launch_app, "port_busy", return_value=True), \
+             patch.object(launch_app, "api_ready", return_value=True), \
              patch.object(launch_app, "require_current_api"), \
              patch.object(launch_app, "ui_ready", return_value=True), \
              patch.object(launch_app.subprocess, "Popen") as spawn, \
@@ -30,16 +74,22 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launch_app.run(1, True), 0)
             spawn.assert_not_called()
             stop.assert_not_called()
-            browser.assert_called_once_with(launch_app.UI_URL)
+            browser.assert_called_once()
+            self.assertTrue(browser.call_args.args[0].startswith(launch_app.UI_URL + '/?launch='))
+            first = browser.call_args.args[0]
+            self.assertEqual(launch_app.run(1, True), 0)
+            self.assertNotEqual(first, browser.call_args.args[0])
 
     def test_unrelated_occupied_port_is_reported_without_starting_services(self):
         with patch.object(launch_app, "api_ready", return_value=False), \
              patch.object(launch_app, "ui_ready", return_value=False), \
              patch.object(launch_app, "port_busy", return_value=True), \
+             patch.object(launch_app, "apply_update") as update, \
              patch.object(launch_app.subprocess, "Popen") as spawn:
             with self.assertRaisesRegex(RuntimeError, "24158"):
                 launch_app.run(1, False)
             spawn.assert_not_called()
+            update.assert_not_called()
 
     def test_interrupt_stops_only_the_new_service_and_closes_its_log(self):
         process = Mock()
@@ -48,8 +98,8 @@ class LauncherTests(unittest.TestCase):
              patch.object(launch_app, "LOG_DIR", Path(temp)), \
              patch.object(launch_app, "api_ready", return_value=True), \
              patch.object(launch_app, "require_current_api"), \
-             patch.object(launch_app, "ui_ready", side_effect=[False, True]), \
-             patch.object(launch_app, "port_busy", return_value=False), \
+             patch.object(launch_app, "ui_ready", return_value=True), \
+             patch.object(launch_app, "port_busy", side_effect=lambda port: port == launch_app.API_PORT), \
              patch.object(launch_app, "commands", return_value={"frontend": ["node", "app.js"]}) as commands, \
              patch.object(launch_app.subprocess, "Popen", return_value=process) as spawn, \
              patch.object(launch_app.time, "sleep", side_effect=KeyboardInterrupt), \
@@ -79,7 +129,8 @@ class LauncherTests(unittest.TestCase):
 
 class ApiCompatibilityTests(unittest.TestCase):
     def test_old_running_backend_is_not_silently_reused_or_stopped(self):
-        with patch.object(launch_app, 'api_ready', return_value=True), \
+        with patch.object(launch_app, 'port_busy', return_value=True), \
+             patch.object(launch_app, 'api_ready', return_value=True), \
              patch.object(launch_app, 'ui_ready', return_value=True), \
              patch.object(launch_app, 'read_http', return_value=b'{"paths":{"/api/lmu/workspace/{route}":{"post":{}}}}'), \
              patch.object(launch_app.subprocess, 'Popen') as spawn, \
@@ -116,6 +167,34 @@ class ApiCompatibilityTests(unittest.TestCase):
 
 
 class ScreenSelectionTests(unittest.TestCase):
+    def test_parallel_verification_rechecks_contents_even_with_same_size_and_mtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for folder in ('src', 'public', 'build'):
+                (root / folder).mkdir()
+            for n in range(72):
+                (root / 'src' / f'{n}.js').write_bytes(b'original')
+                (root / 'build' / f'{n}.js').write_bytes(b'original')
+
+            def build(*args, **kwargs):
+                (root / 'build/index.html').write_bytes(b'fixture')
+                return Mock(returncode=0)
+
+            self.assertEqual(launch_app.build_production(['fixture'], root, runner=build), 0)
+            self.assertTrue(launch_app.build_is_current(root))
+            for folder in ('src', 'build'):
+                path = root / folder / '71.js'
+                stamp = path.stat()
+                path.write_bytes(b'modified')
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                self.assertFalse(launch_app.build_is_current(root))
+                path.write_bytes(b'original')
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                # Reissue a real fixture receipt before the next case (ctime may change).
+                if folder == 'src':
+                    self.assertEqual(launch_app.build_production(['fixture'], root, runner=build), 0)
+                    self.assertTrue(launch_app.build_is_current(root))
+
     def layout(self, temp, built_after_source, dev_tools=True):
         root = Path(temp)
         (root / "src").mkdir(); (root / "public").mkdir(); (root / "build").mkdir()
@@ -538,8 +617,8 @@ class UpdateLaunchTests(unittest.TestCase):
         frontend.poll.return_value = None
         with tempfile.TemporaryDirectory() as temp, \
              patch.object(launch_app, "LOG_DIR", Path(temp)), \
-             patch.object(launch_app, "api_ready", side_effect=[False, True]), \
-             patch.object(launch_app, "ui_ready", side_effect=[False, True]), \
+             patch.object(launch_app, "api_ready", return_value=True) as api_ready, \
+             patch.object(launch_app, "ui_ready", return_value=True) as ui_ready, \
              patch.object(launch_app, "port_busy", return_value=False), \
              patch.object(launch_app, "apply_update") as apply, \
              patch.object(launch_app, "commands", return_value={"backend": ["python", "api.py"], "frontend": ["node", "app.js"]}), \
@@ -548,12 +627,15 @@ class UpdateLaunchTests(unittest.TestCase):
              patch.object(launch_app, "stop_process") as stop:
             self.assertEqual(launch_app.run(1, False), launch_app.app_update.RESTART_EXIT)
             apply.assert_called_once_with()
+            api_ready.assert_called_once_with()
+            ui_ready.assert_called_once_with()
             self.assertEqual(spawn.call_args_list[0].kwargs["env"][launch_app.app_update.RESTART_ENV], "1")
             self.assertNotIn(launch_app.app_update.RESTART_ENV, spawn.call_args_list[1].kwargs["env"])
             self.assertEqual(stop.call_count, 2)
 
     def test_an_update_is_not_applied_under_a_running_app(self):
-        with patch.object(launch_app, "api_ready", return_value=True), \
+        with patch.object(launch_app, "port_busy", return_value=True), \
+             patch.object(launch_app, "api_ready", return_value=True), \
              patch.object(launch_app, "require_current_api"), \
              patch.object(launch_app, "ui_ready", return_value=True), \
              patch.object(launch_app, "apply_update") as apply, \

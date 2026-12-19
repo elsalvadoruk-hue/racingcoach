@@ -1,5 +1,7 @@
 import math
 import unittest
+from unittest.mock import patch
+import weakref
 import numpy as np
 
 from slip_angle import (body_angles, rear_offset_sensitivity, stable_direction, sustained_peak, project_observed,
@@ -60,6 +62,26 @@ class SlipNumericsTests(unittest.TestCase):
         self.assertAlmostEqual(peak.value_deg, 1.5)
         self.assertAlmostEqual(peak.start_s, .153)  # optimum is between recorded samples
 
+    def test_sustained_windows_batch_endpoints_without_losing_a_crossing(self):
+        t = np.arange(721)/100.
+        values = 5. - 2.*np.abs(t-3.557)
+        with patch('slip_angle.np.interp', wraps=np.interp) as interp:
+            peak = sustained_peak(t, values, nominal_hz=100)
+        self.assertAlmostEqual(peak.start_s, 3.407)
+        self.assertAlmostEqual(peak.end_s, 3.707)
+        self.assertAlmostEqual(peak.value_deg, 4.7)
+        self.assertLess(interp.call_count, 100)
+        self.assertTrue(all(np.size(call.args[0]) <= 128 for call in interp.call_args_list))
+
+    def test_sustained_minimum_keeps_first_tied_interior_sample(self):
+        t = np.arange(10)/30.
+        peak = sustained_peak(t, [3,3,1,2,1,1,5,5,2,1], nominal_hz=30)
+        self.assertEqual(peak.start_s, 0.)
+        self.assertEqual(peak.value_deg, 1.)
+        self.assertEqual(peak.minimum_at_s, t[2])
+        flat = sustained_peak(t, [1]*10, nominal_hz=30)
+        self.assertEqual(flat.minimum_at_s, 0.)
+
     def test_spike_is_not_sustained(self):
         values = np.zeros(61); values[30] = 10
         self.assertEqual(sustained_peak(np.arange(61)/60, values, nominal_hz=60).value_deg, 0)
@@ -113,6 +135,16 @@ class SlipNumericsTests(unittest.TestCase):
 
 
 class SlipGeometryTests(unittest.TestCase):
+    def test_decoded_weight_values_are_released_between_corners(self):
+        class Weight(str):
+            pass
+
+        setup = {wheel: {'CornerWeight': Weight('250 kg')} for wheel in ('LF', 'LR', 'RF', 'RR')}
+        marker = weakref.ref(setup['LF']['CornerWeight'])
+        self.assertEqual(geometry('bmwm4gt3', None, setup=setup)['front_static_weight_share'], .5)
+        del setup
+        self.assertIsNone(marker())
+
     def test_named_weights_are_order_independent(self):
         for order in (('LF', 'LR', 'RF', 'RR'), ('RR', 'RF', 'LF', 'LR')):
             self.assertEqual(front_weight_share(weights(order)), (.5, None))

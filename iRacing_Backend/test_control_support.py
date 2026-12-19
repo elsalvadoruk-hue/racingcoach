@@ -24,6 +24,8 @@ class SupportTests(unittest.TestCase):
         live = LiveTelemetry(clock=lambda: self.t)
         self.addCleanup(live.driving_learning.close)
         live.driving_audio_ready = lambda text: text == WET_CHECK
+        from test_race_wheelspin import measured_clips
+        measured_clips(live.radio)
         for i in range(122):
             self.t = t = i / 4
             s = sample(t, .1, 1)
@@ -102,7 +104,8 @@ class SupportTests(unittest.TestCase):
         case.s.update(tire_compound=0, setup_fixed=False)
         for lap in range(1, 9):
             case.s.update(tc_setting=4 if lap % 2 else 5)
-            case.pass_corner(lap, seconds=4. if lap % 2 else 3.65)
+            case.pass_corner(lap, seconds=4. if lap % 2 else 3.65,
+                alter=lambda s,i:s.update(speed_mps=41. if lap%2==0 and i>50 else 40.))
         case.s.update(lap_number=9, tc_setting=4, distance_pct=.19, brake=0., throttle=1.)
         def update():
             case.s['session_time'] += .3
@@ -134,6 +137,7 @@ class SupportTests(unittest.TestCase):
                                            session_type='Practice', wet_compounds=[1])
                 case.s.update(tire_compound=0, setup_fixed=False)
                 def authority(s, i):
+                    s.update(speed_mps=41. if s['lap_number']%2==0 and i>50 else 40.)
                     toggle = s['lap_number'] == 8 and i == 24
                     case.radio.metadata.update(car_rule_set='NOTC' if toggle and mode == 'rule' else 'IMSA',
                                                session_type='Race' if toggle and mode == 'session' else 'Practice')
@@ -144,7 +148,7 @@ class SupportTests(unittest.TestCase):
                     case.pass_corner(lap, seconds=4. if lap % 2 else 3.65, alter=authority)
                 case.s.update(lap_number=9, tc_setting=4, distance_pct=.19, brake=0., throttle=1.)
                 def update():
-                    case.s['session_time'] += .3
+                    case.s['session_time'] += .1
                     case.controls.update_card(case.corners, case.s, case.s['session_time'], 4000,
                                               'Practice', 'SOLO', case.radio, False, vehicle=vehicle())
                     return case.controls.view()
@@ -154,5 +158,7 @@ class SupportTests(unittest.TestCase):
                     continue
                 self.assertEqual(update()['target'], 5)
                 case.s.update(tc_setting=5)
+                self.assertIsNone(update())
+                self.assertNotIn('tc',case.controls.changed_from)
                 self.assertIsNone(update())
                 self.assertEqual(case.controls.changed_from.get('tc'), (4, 5, 'C7'))

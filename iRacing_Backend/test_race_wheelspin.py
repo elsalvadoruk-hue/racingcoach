@@ -12,6 +12,14 @@ from voice_coach import VoiceCoach, register_voice_routes
 from voice_notes import VoiceNoteStore
 
 
+def measured_clips(radio, seconds=.9):
+    """A deterministic selected pack for offline tests, including multi-part clips."""
+    radio.brief_audio_generation = lambda role: 'test-selection'
+    radio.brief_audio_state = lambda role, parts: dict(pending=False, timing=dict(
+        version=1,basis='selected_audio_bytes',selection_generation='test-selection',
+        duration_s=len(parts)*seconds,part_seconds=[seconds]*len(parts),part_sha256=['0'*64]*len(parts)))
+
+
 class WheelspinTests(unittest.TestCase):
     """Drive the public sampler with independent session/traffic and wheel observations."""
     def setUp(self):
@@ -21,9 +29,11 @@ class WheelspinTests(unittest.TestCase):
         self.defs = [dict(id='C1',call='9번 코너',entry_pct=.20,apex_pct=.24,exit_pct=.30)]
         self.live.corners.lookup = lambda _:self.defs
         self.live.driving_audio_ready = lambda _:True
+        measured_clips(self.live.radio)
         self.car = dict(game='iracing',car_path='bmwm4gt3',track_id='123')
         self.session = 'Race'
         self.rule = ''
+        self.rule_known = True
 
     def drive(self, change=lambda s,n,i:None, *, until=4):
         seen=[]
@@ -40,9 +50,10 @@ class WheelspinTests(unittest.TestCase):
                    steering_rad=.25 if braking or power else 0.,yaw_rate=.22 if power else 0.,
                    LF_wheel_speed=40.,RF_wheel_speed=40.,LR_wheel_speed=44. if power else 40.,
                    RR_wheel_speed=44. if power else 40.,tire_compound=0,track_temp_c=23.,track_wetness=1,
-                   setup_fixed=False,tc_setting=3 if n==1 and i<55 else 2,incidents=0)
+                   fuel_l=31.-n,abs_setting=3,brake_bias=51.,setup_fixed=False,tc_setting=3 if n==1 and i<55 else 2,incidents=0)
             change(s,n,i)
             race=dict(player_idx=0,sample_time=self.t,session_type=self.session,track_length_m=2400,car_rule_set=self.rule,
+                      car_rule_set_known=self.rule_known,
                       cars=[dict(idx=0,track_surface=3,on_pit_road=False,distance_pct=p,lap_completed=n-1,
                                  class_est_lap_s=60.)]) if tick%10==0 or tick==1 else None
             if race and s.get('car_ahead_m')==80.:
@@ -64,8 +75,27 @@ class WheelspinTests(unittest.TestCase):
             for index,part in enumerate(['9번 코너.',trial(3),SYMPTOM]):
                 path=coach.fixed_audio.path('coach',part)
                 path.parent.mkdir(exist_ok=True)
-                clips[part]=bytes([index+1])*200
+                import io, wave
+                buffer = io.BytesIO()
+                with wave.open(buffer, 'wb') as f:
+                    f.setparams((1, 2, 8000, 0, 'NONE', ''))
+                    f.writeframes(bytes([index+1]) * 16000)
+                clips[part]=buffer.getvalue()
                 path.write_bytes(clips[part])
+            # Wait for the real asynchronous file reader before advancing our
+            # virtual clock by four minutes in a fraction of wall-clock time.
+            from threading import Event
+            done = Event()
+            read = coach._read_brief_timings
+            def measure():
+                try:
+                    read()
+                finally:
+                    done.set()
+            with patch.object(coach, '_read_brief_timings', measure):
+                coach.brief_audio_state('coach', list(clips))
+                self.assertTrue(done.wait(4))
+            self.assertIsNotNone(coach.brief_audio_timing('coach', list(clips)))
             event=self.drive()
             self.assertEqual(self.live.samples[-1]['lap_number'],3)
             self.assertEqual(self.live.samples[-1]['speech_learned_laps'],2)
@@ -126,6 +156,26 @@ class WheelspinTests(unittest.TestCase):
         self.assertEqual(list(self.live.wheelspin.sent_laps),[4])
         self.assertIn('C1',self.live.wheelspin.reported)
 
+    def test_competing_practice_trials_cannot_escape_through_the_exit_radio(self):
+        self.session = 'Practice'
+        self.car['car_path'] = 'mclaren720sgt3'
+
+        def conflicting(s, n, i):
+            if n==1 and i==2:
+                self.live.controls.agree[1] = 25.
+            s.update(tc_setting=3, vert_accel_mps2=9.81, abs_active=False)
+            if .2 <= s['distance_pct'] < .24:
+                s.update(steering_rad=.05, LF_wheel_speed=30., RF_wheel_speed=30.,
+                         LR_wheel_speed=30., RR_wheel_speed=30.)
+
+        event = self.drive(conflicting)
+        rows = self.live.corner_controls.rows['C1']
+        self.assertTrue(len(rows)>=2 and all({'tc','abs'}<=r['signals'] for r in rows))
+        self.assertFalse(event and event.get('control_level')=='B')
+        data = self.live.radio.control_trials.pending()[0][-1]
+        self.assertGreater(data['paths']['tc'].get('conflict',0),0)
+        self.assertFalse(self.live.corner_controls.tried)
+
     def test_measured_separation_supports_observation_but_call_waits_for_solo(self):
         def traffic(s,n,i):
             s['car_ahead_m']=80. if i<215 else 180.
@@ -184,15 +234,23 @@ class WheelspinTests(unittest.TestCase):
                 self.assertEqual(event['text'], '9번 코너. '+SYMPTOM)
 
     def test_missing_corner_recording_unknown_location_game_and_session(self):
-        for reason in ('missing_audio','unnamed','other_car','lmu','practice'):
+        for reason in ('missing_audio','unnamed','other_car','lmu','practice','unmeasured','long_clip'):
             with self.subTest(reason=reason):
                 self.setUp()
                 if reason=='missing_audio':self.live.driving_audio_ready=lambda text:text!='9번 코너.'
                 if reason=='unnamed':self.defs[0]['call']=None
                 if reason=='other_car':self.car['car_path']='other'
                 if reason=='lmu':self.car['game']='lmu'
-                if reason=='practice':self.session='Practice'
+                if reason=='practice':
+                    self.session='Practice'
+                    self.rule_known=False
+                if reason=='unmeasured':self.live.radio.brief_audio_state=lambda *_:dict(timing=None,pending=False)
+                if reason=='long_clip':measured_clips(self.live.radio,60)
                 self.assertIsNone(self.drive(until=3))
+
+    def test_unconfirmed_rule_does_not_authorize_numeric_trials(self):
+        self.rule_known = False
+        self.assertEqual(self.drive()['text'], '9번 코너. '+SYMPTOM)
 
     def test_stale_setting_and_short_straight_withdraw_event(self):
         event=self.drive()

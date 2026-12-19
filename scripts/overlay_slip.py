@@ -1,7 +1,10 @@
 """Native rendering for fixed previews, offline replay and private live frames."""
 from math import cos, sin, pi
 from slip_feedback import FLAGS, SlipFeedbackReplay
-from overlay_theme import COLORS as THEME
+if __package__:
+    from .overlay_theme import COLORS as THEME
+else:
+    from overlay_theme import COLORS as THEME
 
 
 LABELS = {'above': '범위보다 높음', 'within': '비교 범위 내', 'below': '범위보다 낮음'}

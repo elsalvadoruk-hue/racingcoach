@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from statistics import median
-from driving_learning import DrivingHistory, applicable, comparable, finite, learn, body_evidence_usable
+from driving_learning import DrivingHistory, _fit_snapshot, applicable, comparable, finite, body_evidence_usable
 from driving_observations import FRAME_CHANNELS, digest, observation, scope, windows
 from slip_runtime import SlipJob, SlipPipeline
 from slip_live_passes import SlipLivePassProducer
@@ -15,6 +15,7 @@ from slip_lmu_passes import SlipLmuPassProducer
 from slip_shadow import SlipShadow, SlipShadowJob
 from slip_practical_coaching import PracticalSlipCoaching
 from coaching_evidence import sample_optional,frame_basis,current_evidence_usable
+from live_pipeline_diagnostics import worker_task
 
 logger = logging.getLogger('iRacingLive')
 GROUPS = ('technique', 'settings', 'chains', 'impacts')
@@ -30,6 +31,9 @@ class DrivingLearningService:
         self.history = DrivingHistory(path)
         self.queue = queue.Queue(maxsize=2)
         self.slip_queue = queue.Queue(maxsize=1)
+        self._jobs_ready = threading.Condition()
+        self._lifecycle = threading.Lock()
+        self._worker_exiting = False
         self.slip = SlipPipeline(slip_path)
         self.slip_live = SlipLivePassProducer()
         self.slip_lmu = SlipLmuPassProducer()
@@ -71,39 +75,70 @@ class DrivingLearningService:
         self.updated_at = 0.
 
     def close(self):
-        self.stop_event.set()
-        if self.thread:
-            self.thread.join(timeout=3)
-        self.reset()
+        # Serialize stop/restart only. The worker and the SDK submission path
+        # never acquire this lock during a potentially slow join.
+        with self._lifecycle:
+            with self._jobs_ready:
+                self.stop_event.set()
+                self._jobs_ready.notify_all()
+                worker = self.thread
+            if worker:
+                worker.join(timeout=3)
+            self.reset()
 
     def resume(self):
-        if self.thread is None or not self.thread.is_alive():
-            self.thread = None
+        with self._lifecycle, self._jobs_ready:
+            # A timed-out worker can still drain the same queues. Replace it
+            # only after it has committed to exit under this condition.
+            if self._worker_exiting or self.thread is None or not self.thread.is_alive():
+                self.thread = None
             self.stop_event.clear()
 
+    def _enqueue(self, target, job):
+        # The condition protects admission and sleeping only. Never hold it
+        # across storage, fitting or publication on the worker.
+        with self._jobs_ready:
+            if self.stop_event.is_set():
+                return False
+            if self.thread is None:
+                worker = threading.Thread(target=self._work, name='driving-learning', daemon=True)
+                self._worker_exiting = False
+                worker.start()
+                self.thread = worker
+            target.put_nowait(job)
+            self._jobs_ready.notify()
+            return True
+
     def _submit(self, job):
-        if self.stop_event.is_set():
-            return
-        if self.thread is None:
-            self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
-            self.thread.start()
         try:
-            self.queue.put_nowait(job)
+            # Capture the assessment queue at submission. A reset can happen
+            # while this job is waiting behind a slow history write.
+            self._enqueue(self.queue, (job, self.completed_passes))
         except queue.Full:
             self.dropped += 1  # Never delay telemetry or silently count an unprocessed pass.
 
+    def _next_job(self):
+        with self._jobs_ready:
+            while True:
+                # Drain accepted work before stopping, always driving first.
+                for source in (self.queue, self.slip_queue):
+                    try:
+                        return source, source.get_nowait()
+                    except queue.Empty:
+                        pass
+                if self.stop_event.is_set():
+                    self._worker_exiting = True
+                    return None, None
+                # Standalone replay can also signal stop_event directly.
+                self._jobs_ready.wait(timeout=.5)
+
     def _work(self):
-        while not self.stop_event.is_set():
-            source_queue = self.queue
+        while True:
+            source_queue, job = self._next_job()
+            if source_queue is None:
+                return
             try:
-                job = self.queue.get(timeout=.2)
-            except queue.Empty:
-                source_queue = self.slip_queue
-                try:
-                    job = self.slip_queue.get_nowait()
-                except queue.Empty:
-                    continue
-            try:
+                worker_task.name = 'slip_learning'
                 if isinstance(job, SlipShadowJob):
                     self.slip_shadow.process(job)
                     self.slip_coaching.process(self.slip_shadow, self._slip_producer, self.definitions, now=time.time())
@@ -111,22 +146,8 @@ class DrivingLearningService:
                 if isinstance(job, SlipJob):
                     self.slip.process(job)
                     continue
-                identity, run, lap, length, setup, frames, definitions = job
-                added, reasons = [], {}
-                for definition in definitions:
-                    row, reason = observation(frames, definition, identity, run, lap, length, setup=setup)
-                    if row:
-                        added.append(row)
-                    else:
-                        reasons[reason] = reasons.get(reason,0)+1
-                key = scope(identity,'LIVE')
-                rows = self.history.update(added) if added else self.history.rows()
-                result = learn([r for r in rows if r['scope'] == key])
-                result['last_rejections'] = reasons
-                # Single immutable snapshot publication; readers do not take a worker lock.
-                self.results = dict(list({**self.results, key: result}.items())[-32:])
-                self.completed_passes.extend(added)
-                self.failure = None
+                worker_task.name = 'driving_learning'
+                self._learn_job(*job)
             except Exception:
                 if isinstance(job, SlipShadowJob):
                     self.slip_shadow.failed(job)
@@ -138,7 +159,29 @@ class DrivingLearningService:
                     self.failure = 'PROFILE_UNAVAILABLE'
                     logger.exception('Driving learning unavailable; telemetry continues')
             finally:
+                worker_task.name = None
+                del job
                 source_queue.task_done()
+
+    def _learn_job(self, job, completions):
+        """Keep frames and the working history out of the idle worker's locals."""
+        identity, run, lap, length, setup, frames, definitions = job
+        added, reasons = [], {}
+        for definition in definitions:
+            row, reason = observation(frames, definition, identity, run, lap, length, setup=setup)
+            if row:
+                added.append(row)
+            else:
+                reasons[reason] = reasons.get(reason,0)+1
+        key = scope(identity,'LIVE')
+        rows = self.history.update(added, scope=key) if added else self.history.rows(scope=key)
+        # Both history methods return independent, validated rows for this scope.
+        result = _fit_snapshot(rows)
+        result['last_rejections'] = reasons
+        # Single immutable snapshot publication; readers do not take a worker lock.
+        self.results = dict(list({**self.results, key: result}.items())[-32:])
+        completions.extend(added)
+        self.failure = None
 
     def submit_slip_replay(self, rows=(), *, invalidate_lap=None):
         """Explicit developer replay only; ingest() does not call this method."""
@@ -148,14 +191,10 @@ class DrivingLearningService:
         if job is None:
             return False
         try:
-            self.slip_queue.put_nowait(job)
+            return self._enqueue(self.slip_queue, job)
         except queue.Full:
             self.slip.dropped += 1
             return False
-        if self.thread is None:
-            self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
-            self.thread.start()
-        return True
 
     def observe_slip(self, identity, sample, run, definitions, length, now, *, setup=None, safety=None, received_now=None):
         """Use the existing worker; no fitting, disk I/O or new SDK reads on tick."""
@@ -207,25 +246,26 @@ class DrivingLearningService:
         if job is None:
             return
         try:
-            self.slip_queue.put_nowait(job)
+            self._enqueue(self.slip_queue, job)
         except queue.Full:
             self.slip_shadow.dropped += 1
-            return
-        if self.thread is None:
-            self.thread = threading.Thread(target=self._work, name='driving-learning', daemon=True)
-            self.thread.start()
+
+    def _refresh_windows(self, run, definitions, length):
+        # Check the measured inputs, including edits made in place. Only
+        # publish the key after a successful rebuild so failures can retry.
+        key = (run, digest([(c.get('id'),c.get('entry_pct'),c.get('apex_pct'),c.get('exit_pct'))
+                            for c in definitions]), length)
+        if key != self.key:
+            self.reset()
+            self.definitions = windows(definitions, length)
+            self.key = key
 
     def _lmu_current(self, identity, sample, run, definitions, length, now):
         """Keep the slip cue context, with no LMU general-profile learning."""
         if not run or finite(length) is None:
             self.current = None
             return
-        key = (run, digest([(c.get('id'),c.get('entry_pct'),c.get('apex_pct'),c.get('exit_pct'))
-                            for c in definitions]), length)
-        if key != self.key:
-            self.reset()
-            self.key = key
-        self.definitions = windows(definitions, length)
+        self._refresh_windows(run, definitions, length)
         frame = {k: sample.get(k) for k in (*FRAME_CHANNELS, 'lap_number', 'traffic_context',
             'setup_fingerprint', 'speech_hold_s', 'workload_in_s', 'speech_window_s',
             'steering_lock_ratio', 'lmu_parts_detached', 'lmu_overheating')}
@@ -242,11 +282,7 @@ class DrivingLearningService:
         if identity.get('game') != 'iracing' or not run or finite(length) is None:
             self.current = None
             return
-        key = (run, digest([(c.get('id'),c.get('entry_pct'),c.get('apex_pct'),c.get('exit_pct')) for c in definitions]), length)
-        if key != self.key:
-            self.reset()
-            self.key = key
-            self.definitions = windows(definitions,length)
+        self._refresh_windows(run, definitions, length)
         frame = {k: sample.get(k) for k in (*FRAME_CHANNELS,'lap_number','traffic_context','setup_fingerprint',
                                            'speech_hold_s','workload_in_s','speech_window_s')}
         optional=sample_optional(sample)
@@ -294,7 +330,8 @@ class DrivingLearningService:
                     run=run, lap=frame.get('lap_number'), setup=frame.get('setup_fingerprint'),
                     conditions={k:frame.get(v) for k,v in (('fuel','fuel_l'),('temp','track_temp_c'),
                                 ('compound','tire_compound'),('wet','track_wetness'))},
-                    controls={k:frame[v] for k,v in (('bb','brake_bias'),('abs','abs_setting'),('tc','tc_setting')) if frame.get(v) is not None},
+                    controls={k:frame[v] for k,v in (('bb','brake_bias'),('abs','abs_setting'),('tc','tc_setting'),
+                                                      ('tc2','tc_setting_2')) if frame.get(v) is not None},
                     traffic=frame.get('traffic_context'), metrics={'time_s':1.})
 
     def _assess_completed(self):

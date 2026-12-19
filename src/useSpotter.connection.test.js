@@ -91,6 +91,74 @@ test('fresh inactive frames also verify the healthy source and replace their inc
   view.unmount();
 });
 
+test.each(['timeout', 'waiting'])('a first %s check cannot strand an inactive stream after the source recovers', async first => {
+  if (first === 'timeout') health.mockImplementationOnce(() => new Promise(() => {}));
+  else health.mockResolvedValueOnce({ ok: true, status: 200,
+    json: async () => live({ connected: false, state: 'WAITING', game: null, run_id: null, link_state: 'DISCONNECTED' }) });
+  const view = await setup();
+  const old = sockets[0];
+  for (let i = 0; i < 75; i += 1) { send(frame(false), old); await advance(100); }
+  expect(health).toHaveBeenCalledTimes(2);
+  expect(old.close).toHaveBeenCalledTimes(1);
+  expect(sockets).toHaveLength(2);
+  expect(view.result.current.view.active).toBe(false);
+  send(frame(true), old);
+  expect(view.result.current.view.active).toBe(false);
+  expect(audio.play).not.toHaveBeenCalled();
+  send(frame(true));
+  expect(view.result.current.view.active).toBe(true);
+  view.unmount();
+});
+
+test('a brief recovery rearms repair even when the diagnostic is still suppressed', async () => {
+  health.mockRejectedValueOnce(new Error('offline'));
+  const view = await setup();
+  const old = sockets[0];
+  for (let i = 0; i < 32; i += 1) { send(frame(false), old); await advance(100); }
+  send(frame(true), old);
+  await advance(100);
+  for (let i = 0; i < 32; i += 1) { send(frame(false), old); await advance(100); }
+  expect(health).toHaveBeenCalledTimes(2);
+  expect(old.close).toHaveBeenCalledTimes(1);
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test('a long inactive stream backs off probes, reports loss once and stops on an explicit pause', async () => {
+  health.mockRejectedValue(new Error('offline'));
+  const view = await setup();
+  for (let i = 0; i < 215; i += 1) { send(frame(false)); await advance(100); }
+  // 3, 6 and 12 seconds. The next retry would be at 24 seconds.
+  expect(health).toHaveBeenCalledTimes(3);
+  expect(record.mock.calls.filter(([, , reason]) => reason === 'connection_notice_suppressed')).toHaveLength(1);
+  for (let i = 0; i < 80; i += 1) { send(frame(false, { link_state: 'OFF_TRACK' })); await advance(100); }
+  expect(health).toHaveBeenCalledTimes(3);
+  expect(sockets).toHaveLength(1);
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test('a retry confirming live data cannot replace a new inactive socket twice within one second', async () => {
+  health.mockImplementationOnce(() => new Promise(() => {}));
+  const view = await setup();
+  // Disconnect 200ms before the second health check. The first socket
+  // is already past its cooldown, so its replacement opens immediately.
+  for (let i = 0; i < 68; i += 1) { send(frame(false)); await advance(100); }
+  act(() => sockets[0].onerror());
+  expect(sockets).toHaveLength(2);
+  send(frame(false));
+  await advance(200);
+  expect(health).toHaveBeenCalledTimes(2);
+  await advance(799);
+  expect(sockets).toHaveLength(2);
+  await advance(201);
+  expect(sockets).toHaveLength(3);
+  expect(audio.play).not.toHaveBeenCalled();
+  send(frame(true));
+  expect(view.result.current.view.active).toBe(true);
+  view.unmount();
+});
+
 test('a late healthy source reply cannot resurrect stale overlap directions', async () => {
   let resolveHealth;
   health.mockImplementation(() => new Promise(resolve => { resolveHealth = resolve; }));
@@ -279,6 +347,119 @@ test('a delayed first frame does not restart the full direction lifetime', async
 const leftFrame = (patch = {}) => frame(true, { occupied: true, raw_state: 2, state: 2, serial: 2,
   current_key: 'left', sent_at: Date.now() / 1000, ...patch });
 const leftEvent = { key: 'left', serial: 2, state: 2, run_id: 'run', expires_in_ms: 100 };
+
+// Advance wall time without firing timers, as when a background tab is throttled.
+const skipTimers = ms => jest.setSystemTime(Date.now() + ms);
+
+test('a fresh overlap arriving before the first delayed timer recovers once on the same socket', async () => {
+  const view = await setup();
+  skipTimers(5000);
+  send(leftFrame());
+  send(leftFrame());
+  await act(async () => {});
+  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
+  expect(sockets).toHaveLength(1);
+  expect(health).not.toHaveBeenCalled();
+  expect(view.result.current.view.active).toBe(true);
+  view.unmount();
+});
+
+test('an inactive heartbeat after a hidden gap does not restart the grace period', async () => {
+  const view = await setup();
+  skipTimers(5000);
+  send(frame(false));
+  await act(async () => {});
+  expect(health).toHaveBeenCalledTimes(1);
+  expect(sockets).toHaveLength(2);
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test.each(['close', 'stalled close'])('%s after a long connection does not require a timer tick', async mode => {
+  const view = await setup();
+  const old = sockets[0];
+  skipTimers(5000);
+  if (mode === 'close') act(() => old.onclose());
+  else {
+    old.close.mockImplementation(() => {});
+    act(() => old.onerror());
+  }
+  expect(sockets).toHaveLength(2);
+  act(() => old.onclose());
+  act(() => sockets[1].onclose());
+  await advance(999);
+  expect(sockets).toHaveLength(2);
+  await advance(1);
+  expect(sockets).toHaveLength(3);
+  view.unmount();
+});
+
+test('delayed messages can replace a stalled stream without a watchdog tick', async () => {
+  const view = await setup();
+  const old = sockets[0];
+  skipTimers(3100);
+  send(leftFrame({ sent_at: (Date.now() - 900) / 1000 }));
+  expect(old.close).toHaveBeenCalledTimes(1);
+  expect(sockets).toHaveLength(2);
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test('inactive messages drive checks, timeout and retry even with timers suspended', async () => {
+  health.mockImplementationOnce(() => new Promise(() => {}));
+  const view = await setup();
+  const heartbeat = async ms => {
+    skipTimers(ms);
+    send(frame(false));
+    await act(async () => {});
+  };
+  await heartbeat(0);
+  await heartbeat(3000);
+  expect(health).toHaveBeenCalledTimes(1);
+  await heartbeat(1000);
+  expect(health.mock.calls[0][0].signal.aborted).toBe(true);
+  await heartbeat(2999);
+  expect(health).toHaveBeenCalledTimes(1);
+  await heartbeat(1);
+  expect(health).toHaveBeenCalledTimes(2);
+  expect(sockets).toHaveLength(2);
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test('the first watchdog tick after a long silence accounts for time already lost', async () => {
+  const view = await setup();
+  skipTimers(60000);
+  await advance(100);
+  expect(health).toHaveBeenCalledTimes(1);
+  expect(sockets).toHaveLength(2);
+  view.unmount();
+});
+
+test.each(['inactive ready', 'inactive after loss', 'old serial', 'removed notice'])(
+  'a fresh confirmed overlap can recover through %s', async mode => {
+    const view = await setup();
+    await advance(700);
+    if (mode.startsWith('inactive')) {
+      send(frame(false, { type: mode === 'inactive ready' ? 'ready' : 'spotter' }));
+      send(frame(false));
+    }
+    const events = mode === 'old serial' ? [{ ...leftEvent, serial: 1 }]
+      : mode === 'removed notice' ? [{ ...leftEvent, key: 'unavailable' }] : [];
+    send(leftFrame({ events }));
+    expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
+    send(leftFrame({ events }));
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+test('an explicit expired event cannot borrow a new deadline from the same snapshot', async () => {
+  const view = await setup();
+  send(frame(false, { type: 'ready' }));
+  send(leftFrame({ events: [{ ...leftEvent, expires_in_ms: 0 }] }));
+  expect(audio.play).not.toHaveBeenCalled();
+  view.unmount();
+});
 
 test.each([100, 500])('cached hazard with %sms remaining pays actual first-frame transit', async ttl => {
   const view = await setup();

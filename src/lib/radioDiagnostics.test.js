@@ -51,7 +51,9 @@ test('observed waits are independent of HTTP requests, real responses and media 
   observeRadioPreparation(wait, 'ready', 601);
   observeRadioMedia(wait, { attempt_id: 'synthetic:1' });
   expect(snapshotRadioWait(wait)).toMatchObject({ observations: 197,
-    preparation: { requests: 2, responses: 1, media_attempts: 1, response_ms: 600, elapsed_clock: 'wall_ms' } });
+    preparation: { requests: 2, responses: 1, media_attempts: 1, response_ms: 600,
+      first_requested_ms: 1, first_response_ms: 600, first_ended_ms: 100, ready_ms: 601,
+      elapsed_clock: 'wall_ms' } });
 });
 
 test('scope observations distinguish disabled, no candidate and push-dispatch skip without inventing polls', () => {

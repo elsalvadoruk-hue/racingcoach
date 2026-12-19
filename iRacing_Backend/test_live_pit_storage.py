@@ -31,7 +31,7 @@ class PitStorageTests(unittest.TestCase):
     def make_live(self):
         noop = SimpleNamespace(ingest=lambda *args: None)
         live = SimpleNamespace(
-            lock=threading.RLock(), thread=None, stop_event=threading.Event(), _loop=lambda: None,
+            lock=threading.RLock(), thread=None, stop_event=threading.Event(), _loop=Mock(return_value=None),
             speech_window_cache=Mock(), timing_log=Mock(), driving_learning=Mock(), formation_archive=Mock(),
             traffic_log=Mock(), _flush_timing=Mock(), pit_knowledge=self.store,
             lap_sectors=noop, damage=noop, tyres=SimpleNamespace(ingest=lambda s: s['wear']),
@@ -55,6 +55,7 @@ class PitStorageTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.store.flush())
         warning.assert_called_once()
+        live._loop.assert_called_once_with(monitor=True)
 
     def test_unreadable_or_incompatible_json_is_preserved(self):
         for raw in (b'[' * 5000 + b']' * 5000, b'{', b'\xff', b'{"version":2}', b'{"version":1,"tracks":[]}'):
@@ -125,6 +126,8 @@ class PitStorageTests(unittest.TestCase):
         live = self.make_live()
         LiveTelemetry.start(live)
         self.addCleanup(LiveTelemetry.stop, live)
+        live.thread.join(1)
+        live._loop.assert_called_once_with(monitor=True)
         self.assertIsNotNone(self.store.data)
         started, release = threading.Event(), threading.Event()
         writes = []

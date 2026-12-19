@@ -1,5 +1,6 @@
 """Worker, lifecycle and publication integration; no game or audio calls."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -25,6 +26,32 @@ class ShadowWorkerTests(unittest.TestCase):
     def result(self):
         return dict(rows=[deepcopy(self.row)],observations=[{'peak_deg':3.}],reason_codes=['ORIGIN_UNVERIFIED'])
 
+    def test_readiness_only_cleans_history_for_present_corner_window_and_phase(self):
+        from slip_history import clean_pass, digest
+        from test_slip_practical import observations
+        rows = observations(40)
+        for index, item in enumerate(rows[:-1]):
+            if index % 3 == 0:
+                item['corner'] = digest('other')
+            elif index % 3 == 1:
+                item['phase'] = 'exit'
+        latest = rows[-1]
+        def check(history):
+            shadow = SlipShadow()
+            job = shadow.job('run', self.batch(), {}, {})
+            shadow.rows = {row['id']:row for row in map(clean_pass, history)}
+            response = dict(self.result(), rows=[latest])
+            with patch('slip_shadow.analyze_live_pass', return_value=response), \
+                 patch('slip_practical.clean_pass', wraps=clean_pass) as calls:
+                shadow.process(job)
+                result = shadow.view()['latest']['readiness']
+                return result, calls.call_count
+
+        matching = [row for row in rows[:-1] if row['corner']==latest['corner'] and row['phase']==latest['phase']]
+        filtered, count = check(matching)
+        self.assertTrue(filtered[0]['coaching']['actions'])
+        self.assertEqual(check(rows[:-1]), (filtered, count))
+
     def test_completed_lap_only_changes_traversal_quality_not_physical_verification(self):
         self.row['checks'].update(origin_verified=False,geometry_verified=False)
         key=(self.row['session'],self.row['lap'])
@@ -45,6 +72,98 @@ class ShadowWorkerTests(unittest.TestCase):
         self.shadow.job('run',dict(invalidate_laps=(key,)),{}, {})
         with patch('slip_shadow.analyze_live_pass',return_value=self.result()):self.shadow.process(job)
         self.assertEqual(self.shadow.view(details=True)['passes'][0]['validity'],'INVALID')
+
+    def test_repeated_lap_failure_retracts_immediately_but_only_refreshes_diagnostics(self):
+        key = self.row['session'], self.row['lap']
+        invalid = dict(invalidate_laps=(key,))
+        producer = dict(generation=3, paused=False, blocked=False)
+        with patch('slip_shadow.monotonic', return_value=10.) as clock:
+            self.shadow.job('run', {}, {}, producer)
+            self.shadow.rows['test'] = self.row
+            self.assertIsNotNone(self.shadow.job('run', invalid, {}, producer))
+            self.assertEqual(self.shadow.view(details=True)['passes'][0]['validity'], 'INVALID')
+            self.shadow.publication = {'serial': 5}
+            self.shadow.question = {'lap': key[1]}
+            clock.return_value = 14.999
+            safety = dict(unknown_reasons=['SIGNAL_LOST'])
+            repeated = self.shadow.job('run', invalid, safety, dict(producer, buffered=8))
+            self.assertIsNotNone(repeated)
+            self.assertTrue(repeated.refresh_only)
+            safety['unknown_reasons'].clear()
+            repeated.safety['unknown_reasons'].clear()
+            self.assertIsNone(self.shadow.publication)
+            self.assertIsNone(self.shadow.question)
+            self.assertEqual(self.shadow.view()['safety']['unknown_reasons'], ['SIGNAL_LOST'])
+            self.assertEqual(self.shadow.view()['producer']['buffered'], 8)
+            clock.return_value = 15.
+            self.assertFalse(self.shadow.job('run', invalid, {}, producer).refresh_only)
+            self.assertFalse(self.shadow.job('run', dict(invalid, jobs=(self.window,)), {}, producer).refresh_only)
+            self.assertFalse(self.shadow.job('run', dict(invalid, completed_laps=(key,)), {}, producer).refresh_only)
+            self.assertFalse(self.shadow.job('run', invalid, {}, dict(producer, paused=True)).refresh_only)
+            self.assertFalse(self.shadow.job('run', invalid, {}, dict(producer, blocked=True)).refresh_only)
+            self.assertFalse(self.shadow.job('run', dict(invalidate_laps=((key[0],key[1]+1),)), {}, producer).refresh_only)
+            self.assertFalse(self.shadow.job('new', invalid, {}, producer).refresh_only)
+
+    def test_full_queue_does_not_suppress_retry_of_first_invalidation(self):
+        from driving_service import DrivingLearningService
+        import queue
+        service = DrivingLearningService()
+        self.addCleanup(service.close)
+        shadow = service.slip_shadow
+        invalid = dict(invalidate_laps=(('test', 1),))
+        with patch('slip_shadow.monotonic', return_value=1.):
+            with patch.object(service.slip_queue, 'put_nowait', side_effect=queue.Full):
+                service._submit_slip_shadow(shadow.job('run', invalid, {}, {}))
+            self.assertEqual(shadow.dropped, 1)
+            self.assertFalse(shadow.job('run', invalid, {}, {}).refresh_only)
+            self.assertTrue(shadow.job('run', invalid, {}, {}).refresh_only)
+
+    def test_repeat_after_dropped_completion_promotes_only_valid_lap(self):
+        key = self.row['session'], self.row['lap']
+        invalid = dict(invalidate_laps=((key[0], key[1]+1),))
+        with patch('slip_shadow.monotonic', return_value=1.):
+            shadow = self.shadow
+            shadow.process(shadow.job('run', invalid, {}, {}))
+            shadow.rows['valid'] = self.row
+            shadow.job('run', dict(completed_laps=(key,)), {}, {})  # Not queued.
+            job = shadow.job('run', invalid, {}, {})
+            self.assertTrue(job.refresh_only)
+            shadow.process(job)
+            self.assertEqual(shadow.rows['valid']['validity'], 'VALID')
+            shadow.job('run', dict(invalidate_laps=(key,)), {}, {})
+            self.assertEqual(shadow.rows['valid']['validity'], 'INVALID')
+
+    def test_lap_tracking_stays_bounded_and_detached_on_long_runs(self):
+        for lap in range(400):
+            key = ('session', lap)
+            self.shadow.job('run', dict(invalidate_laps=(key,), completed_laps=(key,)), {}, {})
+        expected = {('session', lap) for lap in range(144, 400)}
+        self.assertEqual(self.shadow.invalidated, expected)
+        self.assertEqual(self.shadow.completed, expected)
+        _, _, snapshot = self.shadow.invalidation_context()
+        self.shadow.reset()
+        self.assertEqual(set(snapshot), expected)
+        self.assertFalse(self.shadow.invalidated)
+
+    def test_repeated_invalidation_always_refreshes_coaching_when_stint_changes(self):
+        from driving_service import DrivingLearningService
+        with tempfile.TemporaryDirectory() as folder:
+            service = DrivingLearningService()
+            shadow = service.slip_shadow
+            shadow.path = Path(folder)/'shadow.json'
+            invalid = dict(invalidate_laps=(('session', 1),))
+            try:
+                with patch('slip_shadow.monotonic', return_value=2.), \
+                     patch.object(shadow, '_save') as save, \
+                     patch.object(service.slip_coaching, 'process') as coach:
+                    for stint in (1, 2, 3, 3):
+                        source = dict(practical_stint_id=stint, generation=1)
+                        service._submit_slip_shadow(shadow.job('run', invalid, {}, source))
+                        service.slip_queue.join()
+                    self.assertEqual(coach.call_count, 4)
+                    self.assertEqual(save.call_count, 1)
+            finally:
+                service.close()
 
     def test_reset_during_worker_analysis_never_publishes_old_run(self):
         job=self.shadow.job('old',self.batch(),{}, {})
@@ -80,9 +199,102 @@ class ShadowWorkerTests(unittest.TestCase):
                 self.shadow.reset()
                 raise OSError('old write failed')
             with patch('slip_shadow.analyze_live_pass',return_value=self.result()), \
-                 patch.object(Path,'write_bytes',side_effect=fail_after_reset):
+                 patch('slip_shadow.os.replace',side_effect=fail_after_reset) as attempted:
                 self.shadow.process(job)
+            attempted.assert_called_once()
             self.assertIsNone(self.shadow.view()['failure'])
+
+    def test_diagnostic_replace_failure_preserves_file_and_removes_only_owned_temporary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shadow = self.shadow
+            path = shadow.path = Path(folder)/'shadow.json'
+            path.write_bytes(b'previous')
+            other = path.with_name(path.name + '.tmp')
+            other.write_bytes(b'unrelated')
+            value = shadow.view(details=True)
+            with patch('slip_shadow.os.replace', side_effect=OSError('busy')):
+                shadow._save(value)
+            self.assertEqual(shadow.failure, 'SLIP_SHADOW_SAVE_FAILED')
+            self.assertEqual(path.read_bytes(), b'previous')
+            self.assertEqual(other.read_bytes(), b'unrelated')
+            self.assertEqual(set(path.parent.iterdir()), {path,other})
+
+    def test_slow_rolling_diagnostic_discarded_if_run_reset_before_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shadow = self.shadow
+            path = shadow.path = Path(folder)/'shadow.json'
+            path.write_bytes(b'previous')
+            value = shadow.view(details=True)
+            dump = json.dumps
+            def reset(*args, **kw):
+                if shadow.generation == value['generation']:
+                    shadow.reset()
+                return dump(*args, **kw)
+            with patch('slip_shadow.json.dumps', side_effect=reset):
+                shadow._save(value)
+            self.assertGreater(shadow.generation, value['generation'])
+            self.assertIsNone(shadow.failure)
+            self.assertEqual(path.read_bytes(), b'previous')
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_diagnostic_creation_short_write_and_invalid_number_keep_previous_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shadow = self.shadow
+            path = shadow.path = Path(folder)/'shadow.json'
+            path.write_bytes(b'previous')
+            value = shadow.view(details=True)
+
+            def short_write(**kwargs):
+                stream = tempfile.NamedTemporaryFile(**kwargs)
+                stream.write = lambda block: 0
+                return stream
+
+            for error in (OSError('denied'), short_write):
+                shadow.failure = None
+                with patch('slip_shadow.NamedTemporaryFile', side_effect=error):
+                    shadow._save(value)
+                self.assertEqual(shadow.failure, 'SLIP_SHADOW_SAVE_FAILED')
+                self.assertEqual(path.read_bytes(), b'previous')
+                self.assertEqual(list(path.parent.iterdir()), [path])
+            value['passes'] = [self.row] * 33 + [{'x':float('nan')}]
+            with self.assertRaises(ValueError):
+                shadow._save(value)
+            self.assertEqual(path.read_bytes(), b'previous')
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_rolling_diagnostic_writes_bounded_chunks_and_enforces_exact_byte_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shadow = self.shadow
+            path = shadow.path = Path(folder)/'shadow.json'
+            value = shadow.view(details=True)
+            value['passes'] = [dict(self.row, label='시작점', lap=i) for i in range(500)]
+            value['attempts'] = [{'n':n} for n in range(75)]
+            value['recent'] = [{'count':j} for j in range(33)]
+            def encoded():
+                return json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+
+            raw = encoded()
+            self.assertGreater(len(raw), 300_000)
+            calls = []
+            dump = json.dumps
+            def measure(*args, **kwargs):
+                result = dump(*args, **kwargs)
+                calls.append(len(result.encode()))
+                return result
+            with patch('slip_shadow.json.dumps', side_effect=measure):
+                shadow._save(value)
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertLess(max(calls), 250_000)
+            value['padding'] = ''
+            value['padding'] = 'a' * (4_000_000-len(encoded()))
+            shadow._save(value)
+            self.assertIsNone(shadow.failure)
+            self.assertEqual(path.read_bytes(), encoded())
+            value['padding'] += 'x'
+            shadow._save(value)
+            self.assertEqual(shadow.failure, 'SLIP_SHADOW_SIZE_LIMIT')
+            self.assertEqual(path.stat().st_size, 4_000_000)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
 
 class PublicationTests(unittest.TestCase):

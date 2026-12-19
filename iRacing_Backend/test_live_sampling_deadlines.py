@@ -1,6 +1,7 @@
 """Exercise the real collector loop with synthetic time and its existing SDK."""
 import math
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -35,29 +36,35 @@ class SyntheticStop:
 
 class LiveSamplingDeadlineTests(unittest.TestCase):
     def run_loop(self,*,game='lmu',ticks=12,tick_cost=.007,hotkey_cost=.004,
-                 results=None,costs=None,quantum=None,games=None):
+                 results=None,costs=None,quantum=None,games=None,coarse=False,precise=False):
         clock=SyntheticClock()
         stop=SyntheticStop(clock,quantum)
         sdk=SimpleNamespace(game=game,shutdown=Mock())
         live=LiveTelemetry.__new__(LiveTelemetry)
         live.sdk_factory=Mock(return_value=sdk)
         live.stop_event=stop
+        live.overlay_updated=threading.Event()
         live._logged_failure=-math.inf
         live._reset_live=Mock()
         observed=[]
+        signals=[]
 
         def hotkey():
+            if len(stop.waits) > ticks * 3:
+                self.fail('collector did not reach the requested number of ticks')
             clock.now+=hotkey_cost
 
         def tick(connected_sdk):
-            self.assertIs(connected_sdk,sdk)
             index=len(observed)
+            observed.append(clock.now)
+            if len(observed)>=ticks:
+                stop.stopped=True
+            if index:
+                signals.append(live.overlay_updated.is_set())
+                live.overlay_updated.clear()
             if games is not None:
                 sdk.game=games[index]
-            observed.append(clock.now)
             clock.now+=(costs[index] if costs is not None else tick_cost)
-            if len(observed)==ticks:
-                stop.stopped=True
             result=results[index] if results is not None else True
             if isinstance(result,Exception):
                 raise result
@@ -65,13 +72,51 @@ class LiveSamplingDeadlineTests(unittest.TestCase):
 
         live._poll_hotkey=Mock(side_effect=hotkey)
         live._tick=Mock(side_effect=tick)
-        with patch('live_telemetry.time.monotonic',side_effect=clock.monotonic), \
+        stop.sleeps = []
+        def sample_sleep(seconds):
+            stop.sleeps.append(seconds)
+            if precise == 'fail':
+                raise OSError('timer unavailable')
+            clock.now += seconds
+
+        def monotonic():
+            return math.floor(clock.now*64)/64 if coarse else clock.now
+
+        with patch('live_telemetry.time.monotonic',side_effect=monotonic), \
+             patch('live_telemetry.perf_counter',side_effect=clock.monotonic), \
+             patch('live_telemetry._sample_sleep',sample_sleep if precise else None), \
              patch('live_telemetry.logger'):
             live._loop()
         live.sdk_factory.assert_called_once_with()
+        self.assertTrue(all(call.args[0] is sdk for call in live._tick.call_args_list))
         self.assertEqual(live._poll_hotkey.call_count,ticks)
         self.assertEqual(live.state,'STOPPED')
+        self.assertEqual(signals+[live.overlay_updated.is_set()], [True]*ticks)
         return observed,stop,sdk,live
+
+    def test_active_deadlines_avoid_quantized_clock_and_event_wait(self):
+        for game in ('iracing', 'lmu'):
+            with self.subTest(game=game):
+                observed,stop,_,_=self.run_loop(game=game,ticks=90,quantum=1/64,coarse=True,precise=True)
+                self.assertEqual(len(stop.sleeps),89)
+                # Only the final, already stopped iteration uses Event.wait.
+                self.assertEqual(len(stop.waits),1)
+                self.assertTrue(all(0 < seconds <= 1/30 for seconds in stop.sleeps))
+                for a,b in zip(observed,observed[1:]):
+                    self.assertAlmostEqual(b-a,1/30,places=9)
+
+    def test_precise_wait_keeps_backoff_interruptible_and_does_not_delay_requested_stop(self):
+        for result,backoff in ((None,[.5]), (False,[1.]), (ValueError(),[1.,1/30])):
+            with self.subTest(result=result):
+                _,stop,_,_=self.run_loop(ticks=3,results=[result,True,True],precise=True)
+                self.assertEqual(stop.waits[:len(backoff)],backoff)
+                self.assertEqual(len(stop.sleeps),1)
+                self.assertAlmostEqual(stop.sleeps[0],1/30-.011,places=9)
+
+    def test_unavailable_timer_reverts_to_interruptible_wait(self):
+        observed,stop,_,_=self.run_loop(precise='fail',ticks=6)
+        self.assertEqual(len(stop.sleeps),1)
+        self.assertAlmostEqual(observed[-1]-observed[0],5/30,places=9)
 
     def test_lmu_deadlines_include_existing_hotkey_and_tick_work_in_the_sample_period(self):
         observed,stop,sdk,_=self.run_loop()

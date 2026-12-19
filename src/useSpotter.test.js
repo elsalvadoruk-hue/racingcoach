@@ -80,6 +80,15 @@ test.each(['banter', 'oval'])('%s candidates are observed once without audio, re
   expect(fetch.mock.calls.filter(([url]) => url.includes('/render') || url.includes('/ack'))).toHaveLength(0);
 });
 
+test('routine radio path observations retain the backend version', async () => {
+  const recordDelivery = jest.fn();
+  recordDelivery.observePath = jest.fn();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  send(sockets[0], radioFrame([], true, { backend_version: '2.8.0' }));
+  expect(recordDelivery.observePath).toHaveBeenCalledWith(expect.objectContaining({ backend_version: '2.8.0' }), 'no_candidate');
+});
+
 test('an optional shadow observer failure leaves overlap warnings working', async () => {
   const recordDelivery = jest.fn();
   recordDelivery.observeBanter = () => { throw Error('synthetic'); };
@@ -665,6 +674,313 @@ const radioEvent = (key, extra = {}) => ({ id: `run:${key}`, serial: 1, key, tex
 const radioFrame = (events, quiet = true, extra = {}) => frame(1, null, { serial: 0,
   radio: { connected: true, run_id: 'run', events, quiet, workload_in_s: 8, source_age_s: 0,
     lap_window: { safe: quiet, traffic: 'CLEAR' } }, ...extra });
+
+const opening = () => radioEvent('formation_brief', { engineer: 'race', priority: 1, brief: true,
+  text: '45분 경기. 클래스 7위.', expires_in_ms: 20000, formation_opening: true });
+const intro = event => ({ event: { ...event, text: '무전 연결됐습니다.', spoken_text: '무전 연결됐습니다.',
+  speech_source: 'prepared_fallback' }, audio_timing: lapTiming, audio_base64: 'intro', audio_fallback_key: 'formation_intro' });
+const renderURLs = () => global.fetch.mock.calls.map(([url]) => url).filter(url => url.includes('/render'));
+const reply = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+const formationTick = async (events, delay = 0, quiet = true) => {
+  await act(async () => jest.advanceTimersByTime(delay));
+  await act(async () => send(sockets[sockets.length - 1], radioFrame(events, quiet)));
+};
+
+test('8s formation timeout uses one prepared intro, survives a hold and ignores late original audio', async () => {
+  jest.useFakeTimers();
+  const event = opening(), recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  let late;
+  global.fetch = jest.fn().mockImplementationOnce(() => new Promise(resolve => { late = resolve; }))
+    .mockResolvedValue(reply(intro(event)));
+  await formationTick([event]);
+  for (let i = 0; i < 33; i += 1) await formationTick([event], 250);
+  expect(renderURLs()).toHaveLength(1);
+  await formationTick([event], 250, false);
+  expect(renderURLs()[1]).toMatch(/prepared=1&formation_fallback=1/);
+  expect(audio.play).not.toHaveBeenCalled();
+  await act(async () => late(reply({ event, audio_base64: 'late-detailed' })));
+  await formationTick([event], 250);
+  for (let i = 0; i < 6; i += 1) await formationTick([event], 250);
+  expect(renderURLs()).toHaveLength(2);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  expect(audio.play).toHaveBeenCalledWith('intro', 'audio/mpeg', expect.objectContaining({ rate: 1.15 }));
+  expect(result.current.view.last_text).toBe('무전 연결됐습니다.');
+  const [details] = recordDelivery.mock.calls.find(([, status]) => status === 'started');
+  expect(details.waiting.preparation).toMatchObject({ requests: 2, responses: 1, media_attempts: 1,
+    formation_fallback: true, formation_fallback_reason: 'timeout', first_ended_ms: 8000, ready_ms: 8500 });
+  expect(details.rendered_audio).toMatchObject({ source: 'prepared_fallback', retained_parts: 1 });
+});
+
+test.each(['prepared miss', 'busy'])('formation keeps details after a %s without treating it as a failure', async kind => {
+  jest.useFakeTimers();
+  const event = opening();
+  audio.audioBusy = jest.fn(() => kind === 'prepared miss');
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  global.fetch = jest.fn().mockResolvedValueOnce(reply({ busy: true, prepared_unavailable: kind === 'prepared miss' }))
+    .mockImplementation(async url => reply(url.includes('formation_fallback') ? intro(event) : { event, audio_base64: 'details' }));
+  await formationTick([event]);
+  expect(renderURLs()[0].includes('prepared=1')).toBe(kind === 'prepared miss');
+  audio.audioBusy.mockReturnValue(false);
+  await formationTick([event], 500);
+  expect(renderURLs()).toHaveLength(2);
+  expect(renderURLs()[1]).toMatch(/\/render$/);
+  expect(audio.play.mock.calls[0][0]).toBe('details');
+});
+
+test.each(['removed', '400', '422', 'bad fallback', 'green', 'muted', 'voice edit', 'twice failed'])(
+  'formation retries cannot restart after %s', async reason => {
+    jest.useFakeTimers();
+    const event = opening();
+    const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio));
+    await enable(result);
+    const terminal = ['removed', '400', '422'].includes(reason);
+    global.fetch = jest.fn(async url => {
+      if (!url.includes('/render')) return reply(manifest);
+      if (terminal) return reply({ event: null }, Number(reason) || 200);
+      if (renderURLs().length === 1 || reason === 'twice failed') return reply({}, 503);
+      return reply(reason === 'bad fallback' ? { ...intro(event), audio_fallback_key: 'wrong' } : intro(event));
+    });
+    await formationTick([event]);
+    if (reason === 'muted') { audio.muted = true; rerender(); }
+    if (reason === 'voice edit') await act(async () => result.current.changeSettings({ voice: 'Schedar' }));
+    await formationTick(reason === 'green' ? [] : [event], 500);
+    audio.muted = false; rerender();
+    await formationTick([event], 1500);
+    expect(renderURLs()).toHaveLength(['bad fallback', 'twice failed'].includes(reason) ? 2 : 1);
+    expect(audio.play).not.toHaveBeenCalled();
+  });
+
+test.each(['503', 'synthesis failure'])('LMU formation recovers from %s after switching games', async reason => {
+  jest.useFakeTimers();
+  let context = { selectedGame: 'iracing', activeGame: 'iracing', liveGame: 'iracing' };
+  const wrapper = ({ children }) => <GameContext.Provider value={context}>{children}</GameContext.Provider>;
+  const { result, rerender } = renderHook(() => useSpotter(fixtureApi, audio), { wrapper });
+  await enable(result);
+  context = { selectedGame: 'lmu', activeGame: 'lmu', liveGame: 'lmu' };
+  rerender();
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  const event = opening();
+  global.fetch = jest.fn().mockResolvedValueOnce(reason === '503' ? reply({}, 503)
+    : reply({ detail: { code: 'formation_preparation_failed' } }, 422)).mockResolvedValue(reply(intro(event)));
+  await formationTick([event]);
+  await formationTick([event], 500);
+  expect(renderURLs()[1]).toContain('formation_fallback=1');
+  expect(audio.play).toHaveBeenCalledTimes(1);
+});
+
+test('formation audio completed during overlap stays prepared until a safe frame', async () => {
+  jest.useFakeTimers();
+  const event = opening();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  let complete;
+  global.fetch = jest.fn(() => new Promise(resolve => { complete = resolve; }));
+  await formationTick([event]);
+  send(sockets[0], radioFrame([event], false, { occupied: true, state: 2, raw_state: 2 }));
+  await act(async () => complete(reply({ event, audio_base64: 'details' })));
+  expect(audio.play).not.toHaveBeenCalled();
+  await formationTick([event], 250);
+  expect(renderURLs()).toHaveLength(1);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+});
+
+test('a formation network failure during overlap defers the single fallback to a clear frame', async () => {
+  jest.useFakeTimers();
+  const event = opening(), recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  let reject;
+  global.fetch = jest.fn().mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockResolvedValue(reply(intro(event)));
+  await formationTick([event]);
+  const occupiedFrame = radioFrame([event], false, { occupied: true, state: 2, raw_state: 2 });
+  send(sockets[0], occupiedFrame);
+  await act(async () => reject(new Error('synthetic network failure')));
+  await act(async () => jest.advanceTimersByTime(500));
+  send(sockets[0], occupiedFrame);
+  expect(renderURLs()).toHaveLength(1);
+  expect(audio.play).not.toHaveBeenCalled();
+  await formationTick([event], 100);
+  expect(renderURLs()[1]).toContain('formation_fallback=1');
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  const [details] = recordDelivery.mock.calls.find(([, status]) => status === 'started');
+  expect(details.waiting.preparation.formation_fallback_reason).toBe('network_error');
+});
+
+test('a fallback in flight cannot outlive its formation event', async () => {
+  jest.useFakeTimers();
+  const event = opening();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  let late;
+  global.fetch = jest.fn().mockResolvedValueOnce(reply({}, 503))
+    .mockImplementation(() => new Promise(resolve => { late = resolve; }));
+  await formationTick([event]);
+  await formationTick([event], 500);
+  expect(renderURLs()[1]).toContain('formation_fallback=1');
+  await formationTick([], 100);
+  await act(async () => late(reply(intro(event))));
+  await formationTick([event], 100);
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(renderURLs()).toHaveLength(2);
+});
+
+test('pre-start media recovery keeps the original detail, never requests a formation fallback', async () => {
+  jest.useFakeTimers();
+  const event = opening();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  global.fetch = jest.fn(async () => reply({ event, audio_base64: 'details' }));
+  const decline = async (_, mime, options) => { options.onStatus('failed', 'play_error', { started: false }); return false; };
+  audio.play.mockImplementationOnce(decline).mockImplementationOnce(decline);
+  await formationTick([event]);
+  await formationTick([event], 500);
+  for (let i = 0; i < 4; i += 1) await formationTick([event], 250);
+  expect(audio.play).toHaveBeenCalledTimes(3);
+  expect(renderURLs()).toHaveLength(1);
+  expect(renderURLs().some(url => url.includes('formation_fallback'))).toBe(false);
+});
+
+test.each(['failed', 'interrupted', 'cancelled'])('the server owns the next control attempt after %s', async outcome => {
+  const event = radioEvent('control_tc_wheelspin', { group: 'control_advice', control_attempt: 1,
+    control_parts: 1, control_window: 'straight',
+    engineer: 'coach', prepared_only: true, expires_in_ms: 3000 });
+  let clock = 1000000;
+  const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const recordDelivery = jest.fn();
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () =>
+    url.endsWith('/render') ? { event, audio_base64: 'lap', audio_timing: lapTiming } : manifest }));
+  if (outcome !== 'interrupted') audio.play.mockImplementation(async (_, mime, options) => {
+    options.onStatus(outcome, outcome === 'failed' ? 'play_error' : 'preempted', { started: false });
+    return false;
+  });
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  try {
+    await enable(result);
+    const driving = (session_time, distance_pct, events) => {
+      const message = radioFrame(events);
+      message.sent_at = clock / 1000;
+      Object.assign(message.radio, { session_time, distance_pct, lap_number: 3 });
+      send(sockets[0], message);
+    };
+    driving(15, .3, []);
+    clock += 50;
+    driving(15.05, .301, [event]);
+    await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    if (outcome === 'interrupted') act(() => audio.play.mock.calls[0][2].onStatus('interrupted', 'preempted'));
+    clock += 1500;
+    await act(async () => driving(15.1, .302, [event]));
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(1);
+    expect(recordDelivery.mock.calls.some(([d, s, r]) => d.event_id === event.id && s === outcome
+      && r === (outcome === 'failed' ? 'control_start_failed' : 'preempted'))).toBe(true);
+  } finally { now.mockRestore(); unmount(); }
+});
+
+test.each(['busy','removed','swapped','incomplete'])('a %s control render cannot authorize new media on the same id', async change => {
+  const event = radioEvent('control_tc_wheelspin', { group: 'control_advice', control_attempt: 1,
+    control_parts: 1, control_window: 'straight', engineer: 'coach', prepared_only: true, expires_in_ms: 3000 });
+  let clock = 1000000;
+  const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const recordDelivery = jest.fn();
+  const media = { event, audio_base64: 'one', audio_timing: lapTiming };
+  const bad = { busy: { busy: true }, removed: { event: null }, swapped: { ...media, event: { ...event, id: 'run:other' } },
+    incomplete: { ...media, dropped_parts: 1 } }[change];
+  let calls = 0;
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () =>
+    url.includes('/render') ? (++calls === 1 ? bad : media) : manifest }));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  const tick = async events => {
+    clock += 50;
+    const message = radioFrame(events);
+    message.sent_at = clock / 1000;
+    Object.assign(message.radio, { session_time: clock / 1000, distance_pct: .1 + (clock - 1000000) / 100000,
+      lap_number: 2, workload_in_s: 12, control_workload_in_s: 12 });
+    await act(async () => send(sockets[0], message));
+  };
+  try {
+    await enable(result);
+    await tick([]);
+    await tick([event]);
+    await tick([event]);
+    await tick([event]);
+    expect(calls).toBe(1);
+    expect(audio.play).not.toHaveBeenCalled();
+    const sent = recordDelivery.mock.calls.filter(([row]) => row.event_id === event.id);
+    expect(sent).toHaveLength(1);
+    expect(sent[0][1]).toBe(change === 'busy' ? 'failed' : 'cancelled');
+    expect(sent[0][0].playback.started).toBe(false);
+  } finally { now.mockRestore(); unmount(); }
+});
+
+test.each(['withdrawn', 'expired'])('a %s control attempt cannot restart from an old queue snapshot', async outcome => {
+  const event = radioEvent('control_tc_wheelspin', { group: 'control_advice', control_attempt: 1,
+    control_parts: 2, control_window: 'straight', engineer: 'coach', prepared_only: true, expires_in_ms: 3000 });
+  let clock = 1000000, active = event;
+  const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const recordDelivery = jest.fn();
+  const timing = { ...lapTiming, duration_s: 3.28, part_seconds: [1.37, 1.91],
+    part_sha256: ['a'.repeat(64), 'b'.repeat(64)] };
+  global.fetch = jest.fn(async url => ({ ok: true, json: async () => url.includes('/render')
+    ? { event: active, audio_parts: ['corner', 'trial'], audio_timing: timing } : manifest }));
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  const tick = async (events, ms, lead = 12) => {
+    clock += ms;
+    const message = radioFrame(events);
+    message.sent_at = clock / 1000;
+    Object.assign(message.radio, { session_time: clock / 1000, distance_pct: .1 + (clock - 1000000) / 100000,
+      lap_number: 2, workload_in_s: 12, control_workload_in_s: lead });
+    await act(async () => send(sockets[0], message));
+  };
+  try {
+    await enable(result);
+    await tick([], 0);
+    await tick([event], 50, 3);
+    expect(audio.play).not.toHaveBeenCalled();
+    await tick([], outcome === 'expired' ? 3020 : 50);
+    expect(recordDelivery.mock.calls.filter(([details, status]) => details.event_id === event.id
+      && status === (outcome === 'expired' ? 'expired' : 'cancelled'))).toHaveLength(1);
+    await tick([event], 50);
+    await tick([event], 50);
+    expect(audio.play).not.toHaveBeenCalled();
+    if (outcome === 'expired') {
+      active = { ...event, serial: 2, id: 'run:retry', control_attempt: 2 };
+      await tick([], 1100);
+      await tick([active], 50);
+      await tick([active], 50);
+      expect(audio.play).toHaveBeenCalledTimes(1);
+      expect(audio.play.mock.calls[0][0]).toEqual(['corner', 'trial']);
+    }
+  } finally { now.mockRestore(); unmount(); }
+});
+
+test.each(['busy', 'offline'])('muting during control preparation vetoes a %s retry', async failure => {
+  const event = radioEvent('control_abs_more', { group: 'control_advice', control_attempt: 1,
+    control_parts: 2, control_window: 'straight', engineer: 'coach', prepared_only: true, expires_in_ms: 3000 });
+  let reply;
+  const recordDelivery = jest.fn();
+  global.fetch = jest.fn(async url => url.includes('/render')
+    ? new Promise((resolve, reject) => { reply = () => failure === 'offline' ? reject(new Error('offline'))
+      : resolve({ ok: true, json: async () => ({ busy: true }) }); })
+    : { ok: true, json: async () => manifest });
+  const { result, unmount, rerender } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  try {
+    await enable(result);
+    const message = radioFrame([event]);
+    message.sent_at = Date.now() / 1000;
+    await act(async () => send(sockets[0], message));
+    expect(reply).toBeDefined();
+    audio.muted = true;
+    rerender();
+    await act(async () => reply());
+    expect(audio.play).not.toHaveBeenCalled();
+    const status = recordDelivery.mock.calls.filter(([row]) => row.event_id === event.id).map(([,s]) => s);
+    expect(status).toEqual(['muted']);
+  } finally { unmount(); }
+});
 
 test('off-course calls use the passage budget and never repeat a car already heard at the five-second transition', async () => {
   const { result } = renderHook(() => useSpotter(fixtureApi, audio));

@@ -153,7 +153,7 @@ class VoiceNoteStore:
                     found[row['id']] = json.loads(row['recent_json']) if row['recent_json'] else []
         return found
 
-    def record_session_health(self, run_id, identity, event, *, control_trials=None):
+    def record_session_health(self, run_id, identity, event, *, control_trials=None, read_gaps=None):
         from session_health import MAX_RUNS, retain_samples
         with self.connect(timeout=.1) as db:
             db.execute('BEGIN IMMEDIATE')
@@ -162,6 +162,22 @@ class VoiceNoteStore:
                 'poll_seconds': 2, 'heartbeat_seconds': 30, 'samples': [], 'dropped_samples': 0}
             if control_trials is not None:
                 started, ended, health['control_trials'] = control_trials
+            elif read_gaps is not None:
+                rows = [*read_gaps['active']]
+                if read_gaps['unavailable']:
+                    rows.append(read_gaps['unavailable'])
+                # A run may contain both scheduled-gap rows and standalone
+                # slow LMU reads. Take the union so the latter are not lost
+                # merely because one normal gap was also recorded.
+                lmu_rows = [row for name in ('lmu_reads', 'lmu_source_reads') for row in read_gaps.get(name, [])
+                            if isinstance(row, dict) and isinstance(row.get('started_at'), (int, float))]
+                extents = ([(r['previous_started_at'], r['started_at']) for r in rows]
+                           + [(row['started_at'], row['started_at']) for row in lmu_rows])
+                if not extents:
+                    return
+                started = min(pair[0] for pair in extents)
+                ended = max(pair[1] for pair in extents)
+                health['read_gaps'] = read_gaps
             else:
                 started = ended = event['at']
                 health['samples'].append(dict(event))

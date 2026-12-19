@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from copy import deepcopy
+from hashlib import sha256
 import json
 import math
 import re
@@ -41,7 +42,13 @@ ACTION_TEXT = {
 
 
 def finite(value):
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def unique(rows):
@@ -176,6 +183,32 @@ def _pattern(rows, feature, minimum, low_action, high_action=None):
                 observed_range=[round(min(observed), 3), round(max(observed), 3)])
 
 
+def repeated_setting_order(pairs):
+    """Reject one-way changes and interleaved discovery/validation samples."""
+    if len(pairs) < 4:
+        return False
+    timeline = []
+    laps = set()
+    for pair in pairs:
+        if any(row.get('run') is None or finite(row.get('lap')) is None for row in pair):
+            return False
+        if pair[0].get('run') != pair[1].get('run') or abs(pair[0]['lap']-pair[1]['lap']) > 3:
+            return False
+        for side, row in enumerate(pair):
+            stamp = finite(row.get('ordinal'))
+            key = (row['run'], row['lap'])
+            if stamp is None or key in laps:
+                return False
+            laps.add(key)
+            timeline.append((stamp, side, key[0]))
+    cut = max(2,len(pairs)//2)*2
+    if max(r[0] for r in timeline[:cut]) >= min(r[0] for r in timeline[cut:]):
+        return False
+    timeline.sort(key=lambda r:r[0])
+    changes = {b[1]-a[1] for a,b in zip(timeline,timeline[1:]) if a[2]==b[2]}
+    return -1 in changes and 1 in changes
+
+
 def setting_outcome(pairs):
     if len(pairs) < 4:
         return None
@@ -186,8 +219,19 @@ def setting_outcome(pairs):
                   if finite(a['metrics'].get(metric)) is not None and finite(b['metrics'].get(metric)) is not None]
         if len(values) == len(pairs):
             deltas[metric] = round(median(values),4)
+    if not repeated_setting_order(pairs):
+        return dict(state='INCONCLUSIVE',pairs=len(pairs),causal=False,deltas_high_minus_low=deltas,
+                    reason='UNBALANCED_ORDER')
     if outcome:
-        return dict(outcome,deltas_high_minus_low=deltas)
+        side = 0 if outcome['preferred_low'] else 1
+        # A scalar time gain is insufficient to pick a driver setting. Require
+        # an independent, repeatable stability or exit-speed benefit as well.
+        winners = [(pair[side]['metrics'],pair[1-side]['metrics']) for pair in pairs]
+        if (all(all(finite(a.get(k)) is not None and finite(b.get(k)) is not None and a[k]<=b[k]
+                    for k in ('corrections','relifts')) for a,b in winners)
+                and all(a['end_speed'] >= b['end_speed']+1 or a['corrections']<b['corrections']
+                        or a['relifts']<b['relifts'] for a,b in winners)):
+            return dict(outcome,deltas_high_minus_low=deltas)
     # A consistent reduction in corrections/lifts may help stability even without time gain.
     cut = max(2,len(pairs)//2)
     for metric in ('corrections','relifts'):
@@ -214,7 +258,13 @@ def setting_outcome(pairs):
 
 
 def learn(rows):
+    """Validate external observations before fitting, including IBT analysis."""
     rows = [c for r in unique(rows)[-MAX_ROWS:] if (c := clean_row(r)) is not None]
+    return _fit_snapshot(rows)
+
+
+def _fit_snapshot(rows):
+    """Consume an owned, validated, deduplicated snapshot. Recheck age at fit time."""
     now = time.time()
     rows = [r for r in rows if 0 <= now-r['created'] <= RETENTION_S]
     for n, row in enumerate(rows):
@@ -262,7 +312,7 @@ def learn(rows):
                 text = (f'{control.upper()} 두 값의 시간·탈출·안정성에서 일관된 이득을 확인하지 못했습니다.' if preferred is None
                         else f'{control.upper()} {preferred:g} 사용 구간에서 반복 '+('안정성 이득이 관측됐습니다. 시간 개선은 미확인입니다.'
                              if outcome['state']=='STABILITY_CONFIRMED' else '시간 이득이 관측됐습니다.'))
-                result['settings'].append(dict(outcome, window=values[0]['window'], members=values[0].get('members', []),
+                result['settings'].append(dict(outcome, actionable=False, window=values[0]['window'], members=values[0].get('members', []),
                     control=control, values=[a,b], preferred_value=preferred,text=text))
     if any(item.get('state') in ('CONFIRMED','STABILITY_CONFIRMED') for key in ('technique', 'settings', 'chains', 'impacts') for item in result[key]):
         result['state'] = 'CONFIRMED'
@@ -316,24 +366,112 @@ def clean_row(row):
         result['settling_state']=state
     result['traffic'] = 'SOLO' if row.get('traffic') == 'SOLO' else 'UNKNOWN'
     result['setup'] = row.get('setup') if isinstance(row.get('setup'), str) and len(row['setup']) <= 96 and row['setup'].isalnum() else None
-    result['members'] = [s for s in row.get('members', []) if isinstance(s,str) and len(s) <= 24 and s.replace('_','').isalnum()][:3]
+    members = row.get('members', ())
+    if not isinstance(members, (list, tuple)):
+        return None
+    result['members'] = []
+    for member in members:
+        if isinstance(member, str) and len(member) <= 24 and member.replace('_', '').isalnum():
+            result['members'].append(member)
+            if len(result['members']) == 3:
+                break
     for k in ('ordinal', 'start_pct', 'end_pct', 'entry_pct'):
         result[k] = finite(row.get(k))
     result['impact_verified'] = row.get('impact_verified') is True
     allowed = {
         'conditions': ('fuel', 'temp', 'compound', 'wet'),
-        'controls': ('bb', 'abs', 'tc'),
+        'controls': ('bb', 'abs', 'tc', 'tc2'),
         'metrics': ('time_s', 'corner_time_s', 'entry_speed', 'end_speed', 'time_error_s', 'peak_brake',
                     'brake_start_m', 'release_m', 'throttle_start_m', 'relifts', 'corrections',
-                    'impact_score', 'settling_s', 'abs_duty', 'yaw_rms', 'lat_g', 'long_g'),
+                    'impact_score', 'settling_s', 'abs_duty', 'abs_brake_s', 'yaw_rms', 'lat_g', 'long_g'),
     }
     for key, names in allowed.items():
         if not isinstance(row.get(key), dict):
             return None
         result[key] = {k: finite(row[key][k]) for k in names if k in row[key]}
-    if (finite(result['metrics'].get('time_s')) or 0) <= 0:
+    metrics = result['metrics']
+    # Older rows stored RMS over the entire window under the same name.
+    if ((metrics.get('abs_brake_s') or 0.) <= 0 or metrics.get('abs_duty') is None
+            or not 0 <= metrics['abs_duty'] <= 1):
+        metrics.pop('abs_duty', None)
+        metrics.pop('abs_brake_s', None)
+    if (finite(metrics.get('time_s')) or 0) <= 0:
         return None
     return result
+
+
+def _history_digest(stream):
+    """Check every byte of a warm profile without allocating its size limit."""
+    remaining = MAX_BYTES + 1
+    buffer = memoryview(bytearray(min(128 * 1024, remaining)))
+    digest = sha256()
+    while remaining:
+        count = stream.readinto(buffer[:remaining])
+        if not count:
+            return digest.digest()
+        digest.update(buffer[:count])
+        remaining -= count
+    return None  # More than MAX_BYTES.
+
+
+_HISTORY_BATCH = 32
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+
+def _history_cut(rows, sizes, excess):
+    """Discard whole batches, then measure just the batch containing the cut."""
+    start = 0
+    for size in sizes:
+        if excess <= 0:
+            break
+        if size <= excess:
+            start += _HISTORY_BATCH
+            excess -= size
+        else:
+            while excess > 0:
+                excess -= len(_encode(rows[start])) + 1
+                start += 1
+            break
+    return min(start, len(rows))
+
+
+def _write_history(rows, stream=None):
+    """Bound serialization scratch space and hash exactly what goes to the temp file."""
+    prefix, suffix = b'{"version":1,"rows":[', b']}'
+
+    def emit(block):
+        if stream is not None:
+            if stream.write(block) != len(block):
+                raise OSError('incomplete driving history write')
+            digest.update(block)
+
+    while True:
+        digest = sha256()
+        # Count each batch with a leading comma, minus the very first comma.
+        size = len(prefix) + len(suffix) - 1
+        sizes = []
+        emit(prefix)
+        for start in range(0, len(rows), _HISTORY_BATCH):
+            block = _encode(rows[start:start+_HISTORY_BATCH])[1:-1]
+            sizes.append(len(block) + 1)
+            size += sizes[-1]
+            if size <= MAX_BYTES:
+                if start:
+                    emit(b',')
+                emit(block)
+        if size <= MAX_BYTES or not rows:
+            emit(suffix)
+            return rows, digest.digest()
+
+        # A single retry writes the exact suffix, retaining its original ordinals.
+        rows = rows[_history_cut(rows, sizes, size-MAX_BYTES):]
+        if stream is None:
+            return rows, None
+        stream.seek(0)
+        stream.truncate()
 
 
 class DrivingHistory:
@@ -342,38 +480,73 @@ class DrivingHistory:
         self.path = Path(path) if path is not None else None
         self.limit = min(MAX_ROWS, max(1, limit))
         self._rows = []
+        self._digest = None
 
-    def rows(self):
+    def _refresh(self):
+        """Under _LOCK. Cache only validated rows, keyed by exact file content."""
         if self.path is not None:
             try:
-                if self.path.stat().st_size > MAX_BYTES:
+                with self.path.open('rb') as stream:
+                    if self._digest is not None:
+                        checked = _history_digest(stream)
+                        if checked is None:
+                            return []
+                        if checked == self._digest:
+                            return self._rows
+                        # An external writer changed the profile. Bind the
+                        # cache to the exact bytes parsed on this second read.
+                        stream.seek(0)
+                    raw = stream.read(MAX_BYTES + 1)
+                if len(raw) > MAX_BYTES:
                     return []
-                value = json.loads(self.path.read_text(encoding='utf-8'))
+                digest = sha256(raw).digest()
+                if digest == self._digest:
+                    return self._rows
+                value = json.loads(raw.decode('utf-8'))
                 rows = value.get('rows') if isinstance(value, dict) and value.get('version') == 1 else []
                 if isinstance(rows, list):
                     self._rows = unique(cleaned for r in rows if (cleaned := clean_row(r)) is not None)[-self.limit:]
-            except (OSError, ValueError, TypeError):
+                    self._digest = digest
+            except (OSError, ValueError, TypeError, RecursionError):
                 pass
-        return deepcopy(self._rows)
+        return self._rows
 
-    def update(self, rows):
+    @staticmethod
+    def _snapshot(rows, scope):
+        # clean_row allows only scalars and these four containers of scalars.
+        # Copy each owned container once, after filtering to the requested car/track.
+        return [dict(row, members=row['members'].copy(), conditions=row['conditions'].copy(),
+                     controls=row['controls'].copy(), metrics=row['metrics'].copy())
+                for row in rows if scope is None or row['scope'] == scope]
+
+    def rows(self, *, scope=None):
         with _LOCK:
-            merged = unique(cleaned for r in [*self.rows(), *rows] if (cleaned := clean_row(r)) is not None)[-self.limit:]
+            return self._snapshot(self._refresh(), scope)
+
+    def update(self, rows, *, scope=None):
+        with _LOCK:
+            current = self._refresh()
+            added = (cleaned for r in rows if (cleaned := clean_row(r)) is not None)
+            merged = unique([*current, *added])[-self.limit:]
             now = time.time()
             merged = [r for r in merged if 0 <= now-r['created'] <= RETENTION_S]
+            # Nested fields are private. Never change the last good snapshot
+            # before the replacement succeeds, even when retention shifts ids.
             for ordinal, row in enumerate(merged):
-                row['ordinal'] = ordinal
-            payload = json.dumps(dict(version=1, rows=merged), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            while len(payload.encode('utf-8')) > MAX_BYTES and merged:
-                merged.pop(0)
-                payload = json.dumps(dict(version=1, rows=merged), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            if self.path is not None:
+                if type(row['ordinal']) is not int or row['ordinal'] != ordinal:
+                    merged[ordinal] = dict(row, ordinal=ordinal)
+            if self.path is None:
+                merged, _ = _write_history(merged)
+            else:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = self.path.with_name(self.path.name + '.' + uuid.uuid4().hex + '.tmp')
+                stream = temporary.open('xb')
                 try:
-                    temporary.write_text(payload, encoding='utf-8')
+                    with stream:
+                        merged, digest = _write_history(merged, stream)
                     temporary.replace(self.path)
                 finally:
                     temporary.unlink(missing_ok=True)
+                self._digest = digest
             self._rows = merged
-            return deepcopy(merged)
+            return self._snapshot(merged, scope)

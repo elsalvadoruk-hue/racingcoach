@@ -402,13 +402,14 @@ class VoiceCoachTests(unittest.TestCase):
                 data.update(WeekendInfo={'SessionID': 12, 'TrackID': 1},
                             DriverInfo={'DriverCarIdx': 0, 'Drivers': [{'CarIdx': 0, 'CarID': 2}]})
                 sdk = MagicMock()
+                sdk.game = 'iracing'
                 sdk.is_initialized = sdk.is_connected = True
                 sdk.var_headers_names = list(data)
                 sdk.__getitem__.side_effect = data.__getitem__
                 reader = LiveTelemetry(sdk_factory=lambda: sdk, clock=lambda: 1000.)
                 reader._poll_hotkey = MagicMock()
                 # One reader iteration, with no real SDK or global keyboard access.
-                reader.stop_event.wait = lambda _delay: reader.stop_event.set()
+                sdk.unfreeze_var_buffer_latest.side_effect = reader.stop_event.set
                 reader._loop()
                 self.assertEqual(len(reader.samples), int(not replay and on_track))
                 sdk.unfreeze_var_buffer_latest.assert_called_once()

@@ -80,10 +80,11 @@ class LiveCoaching:
             racing = session == 'race'
             practice = (car is not None and session in PRACTICE_SESSIONS
                         and self.radio.metadata.get('car_rule_set_known') is True)
-            if model:
-                corner_controls.bind_authority(identity, self.radio.metadata, sample, self.tyres.fitted_lap)
+            corner_controls.bind_authority(identity, self.radio.metadata, sample, self.tyres.fitted_lap,
+                                           self.radio.control_trials)
             corner_controls.ingest(self.corners, sample, context, getattr(self.controls, 'countersteer', None),
-                                   car if racing else None,self.radio.metadata.get('track_length_m'),self.radio.control_trials)
+                                   car if racing else None,self.radio.metadata.get('track_length_m'),self.radio.control_trials,
+                                   brake_profile=getattr(self.controls,'brake_profile',None))
             self.setup_advisor.ingest(identity,sample)
             self.radio.setup_advice_allowed=len(self.setup_advisor.laps)>=3 and sample.get('setup_fixed') is False
             controls_view=self.controls.view()
@@ -106,25 +107,33 @@ class LiveCoaching:
                     dispatch.active=None
             corner_controls.update_card(self.corners, sample, now, self.radio.metadata.get('track_length_m'),
                                         self.radio.metadata.get('session_type'), context, self.radio,
-                                        dispatch.occupied(owner=(corner_controls.card or {}).get('id')), ledger=dispatch,
+                                        dispatch.blocks_action(owner=(corner_controls.card or {}).get('id')), ledger=dispatch,
                                         vehicle=identity)
+            trial_active = bool(corner_controls.card and corner_controls.card.get('level')!='A'
+                                or corner_controls.feedback or corner_controls.followup.current)
             self.wet_abs.ingest(car,sample,context,self.radio,now,self.driving_audio_ready,
-                               dispatch.occupied() or bool(corner_controls.card) or not dispatch.available('abs',now),
+                               dispatch.blocks_action() or trial_active or not dispatch.available('abs',now),
                                practice=practice)
             dispatch.reconcile(self.radio,now)
             corner_controls.speak_bias(sample,self.radio,now,self.driving_audio_ready,
-                                       dispatch.occupied(owner=(corner_controls.card or {}).get('id')))
+                                       dispatch.blocks_action(owner=(corner_controls.card or {}).get('id')))
             dispatch.reconcile(self.radio,now)
             self.wheelspin.ingest(identity if car else {}, self.corners, sample, context, self.radio, now, self.driving_audio_ready,
-                                  occupied=dispatch.occupied() or bool(corner_controls.card) or not dispatch.available('tc',now),
-                                  practice=practice)
+                                  occupied=dispatch.blocks_action() or trial_active or not dispatch.available('tc',now),
+                                  practice=practice, counter=getattr(self.controls, 'countersteer', None),
+                                  tire_set=self.tyres.fitted_lap, trials=corner_controls.tried,
+                                  conflicting_trial=corner_controls.conflicting_trial)
             dispatch.reconcile(self.radio,now)
+            if dispatch.external and (corner_controls.card or {}).get('level')=='A':
+                corner_controls.card=None
+            if dispatch.active and dispatch.active.get('action')=='observe' and (corner_controls.card or trial_active or dispatch.external):
+                dispatch.active=None
             if model and practice:
                 try:
                     opposite, same = self.controls.agree
                     control_sample['tc_steer_calibrated'] = same+opposite > 20 and same > 4*opposite
                     self.tc_exit.ingest(identity, control_sample, self.radio.metadata, now)
-                    if (not dispatch.occupied() and not corner_controls.card and dispatch.available('tc', now)
+                    if (not dispatch.occupied() and not trial_active and dispatch.available('tc', now)
                             and not superseded and not pending):
                         self.tc_exit.speak(sample, self.radio, now, self.driving_audio_ready)
                         dispatch.reconcile(self.radio, now)
@@ -163,11 +172,12 @@ class LiveCoaching:
                         dispatch.pending.pop(event['id'], None)
                 special_queued = any(e['group']=='control_advice' and 'control_recommendation' not in e
                                      and self.radio.valid(e,now) for e in self.radio.pending)
-                item=dispatch.choose(choices,sample,capabilities,now) if not corner_controls.card and not special_queued else None
+                item=dispatch.choose(choices,sample,capabilities,now) if not trial_active and not corner_controls.card and not special_queued else None
                 if item:
                     if item.get('screen_only'):
                         if context=='SOLO' and self.radio.control_window(sample,'',now):
                             dispatch.present(item,now)
+                            self.radio.control_trials.trace(item['control'], ('general',now), 'displayed',sample,'A')
                         return
                     if item.get('setup') and not self.setup_audio_ready(item['text']):
                         if self.radio.control_window(sample, item['text'], now):

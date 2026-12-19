@@ -581,9 +581,11 @@ def _fingerprint(folder, dependencies):
     return digest.hexdigest()
 
 
-def load_layout(sdk_dir=None, *, require_protocol=True, use_cache=True):
+def load_layout(sdk_dir=None, *, require_protocol=True, use_cache=True, _resolved=False):
     """Read every dependency on each call; reuse only identical header content."""
-    folder = resolve_sdk_dir(sdk_dir)
+    # An open reader already owns a resolved SDK directory. Only skip the
+    # repeated directory lookup, never the per-read content check below.
+    folder = sdk_dir if _resolved else resolve_sdk_dir(sdk_dir)
     with _GUARD:
         dependencies = _DEPENDENCIES.get(folder, HEADERS)
         try:

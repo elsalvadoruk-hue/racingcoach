@@ -148,23 +148,46 @@ def sustained_peak(time, values, *, nominal_hz, segments=None, duration_s=.3):
         if len(ts) < 2 or ts[-1]-ts[0] < duration - 1e-9:
             continue
         last = max(ts[0], ts[-1]-duration)
-        breaks = np.unique(np.clip(np.r_[ts, ts-duration, ts[0], last], ts[0], last))
-        candidates = breaks.tolist()
-        for a, b in zip(breaks[:-1], breaks[1:]):
-            da = np.interp(a, ts, vs)-np.interp(a+duration, ts, vs)
-            db = np.interp(b, ts, vs)-np.interp(b+duration, ts, vs)
-            if da*db < 0:
-                candidates.append(float(a+(b-a)*da/(da-db)))
-        for start in sorted(candidates):
-            finish = start+duration
-            lo, hi = np.searchsorted(ts, (start, finish), side='right')
-            knots = np.r_[start, ts[lo:hi], finish]
-            samples = np.r_[np.interp(start, ts, vs), vs[lo:hi], np.interp(finish, ts, vs)]
-            index = int(np.argmin(samples))
-            value = float(samples[index])
-            if best is None or value > best.value_deg + 1e-10:
-                best = SustainedPeak(value, float(start), float(finish), float(knots[index]))
+        breaks = np.unique(np.clip(np.concatenate((ts, ts-duration)), ts[0], last))
+        for starts in _candidate_windows(ts, vs, breaks, duration):
+            finishes = starts + duration
+            first = np.interp(starts, ts, vs)
+            final = np.interp(finishes, ts, vs)
+            left = ts.searchsorted(starts, side='right')
+            right = ts.searchsorted(finishes, side='right')
+            for i, start in enumerate(starts):
+                # The endpoints bound the minimum. Preserve the first sample
+                # on ties and the earliest window within the original tolerance.
+                value, at = first[i], start
+                if best is not None and min(value, final[i]) <= best.value_deg + 1e-10:
+                    continue
+                lo, hi = left[i], right[i]
+                if lo < hi:
+                    index = lo + vs[lo:hi].argmin()
+                    if vs[index] < value:
+                        value, at = vs[index], ts[index]
+                if final[i] < value:
+                    value, at = final[i], finishes[i]
+                if best is None or value > best.value_deg + 1e-10:
+                    best = SustainedPeak(float(value), float(start), float(finishes[i]), float(at))
     return best
+
+
+def _candidate_windows(ts, vs, breaks, duration):
+    """Yield ordered starts including crossings between adjacent breakpoints."""
+    batch_size = 64
+    for offset in range(0, len(breaks), batch_size):
+        # Include one extra point when looking for crossings at a batch edge.
+        points = breaks[offset:offset+batch_size+1]
+        diff = np.interp(points, ts, vs) - np.interp(points+duration, ts, vs)
+        changes = np.flatnonzero(diff[:-1]*diff[1:] < 0)
+        starts = points[:batch_size]
+        if changes.size:
+            a, b = points[changes], points[changes+1]
+            da, db = diff[changes], diff[changes+1]
+            crossings = a + (b-a)*da/(da-db)
+            starts = np.sort(np.concatenate((starts, crossings)))
+        yield starts
 
 
 def project_observed(time, distance, values, grid, *, nominal_hz, segments=None, max_distance_gap=None):

@@ -1,8 +1,9 @@
 import copy
 import json
 import unittest
+from unittest.mock import patch
 
-from slip_history import CHECKS, MAX_ROWS, digest
+from slip_history import CHECKS, MAX_ROWS, clean_pass, digest
 from slip_practical import build_practical_feedback, build_practical_exit_feedback, clean_practical_presentation
 from test_slip_events import passes
 
@@ -29,6 +30,22 @@ def build(rows, **kwargs):
 
 
 class SlipPracticalTests(unittest.TestCase):
+    def test_skip_unrelated_trace_rows_before_cleaning_but_validate_all_possible_matches(self):
+        import numpy as np
+        rows = observations(5)
+        expected = build(rows)
+        others = [dict(rows[0], **changes) for changes in (
+            dict(corner=digest('other')), dict(phase='exit'), dict(window=digest('other')),
+            dict(corner=[]), dict(phase=None), dict(window={}), dict(corner=np.array(['a', 'b'])))] * 40
+        same = [dict(rows[0], method='synthetic'), dict(rows[0], checks={}), dict(rows[0], validity='INVALID')]
+        with patch('slip_practical.clean_pass', wraps=clean_pass) as validated:
+            actual = build([*others, *same, *rows])
+            self.assertEqual(validated.call_count, len(same)+len(rows))
+        # The same-lap invalid duplicate conflicts and cannot be reused.
+        self.assertEqual(actual['sample_count'], expected['sample_count']-1)
+        self.assertEqual(build([*others, *rows]), expected)
+        self.assertEqual(build([*others]*8 + rows)['reason_codes'], ['HISTORY_LIMIT_OR_FORMAT'])
+
     def test_first_corner_observation_preserves_unverified_physics(self):
         rows = observations(1); before = copy.deepcopy(rows)
         result = build(rows)

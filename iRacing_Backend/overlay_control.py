@@ -1,11 +1,15 @@
 """Own the native HUD, driving visibility and offline preview over private pipes."""
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import logging
+import math
 import os
+from operator import itemgetter
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import threading
@@ -23,15 +27,52 @@ from overlay_presentation import CoachingPresentation
 from overlay_preview import OverlayPreview
 from slip_hud_bridge import SlipHudBridge
 from speech_feedback import RecognitionCaption
+from live_pipeline_diagnostics import worker_task
 
 ROOT = Path(__file__).resolve().parents[1]
 # The SDK reader produces live samples at 30 Hz.  Keeping the HUD transport at
 # that cadence prevents the graph from advancing in visible 100 ms steps.
 OVERLAY_UPDATE_INTERVAL_S = 1 / 30
+OVERLAY_COMMAND_TIMEOUT_S = 4.
 COMPARISON_FIELDS = ('offset', 'brake', 'throttle', 'break', 'steering_deg')
+_comparison_row = itemgetter(*COMPARISON_FIELDS)
 
 
-def display_patch(previous, current):
+def _column_traces(comparison):
+    return isinstance(comparison, dict) and isinstance(comparison.get('reference'), dict)
+
+
+def _pack_column(key, values):
+    """Skip decimal conversion for long, dense traces on the private HUD pipe."""
+    if len(values) < 48:
+        return values
+    first = values[0]
+    if key == 'break':
+        if first is True and all(v is False for v in values[1:]):
+            return {'first': True}
+        return values
+    if key != 'offset':
+        if first is None and values.count(None) == len(values):
+            return {'same': None}
+        # Do not conflate signed zeros, integers or booleans.
+        if (type(first) is float and first != 0 and math.isfinite(first)
+                and all(type(v) is float and v == first for v in values)):
+            return {'same': first}
+    if key not in ('offset', 'steering_deg'):
+        return values
+    # The current endpoint is an integer zero. Preserve its JSON type.
+    last_zero = key == 'offset' and type(values[-1]) is int and values[-1] == 0
+    numbers = values[:-1] if last_zero else values
+    if not all(type(v) is float and math.isfinite(v) for v in numbers):
+        return values
+    raw = struct.pack(f'<{len(numbers)}d', *numbers)
+    encoded = {'f64le': base64.b64encode(raw).decode('ascii')}
+    if last_zero:
+        encoded['last_zero'] = True
+    return encoded
+
+
+def display_patch(previous, current, *, packed=False):
     """Retain the overlapping raw trace; aligned offsets remain exact each frame."""
     patch = {key: value for key, value in current.items()
              if key not in ('points', 'comparison') and previous[key] != value}
@@ -48,12 +89,23 @@ def display_patch(previous, current):
     if previous['comparison'] != comparison:
         if comparison is None:
             patch['comparison'] = None
+        elif _column_traces(comparison):
+            patch['comparison_columns'] = ({
+                name: {k: _pack_column(k, values) for k, values in trace.items()}
+                for name, trace in comparison.items()
+            } if packed else comparison)
         else:
             patch['comparison_rows'] = {
-                key: [[row[field] for field in COMPARISON_FIELDS] for row in rows]
+                # Tuples use the same JSON arrays without allocating a list
+                # for every point of both traces on every HUD refresh.
+                key: list(map(_comparison_row, rows))
                 for key, rows in comparison.items()
             }
     return patch
+
+
+class _OverlayClosing(RuntimeError):
+    """The owner cancelled this frame while shutting down."""
 
 
 class OverlayController:
@@ -67,6 +119,13 @@ class OverlayController:
         self.current = None
         self.sequence = 0
         self.replies = {}
+        self._pending_request = None
+        self._reader_closed = False
+        self._comparison_columns = False
+        self._packed_columns = False
+        self._write_deadline = None
+        self._monitor_writer = None
+        self._write_guard = None
         self.error = None
         self.preview = False
         self.latest = {'connected': False}
@@ -272,14 +331,27 @@ class OverlayController:
             for line in process.stdout:
                 try:
                     message = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(message, dict) or not isinstance(message.get('state'), dict):
+                    continue
+                request_id = message.get('id')
+                error = message.get('error')
+                if error is not None and not isinstance(error, str):
                     continue
                 with self.condition:
                     if process is not self.process:
                         return
+                    if request_id is not None:
+                        # Commands are serialized. An expired or duplicate reply
+                        # cannot complete the next one or roll back child state.
+                        if (type(request_id) is not int or request_id != self._pending_request
+                                or request_id in self.replies):
+                            continue
+                        self.replies[request_id] = error
                     self.current = message["state"]
-                    if message.get("id") is not None:
-                        self.replies[message["id"]] = message.get("error")
+                    self._comparison_columns = message.get('comparison_columns') is True
+                    self._packed_columns = self._comparison_columns and message.get('packed_columns') is True
                     self.condition.notify_all()
         except (OSError, ValueError):
             # Closing the owned process can also close a reader at EOF.
@@ -287,21 +359,61 @@ class OverlayController:
         finally:
             with self.condition:
                 if process is self.process:
+                    self._reader_closed = True
                     self.condition.notify_all()
+
+    def _start_write_guard(self, process):
+        # A stopped child can fill the Windows pipe before the reply timer
+        # starts. One sleeping guard per child avoids a timer per HUD frame.
+        stop = self._write_stop = threading.Event()
+
+        def watch():
+            delay = OVERLAY_COMMAND_TIMEOUT_S
+            while not stop.wait(delay):
+                with self.condition:
+                    if process is not self.process:
+                        return
+                    deadline = self._write_deadline
+                    delay = OVERLAY_COMMAND_TIMEOUT_S if deadline is None else deadline-monotonic()
+                    if delay > 0:
+                        continue
+                    self._reader_closed = True
+                    self.condition.notify_all()
+                try:
+                    process.terminate()
+                except OSError:
+                    logging.getLogger('iRacingOverlay').exception('Could not stop blocked overlay pipe')
+                return
+
+        self._write_guard = threading.Thread(target=watch, name='overlay-write-guard', daemon=True)
+        self._write_guard.start()
+
+    def _check_open(self):
+        if self.closing:
+            raise _OverlayClosing('오버레이 종료를 아직 확인하지 못했습니다.')
 
     def _start_child(self):
         with self.operation_lock:
-            if self.closing or self.shutdown_debt:
+            self._check_open()
+            if self.shutdown_debt:
                 raise RuntimeError('오버레이 종료를 아직 확인하지 못했습니다.')
+            if self.process is not None:
+                if not self._reader_closed and self.process.poll() is None:
+                    return
+                self.stop()
+                if self.shutdown_debt:
+                    raise RuntimeError('오버레이 종료를 아직 확인하지 못했습니다.')
             if os.name != "nt":
                 raise RuntimeError("오버레이는 Windows에서 사용할 수 있습니다.")
             if importlib.util.find_spec("PIL") is None:
                 raise RuntimeError("오버레이 패키지가 없습니다. scripts/requirements_overlay.txt를 설치하세요.")
             with self.condition:
-                if self.process is not None and self.process.poll() is None:
-                    return self.status()
+                self._check_open()
                 self.display_baseline = None
                 self.current, self.error, self.replies = None, None, {}
+                self._pending_request, self._reader_closed = None, False
+                self._comparison_columns = False
+                self._packed_columns = False
                 executable = Path(sys.executable).with_name("pythonw.exe")
                 command = [str(executable if executable.exists() else sys.executable),
                            str(ROOT / "scripts/overlay_sample.py"), "--managed", "--paused", "--hidden",
@@ -314,16 +426,21 @@ class OverlayController:
                                                     encoding="utf-8", bufsize=1,
                                                     creationflags=subprocess.CREATE_NO_WINDOW)
                 process = self.process
+            try:
+                self._start_write_guard(process)
                 self.reader_thread = threading.Thread(target=self._read, args=(process,), name="overlay-state", daemon=True)
                 self.reader_thread.start()
                 deadline = monotonic()+8
-                while self.current is None and process.poll() is None and monotonic() < deadline:
-                    self.condition.wait(timeout=min(0.1, max(0, deadline-monotonic())))
-                ready = self.current is not None
-            if not ready:
+                with self.condition:
+                    while (self.current is None and not self._reader_closed
+                           and process.poll() is None and monotonic() < deadline):
+                        self._check_open()
+                        self.condition.wait(timeout=min(0.1, max(0, deadline-monotonic())))
+                    if self.current is None:
+                        raise RuntimeError("오버레이 미리보기를 열지 못했습니다. logs/overlay-web.stderr.log를 확인하세요.")
+            except BaseException:
                 self.stop()
-                raise RuntimeError("오버레이 미리보기를 열지 못했습니다. logs/overlay-web.stderr.log를 확인하세요.")
-            return self.status()
+                raise
 
     def start(self):
         with self.operation_lock:
@@ -363,6 +480,7 @@ class OverlayController:
 
     def sync(self, view, *, full_view=None, report=True):
         with self.operation_lock:
+            self._check_open()
             if self.suspended:
                 self.speech_captions.clear()
                 self.latest = {'connected': False, 'snapshot': None, 'points': []}
@@ -390,7 +508,10 @@ class OverlayController:
                 return self.status() if report else None
             if show:
                 if self.reference:
-                    view = self.reference.enrich(view)
+                    if not report and self._comparison_columns and self.display_baseline is not None:
+                        view = self.reference.enrich(view, columns=True)
+                    else:
+                        view = self.reference.enrich(view)
                 view = self._slip_reference_view(view)
                 card = self.cards.select(view)
                 dashboard = self.dashboard.build(view)
@@ -420,9 +541,18 @@ class OverlayController:
                          view.get('_aligned_reference'), view.get('comparison') is not None)
                 baseline, self.display_baseline = self.display_baseline, None
                 if not report and baseline is not None and baseline[0] == scope:
-                    self.command('display_patch', display_patch(baseline[1], packet))
+                    patch = display_patch(baseline[1], packet, packed=self._packed_columns)
+                    self.command('display_patch', patch, report=False)
                 else:
-                    self.command('display', packet)
+                    # A run, child or studio change can require a full display
+                    # after enrichment. Full displays always use ordinary rows.
+                    full = packet
+                    if _column_traces(packet['comparison']):
+                        full = dict(packet, comparison={
+                            name: [dict(zip(COMPARISON_FIELDS, row)) for row in
+                                   zip(*(trace[k] for k in COMPARISON_FIELDS), strict=True)]
+                            for name, trace in packet['comparison'].items()})
+                    self.command('display', full, report=False)
                 if not report:
                     self.display_baseline = scope, packet
             else:
@@ -432,8 +562,12 @@ class OverlayController:
                 self.dashboard.reset()
                 self.presentation.reset()
                 self.slip.sync({'connected': False}, {})
-                if running and self.current and self.current.get('visible'):
-                    self.command('display', {'mode': 'live', 'visible': False})
+                # A living child can lose its reply pipe. Retire the owned
+                # process instead of retrying a hide it can never acknowledge.
+                if running and self._reader_closed:
+                    self.stop()
+                elif running and self.current and self.current.get('visible'):
+                    self.command('display', {'mode': 'live', 'visible': False}, report=False)
             return self.status(refresh=bool(full_view)) if report else None
 
     def _slip_reference_view(self, view):
@@ -471,7 +605,7 @@ class OverlayController:
                 return self.stop()
             return self.status()
 
-    def start_monitor(self, provider, summary=None):
+    def start_monitor(self, provider, summary=None, updated=None):
         if getattr(self, 'closing', False) or getattr(self, 'shutdown_debt', []):
             raise RuntimeError('오버레이 종료를 아직 확인하지 못했습니다.')
         if self.monitor and self.monitor.is_alive():
@@ -481,31 +615,60 @@ class OverlayController:
         self.monitor_provider = provider if summary else None
 
         def watch():
+            worker_task.name = 'overlay'
             while not self.monitor_stop.is_set():
                 started = monotonic()
+                if updated is not None:
+                    updated.clear()
                 try:
                     if summary:
                         self.sync(summary(), full_view=provider, report=False)
                     else:
                         self.sync(provider())
+                except _OverlayClosing:
+                    return
                 except Exception:
                     logging.getLogger('iRacingOverlay').exception('Overlay update failed')
                     self.monitor_stop.wait(1)
-                # Calculation, transport and the child's reply belong inside the
-                # frame budget, not before another full 33 ms delay.
-                self.monitor_stop.wait(max(0., OVERLAY_UPDATE_INTERVAL_S-(monotonic()-started)))
+                if self.monitor_stop.is_set():
+                    return
+                if updated is not None:
+                    # A Windows 30 Hz source can wake a scheduler tick late.
+                    # Keep checking expiry even if no further frame arrives.
+                    updated.wait(1.5 * OVERLAY_UPDATE_INTERVAL_S)
+                else:
+                    self.monitor_stop.wait(max(0., OVERLAY_UPDATE_INTERVAL_S-(monotonic()-started)))
 
         self.monitor = threading.Thread(target=watch, name='overlay-visibility', daemon=True)
         self.monitor.start()
+
+    def _join_monitor(self):
+        self.monitor.join(timeout=1.0)
+        if not self.monitor.is_alive():
+            return
+        # A full stdin pipe cannot be woken by the reply condition. Only
+        # interrupt our own monitor's write after its normal shutdown grace.
+        with self.condition:
+            process = self._monitor_writer
+            if process is None or process is not self.process:
+                return
+        if process.poll() is None:
+            process.terminate()
+        self.monitor.join(timeout=1.0)
 
     def close(self):
         primary = sys.exception()
         errors, debt = [], []
         self.closing = True
         self.monitor_stop.set()
+        # A monitor waiting for startup or an acknowledgement holds the
+        # operation lock needed by stop(). Cancel its wait before joining.
+        if getattr(self, 'condition', None) is not None:
+            with self.condition:
+                self.condition.notify_all()
         callbacks = []
         if self.monitor and getattr(self.monitor, 'ident', None) is not None:
-            callbacks.append(('monitor', lambda: self.monitor.join(timeout=1.0)))
+            callbacks.append(('monitor', self._join_monitor))
         if self.reference:
             callbacks.append(('reference', self.reference.close))
         callbacks.append(('child', self.stop))
@@ -528,30 +691,58 @@ class OverlayController:
                 raise BaseExceptionGroup('Overlay cleanup failed', errors)
         return {'closed': not self.shutdown_debt, 'shutdown_debt': self.shutdown_debt}
 
-    def command(self, action, values):
+    def _write_command(self, process, request_id, action, values):
+        # Do not hold the reply lock while a large graph fills the stdin pipe.
+        # The operation lock already serializes writers and stop().
+        try:
+            payload = json.dumps({"id": request_id, "action": action, "values": values},
+                                 separators=(',', ':'))+"\n"
+            deadline = monotonic()+OVERLAY_COMMAND_TIMEOUT_S
+            with self.condition:
+                self._check_open()
+                self._write_deadline = deadline
+                if threading.current_thread() is self.monitor:
+                    self._monitor_writer = process
+            process.stdin.write(payload)
+            process.stdin.flush()
+            return deadline
+        except (OSError, ValueError) as error:
+            self._check_open()
+            raise RuntimeError("오버레이 연결이 종료되었습니다. 미리보기를 다시 켜세요.") from error
+        finally:
+            with self.condition:
+                self._write_deadline = None
+                self._monitor_writer = None
+
+    def command(self, action, values, *, report=True):
         with self.operation_lock:
+            self._check_open()
             if action == 'demo' and not self.preview:
                 raise RuntimeError('샘플 장면은 미리보기에서만 사용할 수 있습니다.')
             with self.condition:
                 process = self.process
-                if process is None or process.poll() is not None:
+                if process is None or self._reader_closed or process.poll() is not None:
                     raise RuntimeError("먼저 오버레이 미리보기를 켜세요.")
                 self.sequence += 1
-                request_id = self.sequence
-                try:
-                    process.stdin.write(json.dumps({"id": request_id, "action": action, "values": values})+"\n")
-                    process.stdin.flush()
-                except (OSError, ValueError) as error:
-                    raise RuntimeError("오버레이 연결이 종료되었습니다. 미리보기를 다시 켜세요.") from error
-                deadline = monotonic()+4
-                while request_id not in self.replies and process.poll() is None and monotonic() < deadline:
-                    self.condition.wait(timeout=min(0.1, max(0, deadline-monotonic())))
-                if request_id not in self.replies:
-                    raise RuntimeError("오버레이가 응답하지 않았습니다. 미리보기를 다시 켜세요.")
-                error = self.replies.pop(request_id)
-                if error:
-                    raise RuntimeError(error)
-                return self.status()
+                self._pending_request = request_id = self.sequence
+            try:
+                deadline = self._write_command(process, request_id, action, values)
+                with self.condition:
+                    while (request_id not in self.replies and not self._reader_closed
+                           and process.poll() is None and monotonic() < deadline):
+                        self._check_open()
+                        self.condition.wait(timeout=min(0.1, max(0, deadline-monotonic())))
+                    if request_id not in self.replies:
+                        self._check_open()
+                        raise RuntimeError("오버레이가 응답하지 않았습니다. 미리보기를 다시 켜세요.")
+                    error = self.replies[request_id]
+            finally:
+                with self.condition:
+                    self._pending_request = None
+                    self.replies.clear()
+            if error:
+                raise RuntimeError(error)
+            return self.status() if report else None
 
     def stop(self):
         with self.operation_lock:
@@ -562,6 +753,15 @@ class OverlayController:
                 except BaseException as error:
                     errors.append(error); debt.append(name)
             attempt('slip', self.slip.reset)
+            guard = getattr(self, '_write_guard', None)
+            if guard is not None:
+                self._write_stop.set()
+                if guard.ident is not None:
+                    attempt('write_guard', lambda: guard.join(timeout=1))
+                if guard.is_alive():
+                    debt.append('write_guard')
+                else:
+                    self._write_guard = None
             process = self.process
             if process is not None:
                 running = True
@@ -595,6 +795,8 @@ class OverlayController:
             with self.condition:
                 if not debt: self.process = None
                 self.current = None
+                self._comparison_columns = False
+                self._packed_columns = False
                 self.preview = False
                 self.display_baseline = None
             self.shutdown_debt = debt

@@ -1,7 +1,9 @@
 """Read-only live snapshots for HUD, voice context and pit-wall reports."""
 from __future__ import annotations
+from bisect import bisect_left
 import logging
 import math
+from typing import NamedTuple
 from overlay_session import session_panel
 from live_pit import COLD_TYRE_S, stall_estimate, tyre_advice
 from live_wheels import wheel_view
@@ -10,7 +12,49 @@ from race_engineer import numeric
 logger=logging.getLogger('iRacingLive')
 
 
+class _OverlayWindow(NamedTuple):
+    tail: dict
+    cutoff: float
+    stamps: tuple
+    points: tuple
+
+
+def _overlay_window(samples, now, previous):
+    """Reuse only the contiguous, immutable suffix still in the sample buffer."""
+    cutoff = now - 16
+    stamps, points = [], []
+    ordered = True
+    upper = now
+    for sample in reversed(samples):
+        stamp = sample['wall_time']
+        if (stamp < cutoff or sample.get('on_track') is not True
+                or sample.get('is_replay') is not False):
+            break
+        ordered = ordered and stamp <= upper
+        upper = stamp
+        if (ordered and previous is not None and sample is previous.tail
+                and cutoff >= previous.cutoff):
+            # A full deque can also evict points less than 16 seconds old.
+            first = max(bisect_left(previous.stamps, cutoff),
+                        len(previous.stamps) + len(stamps) - len(samples))
+            window = _OverlayWindow(samples[-1], cutoff,
+                                    previous.stamps[first:] + tuple(reversed(stamps)),
+                                    previous.points[first:] + tuple(reversed(points)))
+            return window, list(window.points)
+        stamps.append(stamp)
+        points.append({key: sample.get(key) for key in ('session_time', 'brake', 'throttle',
+                       'distance_pct', 'lap_number', 'on_pit_road', 'steering_rad')})
+    points.reverse()
+    # Rebuild after a wall-clock correction. A binary search would not be
+    # valid for an unordered sequence, and a rollback can widen the window.
+    if not ordered or not points:
+        return None, points
+    return _OverlayWindow(samples[-1], cutoff, tuple(reversed(stamps)), tuple(points)), points
+
+
 class LiveViews:
+    VOICE_HISTORY_SECONDS = 20
+
     def _slip_safety_context(self, run_id, game, *, now=None):
         """Combine frontend observation with current server queues under live.lock."""
         now = self.clock() if now is None else now
@@ -119,6 +163,7 @@ class LiveViews:
             fresh = (latest is not None and self.state == 'CONNECTED'
                      and 0 <= now-latest['wall_time'] < 1)
             if not fresh:
+                self._overlay_points = None
                 preparation = self.overlay_preparation
                 if (self.state == 'WAITING' and preparation
                         and 0 <= now-preparation['wall_time'] < 1):
@@ -149,21 +194,7 @@ class LiveViews:
                        'snapshot': {key: latest.get(key) for key in keys}}
             if not detail or not graph:
                 return summary
-            points = []
-            previous = getattr(self, '_overlay_points', {})
-            projected = {}
-            for point in reversed(self.samples):
-                if point['wall_time'] < now-16:
-                    break
-                if point.get('on_track') is not True or point.get('is_replay') is not False:
-                    break
-                pair = previous.get(id(point))
-                if pair is None:
-                    pair = point, {key: point.get(key) for key in ('session_time', 'brake', 'throttle',
-                                          'distance_pct', 'lap_number', 'on_pit_road', 'steering_rad')}
-                projected[id(point)] = pair
-                points.append(pair[1])
-            self._overlay_points = projected
+            self._overlay_points, points = _overlay_window(self.samples, now, getattr(self, '_overlay_points', None))
             return {**summary,
                     'formation': self._formation_view(latest),
                     'wheel_observation': wheel_view(latest, self.game),
@@ -180,7 +211,7 @@ class LiveViews:
                                      for row in zones],
                     'corner_pass': dict(self.corners.last_measurement) if self.corners.last_measurement else None,
                     'corner_observation': dict(self.corners.last_observation) if self.corners.last_observation else None,
-                    'points': points[::-1]}
+                    'points': points}
 
     def _formation_view(self, sample):
         from formation_text import build_formation
@@ -205,7 +236,9 @@ class LiveViews:
         # and pit-wall polling need neither this walk nor its sample copies.
         window = []
         for point in reversed(self.samples):
-            if point['wall_time'] < now - 20:
+            # A backwards wall-clock correction must not restore a HUD-only
+            # row to the raw question context.
+            if point['wall_time'] < now - self.VOICE_HISTORY_SECONDS or point.get('_overlay_only'):
                 break
             window.append(point)
         recent, last_time = [], -math.inf

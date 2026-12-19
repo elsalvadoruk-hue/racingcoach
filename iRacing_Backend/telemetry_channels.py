@@ -99,6 +99,7 @@ ANALYSIS_CHANNELS = {
     "dcBrakeBias",
     "dcABS",
     "dcTractionControl",
+    "dcTractionControl2",
     "dcThrottleShape",
     # Wheels/tires
     "LFspeed",

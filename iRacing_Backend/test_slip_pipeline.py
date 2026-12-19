@@ -329,11 +329,13 @@ class SlipPipelineTests(unittest.TestCase):
         from test_driving_observations import IDENTITY
         service = DrivingLearningService(slip_replay_enabled=True)
         order = []
-        service.queue.put((IDENTITY, 'run', 1, 1000, None, (), ()))
         try:
-            with patch('driving_service.learn', side_effect=lambda rows: order.append('driving') or {}), \
+            with patch('driving_service._fit_snapshot', side_effect=lambda rows: order.append('driving') or {}), \
                     patch.object(service.slip, 'process', side_effect=lambda job: order.append('slip')):
-                self.assertTrue(service.submit_slip_replay(passes()))
+                # Admit both before the worker can select the next job.
+                with service._jobs_ready:
+                    service._submit((IDENTITY, 'run', 1, 1000, None, (), ()))
+                    self.assertTrue(service.submit_slip_replay(passes()))
                 service.queue.join(); service.slip_queue.join()
             self.assertEqual(order, ['driving', 'slip'])
         finally:

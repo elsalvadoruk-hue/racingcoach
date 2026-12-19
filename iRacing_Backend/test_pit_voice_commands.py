@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
 import threading
@@ -223,6 +224,28 @@ class PitTransportTests(unittest.TestCase):
         self.snapshot=None;send=Mock()
         pit.execute(self.command,self.context,self.live,lambda:True,send=send)
         send.assert_not_called()
+
+    def test_slow_consent_and_send_allow_session_change_and_stop_remaining_commands(self):
+        self.context['pit_tire_compounds']=[{'index':4,'type':'Dry'}]
+        command=pit.plan(pit.parse('피트 타이어 전부 교체'),self.context)
+        def change_session():
+            with self.live.lock:
+                self.snapshot = dict(self.snapshot, run_id='other')
+        with ThreadPoolExecutor(1) as pool:
+            completed = []
+            def delayed(*args):
+                pool.submit(change_session).result(timeout=.5)
+                completed.append(True)
+                return True
+            send=Mock(return_value=True)
+            result=pit.execute(command,self.context,self.live,delayed,send=send)
+            self.assertEqual(len(completed),1)
+            self.assertEqual(result['result'],'command_blocked')
+            send.assert_not_called()
+            self.snapshot=deepcopy(self.context['snapshot'])
+            result=pit.execute(command,self.context,self.live,lambda:True,send=delayed)
+            self.assertEqual(result['sent'],[[12,4]])
+            self.assertEqual(result['result'],'command_unconfirmed')
 
     def test_partial_multi_wheel_send_stops_on_session_change(self):
         def send(mode,value):self.snapshot['run_id']='other';return 1

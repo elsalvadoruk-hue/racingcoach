@@ -59,12 +59,17 @@ export function observeRadioPreparation(wait, status, now = Date.now(), details 
     delete previous.response_ms;
     delete previous.http_status;
     delete previous.ended_ms;
+    if (previous.first_requested_ms == null) previous.first_requested_ms = elapsed;
   }
   wait.preparation = status === 'requested'
     ? { ...previous, requests: Math.min(255, previous.requests + 1), requested_ms: elapsed, elapsed_clock: 'wall_ms', status, ...details }
     : { ...previous, ...(status === 'requested_response' ? { responses: Math.min(255, (previous.responses || 0) + 1) } : {}),
-      ...(status === 'requested_response' ? { response_ms: elapsed } : {}),
-      ...(['request_timeout', 'deadline_expired', 'cancelled', 'network_error'].includes(status) ? { ended_ms: elapsed } : {}), status, ...details };
+      ...(status === 'requested_response' ? { response_ms: elapsed,
+        ...(previous.first_response_ms == null ? { first_response_ms: elapsed } : {}) } : {}),
+      ...(['request_timeout', 'deadline_expired', 'cancelled', 'network_error'].includes(status)
+        ? { ended_ms: elapsed, ...(previous.first_ended_ms == null ? { first_ended_ms: elapsed } : {}) } : {}),
+      ...(status === 'ready' && previous.ready_ms == null ? { ready_ms: elapsed } : {}),
+      status, ...details };
 }
 
 // This counts play() invocations, including declined starts; queue snapshots

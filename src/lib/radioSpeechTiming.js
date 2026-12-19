@@ -48,3 +48,22 @@ export function straightSpeechFits(sample, required, receivedAgeS = 0) {
     && Number.isFinite(receivedAgeS) && receivedAgeS >= 0 && age < .5
     && windows.every(Number.isFinite) && Math.min(...windows) - age >= required;
 }
+
+// A new WebSocket envelope around the same telemetry sample cannot make it
+// fresh. Charge the age of that sample and the selected audio's full duration.
+export function controlSpeechFits(event, prepared, live, approach, now, playback, rate) {
+  const timing = selectedAudioTiming(prepared?.audioTiming, prepared?.audio);
+  const received = (now - approach?.receivedAt) / 1000;
+  if (!timing || timing.parts !== event.control_parts || prepared?.droppedParts
+    || !live?.connected || !live.quiet || approach?.run !== event.run_id || live.run_id !== event.run_id
+    || approach?.at !== live.session_time || !Number.isFinite(live.session_time)
+    || ![received, approach?.transportAge, live.source_age_s].every(n => Number.isFinite(n) && n >= 0)
+    || received + approach.transportAge + live.source_age_s >= .5) return false;
+  if (event.control_window === 'pit') return event.key === 'control_abs_wet_map';
+  if (event.control_window !== 'straight' || !approach.advancing) return false;
+  const duration = radioSpeechBudget(event, prepared, playback, rate);
+  const limit = Object.hasOwn(live, 'control_workload_in_s') ? live.control_workload_in_s : live.workload_in_s;
+  return Number.isFinite(duration) && duration > 0
+    && Number.isFinite(limit) && limit - (received + approach.transportAge + live.source_age_s) >= duration + 3.5
+    && straightSpeechFits(live, duration + 3.5, received + approach.transportAge);
+}

@@ -3,9 +3,11 @@
 Lap accumulation is retained for steering calibration and diagnostics only.
 Pass evidence cannot establish a setting effect or authorize a numeric target.
 """
+from array import array
 from collections import deque
 import math
 from statistics import median
+from control_evidence import fresh
 
 MIN_RUN_S, STEER_MIN, YAW_MIN = .25, .08, .15
 PASSES_NEEDED = 3
@@ -275,7 +277,8 @@ def pedal_ratio(value):
 
 
 class ControlAdvisor:
-    def __init__(self):
+    def __init__(self, diagnostics=None):
+        self.diagnostics = diagnostics
         self.agree = [0., 0.]  # seconds with steering and yaw rate of opposite / equal sign
         self.reset()
 
@@ -300,6 +303,7 @@ class ControlAdvisor:
         self._abs_latest_id = None
         self._abs_current_lap = None
         self._abs_latest_end_at = None
+        self._view_key = self._cached_view = None
 
     def _new_lap(self, lap, complete):
         return {'lap': lap, 'clean': complete, 'brake_s': 0., 'abs_s': 0., 'abs_known': True,
@@ -320,7 +324,7 @@ class ControlAdvisor:
                 and (at is None or at-self._abs_latest_end_at > 30.)):
             self._abs_latest_id = None
         self._ingest_lap(sample)
-        self._ingest_pass(sample, identity=identity, track_length_m=track_length_m)
+        self._ingest_pass(sample, identity=identity, track_length_m=track_length_m, diagnostics=self.diagnostics)
 
     def _ingest_lap(self, sample):
         self.countersteer = None
@@ -337,7 +341,7 @@ class ControlAdvisor:
                  and sample.get('on_track') is True and sample.get('is_replay') is False and sample.get('on_pit_road') is False)
         previous, self.previous = self.previous, ({'at': at, 'pct': pct, 'lap': lap, 'incidents': sample.get('incidents')} if valid else None)
         settings = tuple(sample.get(k) for k in ('brake_bias', 'abs_setting', 'tc_setting'))
-        setup_settings=tuple(sample.get(k) for k in ('front_arb_raw','rear_arb_raw','front_arb','rear_arb',
+        setup_settings=tuple(sample.get(k) for k in ('tc_setting_2','front_arb_raw','rear_arb_raw','front_arb','rear_arb',
                                                      'rear_wing','pressure_lf','pressure_rf','pressure_lr','pressure_rr',
                                                      'tire_compound','track_wetness'))
         if settings != self.settings or setup_settings != self.setup_settings:
@@ -419,9 +423,21 @@ class ControlAdvisor:
         return 'idle'
 
     @staticmethod
-    def _pass_known(s):
+    def _pass_known(s, game=None):
+        if game == 'lmu':
+            # LMU does not supply iRacing's incident counter. Require the
+            # live scoring verdict, current telemetry and explicit car health.
+            at, telemetry, scoring = (finite(s.get(k)) for k in
+                                     ('session_time','lmu_telemetry_sample_time','lmu_scoring_sample_time'))
+            if (None in (at,telemetry,scoring) or abs(telemetry-at) > .001 or not 0 <= at-scoring <= .3
+                    or s.get('lmu_scoring_held') is not False or s.get('input_fresh') is not True
+                    or s.get('lmu_count_lap_flag') != 2 or s.get('lmu_lap_invalidated') is not False
+                    or s.get('lmu_parts_detached') is not False or s.get('lmu_overheating') is not False):
+                return False
+        elif finite(s.get('incidents')) is None or s['incidents'] < 0:
+            return False
         return (bool(s.get('run_id')) and finite(s.get('tire_set_id')) is not None and s['tire_set_id']>=0
-                and finite(s.get('incidents')) is not None and s['incidents']>=0
+                and fresh(s)
                 and s.get('traffic_context') == 'SOLO' and s.get('car_left_right') == 1
                 and s.get('track_surface') == 3 and s.get('session_state') == 4
                 and finite(s.get('session_flags')) is not None and not int(s['session_flags']) & 0xC119
@@ -431,11 +447,84 @@ class ControlAdvisor:
                 and s.get('is_replay') is False and s.get('lmu_lap_invalidated') is not True
                 and s.get('lmu_count_lap_flag') not in (0, 1))
 
-    def _ingest_pass(self, s, *, identity=None, track_length_m=None):
+    @staticmethod
+    def _interval(p, old, s, phase, dt, game):
+        """Integrate the preceding measured state, including its last interval."""
+        p['observed_s'] += dt
+        for kind in ('brake','power'):
+            if phase == kind:
+                p[kind+'_s'] += dt
+                p[kind+'_known'] &= p['_counter'] is not None
+            p['held'][kind] = p['held'][kind]+dt if phase == kind and p['_counter'] is True else 0.
+            if p['held'][kind] >= MIN_RUN_S:
+                p[kind+'_events'] = 1
+        if phase == 'brake' and type(old.get('abs_active')) is bool:
+            p['abs_observed_s'] += dt
+            if old['abs_active']:
+                p['abs_s'] += dt
+        if game != 'lmu':
+            return
+        if phase != 'power' or type(old.get('tc_active')) is not bool:
+            p['_tc_start'] = p['_tc_recovery'] = None
+            return
+        p['tc_observed_s'] += dt
+        recovery = p['_tc_recovery']
+        if (recovery and s['session_time'] - recovery[0] <= .45 and recovery[1] == s.get('gear')
+                and s['brake'] < .05 and recovery[2]-s['throttle'] > .15):
+            p['tc_lift'] = True
+        if not old['tc_active']:
+            p['_tc_start'] = None
+            return
+        p['tc_s'] += dt
+        start = p['_tc_start']
+        if not start or start[2] != old.get('gear'):
+            start = p['_tc_start'] = (old['session_time'],old['speed_mps'],old.get('gear'),old['throttle'])
+        age = s['session_time']-start[0]
+        p['tc_longest_s'] = max(p['tc_longest_s'],age)
+        # These are concurrent observations only. They cannot tell us the
+        # cause of a pedal correction or authorize a change in intervention.
+        if start[2] and start[2] > 0 and s.get('gear') == start[2] and age >= .25:
+            p['_tc_recovery'] = s['session_time'],start[2],start[3]
+            p['tc_lift'] |= s['brake'] < .05 and start[3]-s['throttle'] > .15
+            p['tc_slow'] |= (age >= .45 and min(start[3],s['throttle']) >= .65
+                             and 0 <= (s['speed_mps']-start[1])/age < 1.5)
+
+    @staticmethod
+    def _report(diagnostics,key,phase,stage,s):
+        if diagnostics is None:
+            return
+        for control in (('tc',) if phase == 'power' else ('abs','brake_bias') if phase == 'brake' else ()):
+            diagnostics.trace(control,key,stage,s)
+
+    def revoke_scoring(self, s):
+        """A delayed verdict can remove evidence even at unchanged telemetry time."""
+        lap = finite(s.get('lap_number'))
+        invalid = s.get('lmu_lap_invalidated') is True or s.get('lmu_count_lap_flag') in (0, 1)
+        impact = finite(s.get('lmu_last_impact_et'))
+        if not invalid and impact is None:
+            return False
+        def affected(p):
+            return (invalid and p['lap']==lap
+                    or impact is not None and p['start_at'] <= impact <= p['end_at'])
+        if self.active_pass and affected(self.active_pass):
+            self.active_pass['valid'] = False
+        removed = [p for p in self.passes if affected(p)]
+        for p in removed:
+            self.passes.remove(p)
+            self.abs_traces.pop(p['pass_id'],None)
+            if self._abs_latest_id == p['pass_id']:
+                self._abs_latest_id = None
+            for kind in ('power','brake'):
+                if p[kind+'_s'] >= MIN_RUN_S:
+                    self._report(self.diagnostics,p['pass_id'],kind,'retracted',s)
+        return bool(removed)
+
+    def _ingest_pass(self, s, *, identity=None, track_length_m=None, diagnostics=None):
         """Count observed pedal episodes/corner passages, never arbitrary lap bins."""
+        game = (identity or {}).get('game')
         previous, self.pass_previous = self.pass_previous, dict(s)
-        signature = (s.get('run_id'), s.get('control_geometry'), s.get('tire_set_id'),
-                     tuple(s.get(k) for k in ('brake_bias','abs_setting','tc_setting','tire_compound',
+        signature = (game, s.get('run_id'), s.get('session_num'), s.get('control_geometry'), s.get('tire_set_id'),
+                     tuple(s.get(k) for k in ('brake_bias','abs_setting','tc_setting','tc_setting_2','tire_compound',
                            'track_wetness','setup_fingerprint','front_arb_raw','rear_arb_raw',
                            'front_arb','rear_arb','rear_wing','pressure_lf','pressure_rf','pressure_lr','pressure_rr')))
         boundary = (previous is not None and (s.get('on_pit_road') != previous.get('on_pit_road')
@@ -455,10 +544,9 @@ class ControlAdvisor:
         while self.passes and lap is not None and self.passes[0]['lap']<lap-5:
             self.passes.popleft()
         # An unlocated invalidation is a verdict on the lap, including earlier exits.
-        if s.get('lmu_lap_invalidated') is True or s.get('lmu_count_lap_flag') in (0, 1):
-            self.passes = deque((p for p in self.passes if p['lap'] != lap), maxlen=96)
-            if self.active_pass:
-                self.active_pass['valid'] = False
+        if (s.get('lmu_lap_invalidated') is True or s.get('lmu_count_lap_flag') in (0, 1)
+                or previous and previous.get('lmu_last_impact_et') != s.get('lmu_last_impact_et')):
+            self.revoke_scoring(s)
         if previous is None or None in (lap, at, pct):
             self.active_pass = None
             return
@@ -478,16 +566,14 @@ class ControlAdvisor:
             self._abs_latest_id = None
         same_lap = lap == previous.get('lap_number')
         rollover = (lap == previous.get('lap_number',-2)+1 and old_pct>.9 and pct<.1)
-        contiguous = 0 < dt <= .5 and (same_lap or rollover) and 0 <= pct-old_pct+int(rollover) < .05
-        known = (contiguous and self._pass_known(s) and self._pass_known(previous)
+        contiguous = (0 < dt <= ABS_MAX_GAP_S+1e-9 and (same_lap or rollover)
+                      and 0 <= pct-old_pct+int(rollover) < .05 and fresh(s) and fresh(previous))
+        known = (contiguous and self._pass_known(s,game) and self._pass_known(previous,game)
                  and s.get('incidents') == previous.get('incidents') and phase is not None)
-        if (not known or dt > ABS_MAX_GAP_S+1e-9 or s.get('input_fresh') is False
-                or any(s.get(key) is True for key in ('input_stale', 'input_retransmitted', 'input_held',
-                                                       'input_rewound', 'input_after_gap'))):
+        if not known:
             self._abs_latest_id = None
         impact = finite(s.get('lmu_last_impact_et'))
         if impact is not None and (previous.get('lmu_last_impact_et') != impact):
-            self.passes = deque((p for p in self.passes if not p['start_at'] <= impact <= p['end_at']), maxlen=96)
             if old_at < impact <= at:
                 known = False
         # A reported timestamp may precede the previous frame while still
@@ -495,6 +581,12 @@ class ControlAdvisor:
         if impact is not None and self.active_pass and self.active_pass['start_at'] <= impact <= at:
             self.active_pass['valid'] = False
         p = self.active_pass
+        if p and known and p['valid']:
+            self._interval(p,previous,s,old_phase,dt,game)
+            p['end_at'] = at
+        if p and p['valid'] and not known:
+            p['rejection'] = ('gap' if not contiguous else 'traffic' if s.get('traffic_context') != 'SOLO'
+                              or s.get('car_left_right') != 1 else 'unknown_inputs')
         leaving = p and (not (same_lap or rollover) or (p['corner'] is not None and site != p['corner'])
                          or (p['corner'] is None and phase != p['phase']))
         if leaving:
@@ -502,21 +594,31 @@ class ControlAdvisor:
             if known:
                 _abs_observe(p['_abs_trace'], s, previous, dt, phase, old_phase, identity, track_length_m)
             if p['valid'] and max(p['brake_s'], p['power_s']) >= MIN_RUN_S and p['pass_id'] not in self.pass_seen:
-                self.passes.append({k:v for k,v in p.items() if k not in ('held','valid','_abs_trace')})
+                self.passes.append({k:v for k,v in p.items() if k not in ('held','valid') and not k.startswith('_')})
+                for kind in ('power','brake'):
+                    if p[kind+'_s'] >= MIN_RUN_S:
+                        self._report(diagnostics,p['pass_id'],kind,'general_pass',s)
                 self.abs_traces[p['pass_id']] = _abs_finished(p['_abs_trace'])
                 if p['pass_id'] == self._abs_latest_id and p['_abs_trace']['points']:
                     self._abs_latest_end_at = p['_abs_trace']['points'][-1][0]
                 retained = {row['pass_id'] for row in self.passes}
                 self.abs_traces = {key: value for key, value in self.abs_traces.items() if key in retained}
+            elif diagnostics is not None:
+                self._report(diagnostics,p['pass_id'],p['phase'],p.get('rejection','rejected'),s)
             self.pass_seen.append(p['pass_id'])
             self.active_pass = p = None
         entering = ((site is not None and site != old_site) or
                     (site is None and old_site is None and phase in ('brake','power') and phase != old_phase))
+        if p is None and not known and diagnostics is not None and (entering or phase != old_phase):
+            reason = ('gap' if not contiguous else 'traffic' if s.get('traffic_context') != 'SOLO'
+                      or s.get('car_left_right') != 1 else 'unknown_inputs')
+            self._report(diagnostics,('phase',lap,site or at),phase,reason,s)
         if p is None and entering and known:
             pass_id = (s['run_id'], self.pass_generation, int(lap), site or (phase, at))
             p = self.active_pass = dict(pass_id=pass_id, lap=int(lap), corner=site, phase=phase,
-                start_at=old_at, end_at=at, start_pct=pct, observed_s=0., brake_s=0., power_s=0.,
+                start_at=at, end_at=at, start_pct=pct, observed_s=0., brake_s=0., power_s=0.,
                 abs_observed_s=0., abs_s=0., brake_events=0, power_events=0,
+                tc_observed_s=0.,tc_s=0.,tc_longest_s=0.,tc_lift=False,tc_slow=False,_tc_start=None,_tc_recovery=None,
                 brake_known=True, power_known=True, held={'brake':0.,'power':0.}, valid=True)
             p['_abs_trace'] = _abs_new_trace(identity, s, track_length_m, site)
             if site is not None:
@@ -528,21 +630,52 @@ class ControlAdvisor:
         if not known:
             return
         _abs_observe(p['_abs_trace'], s, previous, dt, phase, old_phase, identity, track_length_m)
+        p['_counter'] = self.countersteer
         p['end_at'] = at
-        p['observed_s'] += dt
-        for kind in ('brake','power'):
-            if phase == kind:
-                p[kind+'_s'] += dt
-                p[kind+'_known'] &= self.countersteer is not None
-            p['held'][kind] = p['held'][kind]+dt if phase == kind and self.countersteer is True else 0.
-            if p['held'][kind] >= MIN_RUN_S:
-                p[kind+'_events'] = 1
-        if phase == 'brake' and type(s.get('abs_active')) is bool:
-            p['abs_observed_s'] += dt
-            if s['abs_active']:
-                p['abs_s'] += dt
+
+    def brake_profile(self, lap, corner):
+        """Keep speed crossings, not a second copy of every sample, across map changes."""
+        if not self.passes:
+            return
+        row = self.passes[-1]
+        if (row['lap'], row['corner']) != (lap, corner):
+            return
+        trace = self.abs_traces.get(row['pass_id'])
+        if not trace or trace['reasons']:
+            return
+        points = trace['points']
+        high = math.floor(points[0][2])
+        low = math.ceil(next(p[2] for p in reversed(points)
+                             if p[0] <= points[-1][0] - ABS_TARGET_HOLD_S))
+        if high-low < ABS_MIN_SPEED_DROP_MPS:
+            return
+        # At most 98 triples for 22–120 m/s. Interpolate time, observed
+        # distance and cumulative ABS time at identical speeds on both laps.
+        values = array('d')
+        i = 1
+        for speed in range(high, low-1, -1):
+            while i < len(points) and points[i][2] > speed:
+                i += 1
+            crossing = _abs_crossing(points[i-1:i+1], speed)
+            if crossing is None:
+                return
+            values.extend(crossing)
+        return high, low, values
 
     def view(self, sample=None):
+        # A passage can be appended, evicted, invalidated or cleared. The
+        # remaining rows are immutable. Avoid aggregating up to 96 rows at
+        # every tick while the evidence, displayed settings and scope agree.
+        key = (self.pass_generation, len(self.passes), self.passes[-1]['pass_id'] if self.passes else None,
+               self.settings, self._abs_latest_id, self._abs_current_lap, self._abs_current_scope)
+        if key != self._view_key:
+            self._cached_view = self._build_view()
+            self._view_key = key
+        view = self._cached_view
+        return dict(view, advice=[dict(a) for a in view['advice']], passes=list(view['passes']),
+                    settings=dict(view['settings']), laps=list(view['laps']))
+
+    def _build_view(self):
         rows = list(self.passes)
         key = (tuple(row['pass_id'] for row in rows), self._abs_latest_id, self._abs_current_lap)
         if key != self._abs_comparison_key:
@@ -554,9 +687,15 @@ class ControlAdvisor:
         observed = sum(p['abs_observed_s'] for p in rows)
         active = sum(p['abs_s'] for p in rows)
         duty = active/braking if braking and abs(observed-braking) < 1e-6 else None
+        power = sum(p['power_s'] for p in rows)
+        tc_observed = sum(p['tc_observed_s'] for p in rows)
+        tc_active = sum(p['tc_s'] for p in rows)
+        tc_duty = tc_active/power if power and abs(tc_observed-power) < 1e-6 else None
         result = dict(ready=len(rows)>=PASSES_NEEDED, evidence_unit='eligible_pass', passes=rows,
                       laps=sorted({p['lap'] for p in rows}), settings=settings, advice=[],
                       brake_s=braking, abs_observed_s=observed, abs_s=active,
+                      power_s=power, tc_observed_s=tc_observed, tc_s=tc_active,
+                      tc_duty_pct=round(tc_duty*100) if tc_duty is not None else None,
                       abs_duty_pct=round(duty*100) if duty is not None else None,
                       generation=self.pass_generation, abs_efficiency=efficiency)
         if not result['ready']:
@@ -564,7 +703,9 @@ class ControlAdvisor:
         for control, phase, field in (('brake_bias','brake','brake_bias'),('tc','power','tc_setting'),('abs','brake','abs_setting')):
             eligible = [p for p in rows if p[phase+'_s'] >= MIN_RUN_S]
             unknown=0
-            if control!='abs':
+            tc_observation = (control == 'tc' and tc_duty is not None
+                              and sum(p['tc_longest_s'] >= MIN_RUN_S for p in eligible) >= 2)
+            if control!='abs' and not tc_observation:
                 unknown=sum(not p[phase+'_known'] for p in eligible)
                 eligible=[p for p in eligible if p[phase+'_known']]
             if len(eligible)<PASSES_NEEDED or finite(settings[field]) is None:
@@ -577,6 +718,15 @@ class ControlAdvisor:
                 if abs(denominator-observed_abs)>1e-6:
                     continue
                 text = f'적격 제동 통과 {len(eligible)}회의 제동 관측 {denominator:.1f}초 중 ABS 개입은 {numerator:.1f}초입니다.'
+            elif tc_observation:
+                duration = sum(p['power_s'] for p in eligible)
+                intervention = sum(p['tc_s'] for p in eligible)
+                text = (f'적격 가속 통과 {len(eligible)}회의 가속 {duration:.1f}초 중 '
+                        f'TC 작동 신호는 {intervention:.1f}초입니다.')
+                lift = sum(p['tc_lift'] for p in eligible)
+                slow = sum(p['tc_slow'] for p in eligible)
+                if lift or slow:
+                    text += f' 페달을 다시 놓은 통과는 {lift}회, 가속이 더뎠던 통과는 {slow}회입니다.'
             elif corrections:
                 label = '제동' if phase == 'brake' else '가속'
                 text = f'적격 {label} 통과 {len(eligible)}회 중 {len(corrections)}회에서 반대 조향 신호가 관측됐습니다.'

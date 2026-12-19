@@ -10,11 +10,18 @@ import tkinter as tk
 
 sys.path.append(str(Path(__file__).resolve().parents[1]/'iRacing_Backend'))
 from overlay_studio import select_modules
-from overlay_demo_data import GOAL_BY_KEY
-from overlay_rendering import OverlayRendering
-from overlay_studio_view import sample_graph
-from overlay_theme import COLORS
-from overlay_trace import TraceRenderer
+if __package__:
+    from .overlay_demo_data import GOAL_BY_KEY
+    from .overlay_rendering import OverlayRendering
+    from .overlay_studio_view import sample_graph
+    from .overlay_theme import COLORS
+    from .overlay_trace import TraceRenderer
+else:
+    from overlay_demo_data import GOAL_BY_KEY
+    from overlay_rendering import OverlayRendering
+    from overlay_studio_view import sample_graph
+    from overlay_theme import COLORS
+    from overlay_trace import TraceRenderer
 
 
 def sample_packet(config, session, scene, availability, game):
@@ -181,7 +188,10 @@ def _render(value):
         hud.draw()
         slip = None
         if value.get('slip_preview'):
-            from overlay_slip import sample_feedback, draw_slip
+            if __package__:
+                from .overlay_slip import sample_feedback, draw_slip
+            else:
+                from overlay_slip import sample_feedback, draw_slip
             slip = sample_feedback(value['slip_preview'], value['config'], value['session'])
             draw_slip(hud, slip)
         width,height = hud.x(390),hud.y(150)

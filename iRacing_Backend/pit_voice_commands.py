@@ -1,12 +1,17 @@
 """Explicit local iRacing pit requests. No chat, key injection, or idle polling."""
 import math
 import re
+import threading
 import time
 import unicodedata
 
 from instant_answers import number
 
 VERSION = 3
+
+# The simulator has a single pit command channel. Serialize multi-action
+# requests without excluding telemetry while Windows processes a message.
+_send_lock = threading.Lock()
 
 
 COMMAND_EXAMPLES = [
@@ -229,8 +234,12 @@ def send_sdk(mode,value):
 def execute(command,context,live,owner_valid,send=None,timeout=1.0):
     run=(context.get('snapshot') or {}).get('run_id')
     def current():
-        _,s=live._current_snapshot()
-        if (not run or context.get('connected') is not True or not owner_valid() or live.game!='iracing' or context.get('game')!='iracing'
+        # Consent may read settings from disk. Take the fresh snapshot after it.
+        allowed = run and context.get('connected') is True and owner_valid()
+        with live.lock:
+            _,s=live._current_snapshot()
+            game=live.game
+        if (not allowed or game!='iracing' or context.get('game')!='iracing'
                 or not s or s.get('run_id')!=run or s.get('on_track') is not True or s.get('is_replay') is not False):
             raise ValueError('iRacing의 현재 차량에 연결된 상태에서만 피트 명령을 보낼 수 있습니다.')
         if command.get('compound_kind') and 'compound' not in command:
@@ -238,8 +247,7 @@ def execute(command,context,live,owner_valid,send=None,timeout=1.0):
         return s
     sent=[];send=send or send_sdk
     try:
-        with live.lock:
-            current()
+        with _send_lock:
             if applied(command,current()):
                 return {'result':'command_applied','message':command['name']+' · 이미 같은 설정입니다.', 'sent':[]}
             for mode,value in command['calls']:
@@ -248,9 +256,8 @@ def execute(command,context,live,owner_valid,send=None,timeout=1.0):
                 sent.append([mode,value])
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
-            with live.lock:
-                if applied(command,current()):
-                    return {'result':'command_applied','message':command['name']+' · 게임 반영 확인.', 'sent':sent}
+            if applied(command,current()):
+                return {'result':'command_applied','message':command['name']+' · 게임 반영 확인.', 'sent':sent}
             time.sleep(.05)
         return {'result':'command_unconfirmed','message':command['name']+' · 전송했지만 게임 반영은 확인되지 않았습니다. 피트 설정을 확인하세요.', 'sent':sent}
     except (ValueError,OSError,RuntimeError) as exc:

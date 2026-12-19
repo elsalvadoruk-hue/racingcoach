@@ -7,15 +7,19 @@ from live_views import LiveViews
 from live_reporting import LiveReporting
 from live_drive_lifecycle import DriveLifecycle, sdk_boolean
 from live_input_channels import InputChannelTracker, idle_input_channels_view
-from live_pipeline_diagnostics import PipelineDiagnostics
+from live_pipeline_diagnostics import GCWindow, PipelineDiagnostics, ReadWait
+from live_delay_probe import DelayProbe, cpu_sample
+from time import perf_counter
 
 from collections import deque
+from contextlib import contextmanager, nullcontext
 import ctypes
 import logging
 import math
 import random
 import statistics
 import os
+import sys
 import threading
 import time
 import uuid
@@ -55,6 +59,10 @@ from driving_service import DrivingLearningService
 
 logger = logging.getLogger('iRacingLive')
 
+# Python 3.11+ uses a waitable timer for sleep on Windows. Event.wait can
+# round a 30 Hz deadline to the next 15.6 ms tick. Never change system timers.
+_sample_sleep = time.sleep if os.name == 'nt' and sys.version_info >= (3, 11) else None
+
 
 def number(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
@@ -92,7 +100,8 @@ CHANNELS = {
     'steering_rad': 'SteeringWheelAngle', 'steering_lock_ratio': 'SteeringLockRatio', 'gear': 'Gear',
     'rpm': 'RPM', 'clutch': 'Clutch',
     'fuel_l': 'FuelLevel', 'virtual_energy_pct': 'VirtualEnergyPct', 'brake_bias': 'dcBrakeBias', 'abs_setting': 'dcABS',
-    'tc_setting': 'dcTractionControl', 'tc_active': 'LmuTcActive', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
+    'tc_setting': 'dcTractionControl', 'tc_setting_2': 'dcTractionControl2',
+    'tc_active': 'LmuTcActive', 'on_track': 'IsOnTrack', 'on_pit_road': 'OnPitRoad',
     'is_replay': 'IsReplayPlaying', 'track_temp_c': 'TrackTempCrew',
     'air_temp_c': 'AirTemp', 'incidents': 'PlayerCarMyIncidentCount',
     'incident_severity': 'PlayerIncidents',
@@ -134,11 +143,20 @@ CHANNELS = {
 GAME_NAMES = {'iracing': 'iRacing', 'lmu': 'LMU'}
 TREAD_CHANNELS = tuple(f'{corner}wear{part}' for corner in ('LF', 'RF', 'LR', 'RR') for part in ('L', 'M', 'R'))
 
+# AlignedReference.window and CornerDiagnostics need a longer trail than
+# voice and tire coaching. Include the vetoes and conditions, not just pedals.
+_OVERLAY_HISTORY_FIELDS = (
+    'session_time', 'wall_time', 'run_id', 'lap_number', 'distance_pct',
+    'brake', 'throttle', 'steering_rad', 'speed_mps',
+    'on_track', 'is_replay', 'on_pit_road', 'session_flags', 'car_left_right', 'incidents',
+    'fuel_l', 'track_temp_c', 'track_wetness', 'tire_compound',
+)
+
 
 class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
     SAMPLE_RATE_HZ, BUFFER_SECONDS = 30, 180
 
-    def __init__(self, sdk_factory=None, clock=time.time, result_observer=None):
+    def __init__(self, sdk_factory=None, clock=time.time, result_observer=None, *, retain_full_history=False):
         self.clock = clock
         self.sdk_factory = sdk_factory
         self.slip_shadow_enabled = os.getenv('IRACING_SLIP_SHADOW', '1') == '1'
@@ -150,8 +168,12 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.lock = threading.RLock()
         self.drive_lifecycle = DriveLifecycle()
         self.stop_event = threading.Event()
+        self.overlay_updated = threading.Event()
         self.thread = None
         self.samples = deque(maxlen=self.SAMPLE_RATE_HZ * self.BUFFER_SECONDS)
+        self._overlay_points = None
+        self._retain_full_history = retain_full_history
+        self._full_sample_count = 0
         self.identity = {}
         self.game = 'iracing'
         self.pipeline_diagnostics = PipelineDiagnostics()
@@ -193,7 +215,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.radio.driving_valid = lambda token, now: self.driving_learning.valid(token,now)
         self.radio.driving_result_valid = lambda token, now: self.driving_learning.valid_result(token,now)
         self.radio.corner_conflicts = lambda corner, cause, now: self.driving_learning.corner_conflicts(corner,cause,now)
-        self.controls = ControlAdvisor()
+        self.controls = ControlAdvisor(self.radio.control_trials)
         self.corner_controls = CornerControls()
         self.wheelspin = RaceWheelspin()
         self.tc_exit = ExitCoach()
@@ -255,7 +277,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.timing_log.resume()
         self.driving_learning.resume()
         self.formation_archive.closing = False
-        self.thread = threading.Thread(target=self._loop, name='iracing-live-reader', daemon=True)
+        self.thread = threading.Thread(target=self._loop, kwargs={'monitor': True},
+                                       name='iracing-live-reader', daemon=True)
         self.thread.start()
 
     def stop(self):
@@ -273,6 +296,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.driving_learning.close()
             self.formation_archive.close()
             with self.lock:
+                self._overlay_points = None
                 self._flush_timing()
             self.timing_log.close()
         except BaseException as error:
@@ -310,20 +334,49 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         traffic_ready = self.traffic_log.flush_wait()
         return timing_ready and traffic_ready
 
-    def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None, playback=None):
+    def radio_delivery(self, identifier, status, *, dropped_parts=0, session_time=None, playback=None, reason=''):
         with self.lock:
             now = self.clock()
             # Playback receipts survive ACK and opportunity expiry. Prefixes and
             # RaceRadio.delivery's return value are not ownership evidence.
             receipt = self.radio._deliveries.get(identifier)
+            control_status = status
+            if (receipt and self.run_id and self.run_id == self.radio.run_id == receipt['run_id']
+                    and receipt.get('control_attempt') and status != 'observed'):
+                attempt = receipt['control_attempt']
+                if not receipt.get('completed'):
+                    stage = 'partial' if status == 'completed' and dropped_parts else status
+                    self.radio.control_trials.trace(attempt.control, attempt.opportunity, stage, self.radio.latest,
+                                                    attempt.level, receipt['attempt_number'])
+                began = attempt.started
+                attempt.feedback(identifier, status, now, reason, playback)
+                if not began and attempt.started:
+                    if status not in ('started', 'completed'):
+                        control_status = 'started'
+                    if identifier != attempt.identifier:
+                        # A late start consumes the same opportunity, including
+                        # a queued replacement, never an unrelated later offer.
+                        self.control_recommendations.delivery(attempt.identifier, 'cancelled', now)
+                elif attempt.started and attempt.started_id != identifier:
+                    control_status = 'cancelled'
+                if (receipt['key'] == 'control_tc_wheelspin' and attempt.level == 'B' and status == 'completed'
+                        and attempt.started_id == identifier and not dropped_parts and not receipt.get('completed')):
+                    sample = self.radio.latest
+                    card = self.wheelspin.completed_trial(attempt, self.radio, sample, now)
+                    if card:
+                        self.corner_controls.completed_trial(card, sample)
+                    else:
+                        self.radio.control_trials.trace('tc', attempt.opportunity, 'inconclusive', sample, 'B')
             if (self.run_id and self.run_id == self.radio.run_id
                     and receipt and receipt['run_id'] == self.run_id
                     and receipt.get('control_delivery') and status != 'observed'):
-                self.control_recommendations.delivery(identifier, status, now)
+                self.control_recommendations.delivery(identifier, control_status, now)
+                if control_status == 'started' and status != 'started':
+                    self.control_recommendations.delivery(identifier, status, now)
             self.driving_learning.delivery(identifier, status, dropped_parts)
-            self.wheelspin.delivery(identifier, status)
-            self.wet_abs.delivery(identifier,status)
-            self.corner_controls.bias_delivery(identifier,status)
+            self.wheelspin.delivery(identifier, control_status)
+            self.wet_abs.delivery(identifier,control_status)
+            self.corner_controls.bias_delivery(identifier,control_status)
             receipt = self.radio.delivery(identifier, status, dropped_parts=dropped_parts, session_time=session_time,
                                          playback=playback, now=now)
             if receipt and 'plan_token' in receipt:
@@ -335,6 +388,17 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self._briefed.update(commit)
                 if average is not None and self._stint.get('average') == average:
                     self._stint['average'] = None
+
+    @contextmanager
+    def _timed_lock(self, section):
+        started = time.perf_counter()
+        with self.lock:
+            acquired = time.perf_counter()
+            try:
+                yield
+            finally:
+                self.pipeline_diagnostics.observe_lock(
+                    self.run_id, self.game, section, acquired - started, time.perf_counter() - acquired)
 
     def ingest(self, identity, sample, race=None):
         """Also used by isolated tests. Never accepts telemetry through an HTTP endpoint."""
@@ -357,7 +421,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         if session_time is None:
             return
         now = self.clock()
-        with self.lock:
+        with self._timed_lock('ingest'):
             self.overlay_preparation = None
             if identity.get('game') in ('iracing', 'lmu'):
                 self.game = identity['game']
@@ -368,6 +432,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     self.drill.stop('SESSION_CHANGED')
                     self.practice.reset('SESSION_CHANGED')
                 self.samples.clear()
+                self._overlay_points = None
+                self._full_sample_count = 0
                 self.lap_fuel = None
                 self.fuel_history.clear()
                 self.fuel_feedback.clear()
@@ -426,6 +492,11 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 # audio, question, timing or other telemetry consumers.
                 if self.game == 'lmu':
                     self.radio.revoke_lmu_scoring(sample, race, now)
+                    self.corner_controls.revoke_scoring(sample)
+                    if self.controls.revoke_scoring(sample):
+                        active = self.control_recommendations.active
+                        if active and active.get('action')=='observe':
+                            self.control_recommendations.active = None
                     self._observe_slip(identity,sample,now)
                 return
             cache = self.speech_window_cache
@@ -465,6 +536,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.spotter.reset()
             else:
                 self.spotter.ingest(sample, self.run_id, now)
+            sample['tire_set_id'] = self.tyres.fitted_lap
             self.radio.ingest(sample, self.run_id, now, race, game=self.game)
             self.radio.control_trials.observe(self.run_id, identity, self.radio.metadata.get('session_type'), now)
             if race is not None:
@@ -516,9 +588,33 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.oval_procedures.ingest(sample, self.run_id, now, self.spotter.profile == 'ASPHALT_OVAL',
                 self.radio.metadata.get('session_type') or sample.get('session_type'))
             self.overlay_laps.ingest(sample, self.run_id, self.radio.metadata.get('session_type') or sample.get('session_type'))
-            self.samples.append({**sample, 'session_time': session_time, 'wall_time': now, 'run_id': self.run_id})
+            self._append_sample({**sample, 'session_time': session_time, 'wall_time': now, 'run_id': self.run_id})
             self.state = 'CONNECTED'
             self.message = f'{GAME_NAMES.get(self.game, "iRacing")} 실시간 텔레메트리를 읽고 있습니다.'
+
+    def _append_sample(self, sample):
+        """Keep the full voice window and at least the tire reader's last 96 samples."""
+        self.samples.append(sample)
+        if self._retain_full_history:
+            return
+        self._full_sample_count = min(len(self.samples), self._full_sample_count + 1)
+        cutoff = sample['wall_time'] - self.VOICE_HISTORY_SECONDS
+        if self._overlay_points is not None and self._overlay_points.stamps[-1] < cutoff:
+            self._overlay_points = None
+        # Normally one row expires per tick. Bound catch-up under the live
+        # lock even after a long stall, suspension, or a wall-clock jump.
+        for _ in range(4):
+            if self._full_sample_count <= 96:
+                break
+            index = -self._full_sample_count
+            old = self.samples[index]
+            if not old['wall_time'] < cutoff:
+                break
+            # An in-flight snapshot can still reference old. Replace, never mutate.
+            reduced = {key: old.get(key) for key in _OVERLAY_HISTORY_FIELDS}
+            reduced['_overlay_only'] = True
+            self.samples[index] = reduced
+            self._full_sample_count -= 1
 
     def _observe_slip(self, identity, sample, now):
         if not self.slip_shadow_enabled:
@@ -581,7 +677,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def spotter_link_health(self):
         """Read the existing source only; no SDK access, radio work or context copy."""
-        with self.lock:
+        with self._timed_lock('health'):
             now=self.clock()
             sample=self.samples[-1] if self.samples else {}
             observed=sample.get('wall_time')
@@ -597,7 +693,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def spotter_status(self, after=0, *, should_publish=None):
         # The fast event path does not copy the 180-second coaching buffer.
-        with self.lock:
+        with self._timed_lock('spotter'):
             now = self.clock()
             view = self.spotter.view(now, after, connected=self.state == 'CONNECTED')
             link, observed_at = self._link_observation
@@ -750,6 +846,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def _reset_live(self, reason):
         with self.lock:
+            self._overlay_points = None
             self.input_channel_tracker.reset()
             self.slip_safety.reset(reason)
             self.driving_learning.slip_live.reset()
@@ -777,18 +874,35 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.setup_advisor.reset()
 
     def _tick(self, sdk):
-        started = time.monotonic()
+        started = perf_counter()
+        cpu = cpu_sample(started)
         wall = self.clock()
         try:
             result = self._read_tick(sdk)
             diagnostics = getattr(self, 'pipeline_diagnostics', None)
             if result and diagnostics is not None:
+                # The adapter may expose a mutable diagnostic dictionary. Read
+                # the optional evidence before taking the live lock so a
+                # legacy/faulty bridge cannot extend the ingest critical path.
+                read_stages = None
+                if self.game == 'lmu':
+                    try:
+                        read_stages = getattr(sdk, 'read_diagnostics', None)
+                    except Exception:
+                        # Optional diagnostics must never turn a good frame
+                        # into a reader failure.
+                        read_stages = None
+                acquiring = perf_counter()
                 with self.lock:
+                    acquired = perf_counter()
                     sample = self.samples[-1] if self.samples else {}
                     accepted = (self.state == 'CONNECTED' and sample.get('run_id') == self.run_id
                                 and number(sample.get('wall_time')) is not None and sample['wall_time'] >= wall)
                     diagnostics.observe(self.run_id, self.game, sample.get('session_time') if accepted else None, wall,
-                                        started, time.monotonic()-started)
+                                        started, perf_counter()-started, wait=getattr(self, '_read_wait', None),
+                                        lock_wait=acquired - acquiring, gc_window=getattr(self, '_gc_window', None),
+                                        cpu=cpu, probe=getattr(self, '_delay_probe', None),
+                                        read_stages=read_stages)
             return result
         except Exception:
             # Logic/read errors are not evidence that the driver left a game.
@@ -947,8 +1061,10 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.ingest(identity, sample, race)
                 if self.traffic_log.folder is not None:
                     try:
-                        self.traffic_log.record(traffic_snapshot(sdk, names, sample, identity),
-                                                self.run_id, sample.get('session_time'))
+                        when = sample.get('session_time')
+                        if self.traffic_log.snapshot_due(self.run_id, when):
+                            self.traffic_log.record(traffic_snapshot(sdk, names, sample, identity),
+                                                    self.run_id, when)
                     except Exception:
                         self.traffic_log.fail(self.run_id)
             self._observe_final_result(sdk, sample)
@@ -995,7 +1111,19 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         return self.alongside(self.clock(), number(sample.get('distance_pct')), cars,
                               parse_measure(weekend.get('TrackLength'), 'distance'))
 
-    def _loop(self):
+    def _loop(self, *, monitor=False):
+        # Callback lifetime follows the reader thread, even on exceptional exits.
+        with (DelayProbe() if monitor else nullcontext()) as probe, GCWindow() as window:
+            self._gc_window = window
+            self._delay_probe = probe
+            try:
+                self._reader_loop(window)
+            finally:
+                self._delay_probe = None
+                self._gc_window = None
+                self._read_wait = None
+
+    def _reader_loop(self, window):
         sdk = None
         self._race_read_at, self._race_session = -math.inf, None
         try:
@@ -1012,9 +1140,15 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         sample_deadline = None
         scheduled_game = None
         sample_period = 1 / self.SAMPLE_RATE_HZ
+        sample_sleep = _sample_sleep
+        scheduled_wait = None
+        overlay_updated = getattr(self, 'overlay_updated', None)
         while not self.stop_event.is_set():
-            iteration_started = time.monotonic()
+            poll_at = perf_counter()
             self._poll_hotkey()
+            self._read_wait = (ReadWait(*scheduled_wait[:4], perf_counter() - poll_at, window, *scheduled_wait[4:])
+                               if scheduled_wait else None)
+            scheduled_wait = None
             if sdk is None:
                 sample_deadline = None
                 self.stop_event.wait(.05)
@@ -1024,6 +1158,11 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if last_read is not None and started - last_read > 1.:
                     logger.warning('Live loop stalled %.2f s between reads', started - last_read)
                 ticked = self._tick(sdk)
+                tick_returned = perf_counter()
+                # Signal after releasing the telemetry lock. No frame, callbacks
+                # or queue: a slow HUD always reads just the latest snapshot.
+                if overlay_updated is not None:
+                    overlay_updated.set()
                 last_read = time.monotonic() if ticked else None
                 if ticked is False:
                     sample_deadline = None
@@ -1044,6 +1183,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self._reset_live('DISCONNECTED')
                 self.state = 'WAITING'
                 self.message = '실시간 데이터 연결을 다시 확인하고 있습니다.'
+                if overlay_updated is not None:
+                    overlay_updated.set()
                 try:
                     sdk.shutdown()
                 except Exception:
@@ -1057,12 +1198,30 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 scheduled_game = game
             # Both existing SDKs include work in their deadline. A delayed
             # wake skips missed slots; no duplicate SDK or catch-up reads.
-            finished = time.monotonic()
-            sample_deadline = (iteration_started + sample_period if sample_deadline is None
+            finished = perf_counter()
+            sample_deadline = (poll_at + sample_period if sample_deadline is None
                                else sample_deadline + sample_period)
             if sample_deadline <= finished:
                 sample_deadline += (math.floor((finished - sample_deadline) / sample_period) + 1) * sample_period
-            self.stop_event.wait(sample_deadline - finished)
+            requested = sample_deadline - finished
+            sampling = perf_counter()
+            cpu_before = cpu_sample(sampling)
+            before = perf_counter()
+            # Only an active frame can delay stop by up to one sample period.
+            # Keep all longer disconnected/error waits interruptible.
+            if sample_sleep is None or self.stop_event.is_set():
+                self.stop_event.wait(requested)
+            else:
+                try:
+                    sample_sleep(requested)
+                except OSError:
+                    # Do not let a timer failure end collection or keep retrying
+                    # that timer on every tick of this reader.
+                    sample_sleep = None
+                    self.stop_event.wait(max(0., sample_deadline - perf_counter()))
+            after = perf_counter()
+            scheduled_wait = (tick_returned, requested, before, after,
+                              cpu_before if before - sampling <= .005 else None, cpu_sample(after))
         if sdk is not None:
             sdk.shutdown()
         self.state = 'STOPPED'

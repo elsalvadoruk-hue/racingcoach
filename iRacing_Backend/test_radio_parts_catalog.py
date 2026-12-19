@@ -41,7 +41,7 @@ class MultipartCatalogTests(unittest.TestCase):
             ('live_coaching.py', '_track_sectors', 'damage_check'),
             ('race_wheelspin.py', 'ingest', 'dynamic'),
             ('tc_exit_coach.py', 'speak', 'dynamic'),
-            ('corner_controls.py', 'speak_bias', 'control_bias_corner'),
+            ('corner_controls.py', 'speak_bias', 'dynamic'),
         }
         # New builders must add an exercised representative below. This inventory
         # also prevents silently missing a new file or a second construction site.
@@ -72,7 +72,7 @@ class MultipartCatalogTests(unittest.TestCase):
             if kwargs.get('speech_parts') and len(radio.pending) > before:
                 event = radio.pending[-1]
                 source = (Path(caller.f_code.co_filename).name, caller.f_code.co_name,
-                          'dynamic' if caller.f_code.co_name in ('_laps','_results','ingest','speak') else args[0])
+                          'dynamic' if caller.f_code.co_name in ('_laps','_results','ingest','speak','speak_bias') else args[0])
                 found.add(source)
                 records.append(event)
             return result

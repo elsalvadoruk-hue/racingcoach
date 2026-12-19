@@ -2,7 +2,8 @@ import catalog from './voiceAlerts.json';
 
 export function alertGroups(scope, game = 'iracing') {
   return catalog[scope].filter(g => !g.games || g.games.includes(game)).map(g => ({ ...g,
-    items: g.items.filter(i => !i.games || i.games.includes(game)) }));
+    items: g.items.filter(i => !i.games || i.games.includes(game))
+      .map(item => game === 'lmu' && item.lmuText ? { ...item, ...item.lmuText } : item) }));
 }
 
 export function defaultAlerts(scope, game = 'iracing', legacy = {}) {

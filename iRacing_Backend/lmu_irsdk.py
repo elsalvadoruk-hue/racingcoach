@@ -230,6 +230,7 @@ class LmuIrsdk:
         self.normalised = normalised   # replay sources yield already-normalised frames
         self.clock = clock
         self.source = self._candidate = None
+        self.read_diagnostics = None
         self.is_initialized = False
         self.snapshot = None
         self.received_at = None
@@ -283,6 +284,7 @@ class LmuIrsdk:
                 pass
         self.is_initialized = False
         self.snapshot = self.last_et = self.received_at = self.scoring = None
+        self.read_diagnostics = None
         self.vars, self.info = {}, {}
         self.left_right.reset()
         self.projected.clear()
@@ -308,14 +310,28 @@ class LmuIrsdk:
     def freeze_var_buffer_latest(self):
         if self.source is None:
             return
+        started = time.perf_counter()
         try:
             raw = self.source.read(timeout_ms=20)
         except Exception as exc:
             self.unavailable = getattr(exc, 'code', type(exc).__name__)
             self.received_at = None   # reported as disconnected; the loop shuts us down
-            return
-        if raw is None:
-            return
+            raw = None
+        received = time.perf_counter()
+        if raw is not None:
+            self._apply_frame(raw)
+        finished = time.perf_counter()
+        try:
+            details = getattr(self.source, 'read_diagnostics', None)
+            details = details.copy() if type(details) is dict else {}
+        except Exception:
+            details = {}  # Optional instrumentation must never drop a good frame.
+        self.read_diagnostics = dict(details,
+            source_total_ms=round((received - started) * 1000., 3),
+            adapter_ms=round((finished - received) * 1000., 3),
+            total_ms=round((finished - started) * 1000., 3))
+
+    def _apply_frame(self, raw):
         raw_inputs = ({k: raw.get(k) for k in ('engine_rpm', 'clutch_ratio', 'abs_active', 'tc_active')}
                       if isinstance(raw, dict) else {})
         snapshot = raw if self.normalised else normalise_frame(raw)

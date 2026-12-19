@@ -144,6 +144,182 @@ class SelectionTests(unittest.TestCase):
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_packed_patch_rejection_forces_full_rows_before_resuming_updates(self):
+        from scripts.overlay_commands import merge_display_patch
+        with tempfile.TemporaryDirectory() as tmp:
+            service = OverlayReference(Path(tmp), Mock())
+            service.reference = AlignedReference(Lap(), 5000)
+            service.observe = Mock()
+            controller = OverlayController(Path(tmp)/'hud.json', reference=service)
+            controller._start_child = Mock()
+            controller.auto_show = True
+            controller._comparison_columns = controller._packed_columns = True
+            controller.command = Mock()
+            controller.sync(live(), report=False)
+            original = controller.command.call_args.args[1]
+            self.assertIsInstance(original['comparison']['reference'], list)
+            controller.command.side_effect = RuntimeError('patch rejected')
+            with self.assertRaisesRegex(RuntimeError, 'patch rejected'):
+                controller.sync(live(distance_pct=.501), report=False)
+            action, patch_data = controller.command.call_args.args
+            self.assertEqual(action, 'display_patch')
+            self.assertIn('f64le', patch_data['comparison_columns']['reference']['offset'])
+            self.assertIsNone(controller.display_baseline)
+
+            controller.command.side_effect = None
+            controller.sync(live(distance_pct=.502), report=False)
+            action, restored = controller.command.call_args.args
+            self.assertEqual(action, 'display')
+            self.assertEqual(restored['comparison'], service.reference.window(live(distance_pct=.502)))
+            for index, packed in enumerate((True, False), 3):
+                controller._packed_columns = packed
+                view = live(distance_pct=.5+index/1000)
+                controller.sync(view, report=False)
+                action, changes = controller.command.call_args.args
+                self.assertEqual(action, 'display_patch')
+                self.assertIsInstance(changes['comparison_columns']['reference']['offset'], dict if packed else list)
+                restored = merge_display_patch(restored, json.loads(json.dumps(changes, allow_nan=False)))
+                self.assertEqual(restored['comparison'], service.reference.window(view))
+
+    def test_negotiation_preserves_full_display_and_legacy_rows_on_scope_changes(self):
+        from scripts.overlay_commands import merge_display_patch
+        with tempfile.TemporaryDirectory() as tmp:
+            service = OverlayReference(Path(tmp), Mock())
+            service.reference = AlignedReference(Lap(), 5000)
+            service.observe = Mock()
+            controller = OverlayController(Path(tmp)/'hud.json', reference=service)
+            controller._start_child = Mock()
+            controller.command = Mock()
+            controller.auto_show = True
+            previous = {}
+            for index in range(8):
+                view = live(distance_pct=.5+index/3000, on_pit_road=index==5)
+                view['run_id'] = str(index//4)
+                controller._comparison_columns = 2 <= index < 7
+                controller.sync(view, report=False)
+                action, values = controller.command.call_args.args
+                values = json.loads(json.dumps(values, allow_nan=False))
+                if index in (0, 4, 5, 6):
+                    self.assertEqual(action, 'display')
+                    previous = values
+                else:
+                    self.assertEqual(action, 'display_patch')
+                    key = 'comparison_columns' if controller._comparison_columns else 'comparison_rows'
+                    self.assertIn(key, values)
+                    previous = merge_display_patch(previous, values)
+                expected = service.reference.window(view) if index != 5 else None
+                self.assertEqual(previous['comparison'], expected)
+
+    def test_column_patch_round_trip_keeps_both_traces_and_breaks(self):
+        from overlay_control import display_patch
+        from scripts.overlay_commands import merge_display_patch
+        ref = AlignedReference(Lap(), 5000)
+        ref.times[1030:1040] = np.nan
+        ref.grid['Brake'][1160] = np.nan
+        for start, end in ((.42,.5), (.995,.01), (.01,.02)):
+            view = live(distance_pct=end)
+            for index, item in enumerate(view['points']):
+                value = start + ((end-start)%1) * (index/150)
+                item.update(distance_pct=value%1, lap_number=2-int(start>end and value<1),
+                            steering_rad=None if index%2 else -.04)
+            view['points'][113]['session_time'] -= 2
+            expected = ref.window(view)
+            columns = ref.window(view, columns=True)
+            previous = dict(comparison=None, points=[])
+            current = dict(comparison=columns, points=[])
+            patch_data = display_patch(previous, current)
+            self.assertIs(patch_data['comparison_columns'], columns)
+            self.assertEqual(display_patch(current, current), {})
+            restored = merge_display_patch(previous, json.loads(json.dumps(patch_data, allow_nan=False)))
+            self.assertEqual(restored['comparison'], expected)
+            self.assertEqual(display_patch(current, previous), {'comparison':None})
+            columns['reference']['brake'].append(None)
+            with self.assertRaises(ValueError):
+                merge_display_patch(previous, patch_data)
+
+    def test_long_trace_uses_bounded_interpolation_and_preserves_scalar_offsets(self):
+        reference = AlignedReference(Lap(), 5000)
+        reference.times[:] = 100 * reference.distance ** 1.2
+        rows = [dict(on_track=True, is_replay=False, on_pit_road=False,
+                     session_time=50+i/30, lap_number=2, distance_pct=.42+i/24000,
+                     brake=.2, throttle=.8, steering_rad=-.04) for i in range(1401)]
+        anchor = reference.at(rows[-1]['distance_pct'])
+        expected = [reference.at(p['distance_pct'])-anchor for p in rows]
+        with patch('overlay_reference.np.interp', wraps=np.interp) as interp:
+            current = reference.window({'snapshot': rows[-1], '_history': tuple(rows)})['current']
+        self.assertEqual([p['offset'] for p in current], expected)
+        self.assertTrue(current[0]['break'])
+        self.assertFalse(any(p['break'] for p in current[1:]))
+        self.assertLess(interp.call_count, 20)
+        self.assertLessEqual(max(np.size(c.args[0]) for c in interp.call_args_list), 512)
+
+    def test_invalid_distance_blocks_older_rows_even_at_a_batch_boundary(self):
+        reference = AlignedReference(Lap(), 5000)
+        rows = [dict(on_track=True, is_replay=False, on_pit_road=False, session_time=i/30,
+                     lap_number=2, distance_pct=.42+i/10000, brake=.2, throttle=.8)
+                for i in range(700)]
+        for index, invalid in enumerate((None, False, True, '0.45', float('nan'), float('inf'), -.1, 1.1)):
+            gap = 380 + index
+            history = rows.copy()
+            history[-gap-1] = dict(history[-gap-1], distance_pct=invalid)
+            with self.subTest(invalid=invalid):
+                current = reference.window({'snapshot': rows[-1], '_history': history})['current']
+                self.assertEqual(len(current), gap)
+                self.assertTrue(current[0]['break'])
+
+    def test_missing_reference_interval_does_not_bridge_and_exact_knots_are_usable(self):
+        grid = Lap().grid(2501, 5000)
+        grid['time_s'][1080] = np.nan
+        ref = AlignedReference(GridReference(grid, 100), 5000)
+        positions = [.4316, .432, .4321, .4324, .4326, .4328]
+        history = [dict(session_time=i/30, lap_number=1, distance_pct=pct, on_pit_road=False,
+                        on_track=True, is_replay=False) for i, pct in enumerate(positions)]
+        current = ref.window({'snapshot': history[-1], '_history': history})['current']
+        self.assertEqual([row['offset'] for row in current],
+                         [ref.at(p)-ref.at(positions[-1]) for p in positions[-3:]])
+        self.assertTrue(current[0]['break'])
+
+    def test_unusable_earlier_measurement_cannot_hide_current_points(self):
+        ref = AlignedReference(Lap(), 5000)
+        latest = dict(on_track=True, is_replay=False, on_pit_road=False, session_time=4.,
+                      lap_number=1, distance_pct=.6, brake=.1, throttle=.8)
+        expected = ref.window({'snapshot': latest, '_history': [latest]})
+        for gap in (None, dict(latest, distance_pct=10**400),
+                    dict(latest, is_replay=True, distance_pct=10**400)):
+            with self.subTest(gap=gap):
+                view = {'snapshot': latest, '_history': [dict(latest, session_time=3.9), gap, latest]}
+                self.assertEqual(ref.window(view), expected)
+        self.assertIsNone(ref.window({'snapshot': dict(latest, distance_pct=10**400)}))
+
+    def test_reference_channels_are_read_in_blocks_without_losing_breaks_or_invalid_values(self):
+        class CountReads(np.ndarray):
+            scalar_reads = 0
+
+            def __getitem__(self, index):
+                if isinstance(index, (int, np.integer)):
+                    CountReads.scalar_reads += 1
+                return super().__getitem__(index)
+
+        grid = Lap().grid(3001, 5000)
+        grid['time_s'] *= .3
+        grid['SteeringWheelAngle'] = np.full(3001, -.25)
+        grid['time_s'][805:808] = np.nan
+        grid['SteeringWheelAngle'][906] = np.inf
+        grid['Brake'][909] = np.nan
+        ref = AlignedReference(GridReference(grid, 30), 5000)
+        for name in ('Brake', 'Throttle', 'SteeringWheelAngle'):
+            ref.grid[name] = ref.grid[name].view(CountReads)
+        anchor = ref.at(.5)
+        view = {'snapshot': {'distance_pct': .5, 'lap_number': 3}}
+        rows = ref.window(view)['reference']
+        selected = [i for i,t in enumerate(grid['time_s']) if -10 <= t-anchor <= 2]
+        self.assertEqual([r['offset'] for r in rows], [float(grid['time_s'][i]-anchor) for i in selected])
+        self.assertEqual([i for i,r in zip(selected, rows) if r['break']], [selected[0], 808])
+        self.assertIsNone(rows[selected.index(906)]['steering_deg'])
+        self.assertIsNone(rows[selected.index(909)]['brake'])
+        self.assertAlmostEqual(rows[0]['steering_deg'], np.degrees(.25))
+        self.assertEqual(CountReads.scalar_reads, 0)
+
     def test_small_finish_gap_joins_measured_ends_without_clearing_history(self):
         grid = Lap().grid(2501, 5000)
         for name, values in grid.items():
@@ -403,15 +579,20 @@ class WorkerTests(unittest.TestCase):
         # Mock the SDK mapping separately; no real SDK or Windows keyboard calls.
         from unittest.mock import MagicMock
         sdk = MagicMock()
+        sdk.game = 'iracing'
         sdk.is_initialized = sdk.is_connected = True
         sdk.var_headers_names = list(data)
         sdk.__getitem__.side_effect = data.__getitem__
         reader.sdk_factory = lambda: sdk
         reader._poll_hotkey = Mock()
         captured = []
-        sdk.unfreeze_var_buffer_latest.side_effect = lambda: captured.append(reader.overlay_state())
-        reader.stop_event.wait = lambda _: reader.stop_event.set()
+        def capture_frame():
+            reader.stop_event.set()
+            captured.append(reader.overlay_state())
+        sdk.unfreeze_var_buffer_latest.side_effect = capture_frame
         reader._loop()
+        sdk.unfreeze_var_buffer_latest.assert_called_once_with()
+        sdk.shutdown.assert_called_once_with()
         view = captured[0]
         self.assertTrue(view['connected'])
         self.assertFalse(view['snapshot']['on_track'])

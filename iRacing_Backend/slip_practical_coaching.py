@@ -12,7 +12,7 @@ from copy import deepcopy
 from statistics import median
 
 from slip_coaching import SlipCoaching, ACTION_FEATURES, _identity
-from slip_history import clean_pass, digest, finite
+from slip_history import digest, finite
 from slip_live_passes import SlipLivePassProducer, VERSION as SOURCE_VERSION, corner_key
 from slip_lmu_passes import SlipLmuPassProducer
 from slip_practical import _clean, _group, _same_settings, _conditions, practical_source_allowed
@@ -78,11 +78,13 @@ def _comparison_measurements(latest, reference, feature):
         input_delta=difference(feature),slip_delta_deg=difference('peak_deg'))
 
 
-def _pass_readiness(rows, now, *, kind='corner', selected=()):
-    """Explain the same comparisons as selection without granting a live cue."""
+def _select_with_readiness(rows, now, *, kind='corner'):
+    """Keep checks local to one group and one observation time."""
     ordered=sorted(rows,key=lambda row:(row['end_s'],row['id']))[-8:]
-    if not ordered:return None
+    if not ordered:return [],None
     latest=ordered[-1]
+    evaluated={}
+    selected=_select(ordered,now,kind=kind,evaluated=evaluated)
     result=dict(pass_id=latest['id'],session=latest['session'],lap=latest['lap'],
         corner=latest['corner'],window=latest['window'],phase=latest['phase'],kind=kind,
         stint_id=latest['practical']['stint_id'],end_s=latest['end_s'],
@@ -90,7 +92,11 @@ def _pass_readiness(rows, now, *, kind='corner', selected=()):
         stage='COMPARISON',coaching_eligible=False,actions=[])
     for action,(feature,direction,phase,window_kind) in ACTION_SPECS.items():
         if latest['phase']!=phase or kind!=window_kind:continue
-        pairs=[(earlier,_pair_checks(latest,earlier,now,feature,direction)) for earlier in ordered[:-1]]
+        pairs=evaluated.get(action)
+        if pairs is None:
+            # Selection can veto a whole traversal or a missing input early.
+            # Still report every failed check for those cases.
+            pairs=[(earlier,_pair_checks(latest,earlier,now,feature,direction)) for earlier in ordered[:-1]]
         chosen=next((model for model in selected if model['action']==action),None)
         reference=next((row for row,checks in reversed(pairs) if all(checks.values())),None)
         if reference is None and pairs:reference=pairs[-1][0]
@@ -104,7 +110,7 @@ def _pass_readiness(rows, now, *, kind='corner', selected=()):
     elif latest['validity'] not in ('VALID','PROVISIONAL'):result['stage']='SOURCE_INVALID'
     elif not result['actions']:result['stage']='NO_ACTION_FOR_PHASE'
     else:result['stage']=result['actions'][0]['stage']
-    return result
+    return selected,result
 
 
 def _pair_checks(latest, earlier, now, feature, direction):
@@ -269,7 +275,7 @@ def _evidence(latest, reference):
             for field,unit in MEASURE_UNITS.items()]
 
 
-def _select(rows, now, *, kind='corner'):
+def _select(rows, now, *, kind='corner', evaluated=None):
     """Compare the latest complete traversal with earlier normal traversals.
 
     The latest traversal must actually be worse. Once ordinary driving already
@@ -290,18 +296,22 @@ def _select(rows, now, *, kind='corner'):
         if latest['phase']!=phase or kind!=window_kind:continue
         if a.get(feature) is None:
             continue
-        options=[]
-        for earlier in ordered[:-1]:
-            b=earlier['metrics']
-            if not all(_pair_checks(latest,earlier,now,feature,direction).values()):continue
-            gain=a['time_s']-b['time_s']
-            error=a['time_error_s']+b['time_error_s']
-            options.append((earlier,gain,error))
-        if not options:
+        pairs=[]
+        if evaluated is not None:
+            evaluated[action]=pairs
+        earlier=None
+        for prior in ordered[:-1]:
+            checks=_pair_checks(latest,prior,now,feature,direction)
+            pairs.append((prior,checks))
+            if all(checks.values()) and (earlier is None or
+                    (prior['end_s'],prior['id'])>(earlier['end_s'],earlier['id'])):
+                earlier=prior
+        if earlier is None:
             continue
         # Prefer the nearest earlier comparable observation, not the fastest
         # historical outlier or a threshold fitted to future outcomes.
-        earlier,gain,error=max(options,key=lambda option:(option[0]['end_s'],option[0]['id']))
+        gain=a['time_s']-earlier['metrics']['time_s']
+        error=a['time_error_s']+earlier['metrics']['time_error_s']
         notes,_=_conditions(latest,[earlier])
         found.append(dict(state='OBSERVATIONAL_TRIAL',action=action,feature=feature,
             text=('최근 같은 연속 코너에서 첫 진입 속도와 추정 슬립이 낮을 때 전체 구간 시간이 더 짧았습니다.'
@@ -460,6 +470,7 @@ class PracticalSlipCoaching(SlipCoaching):
         if (key!=source_key or producer.identity.get('game')!=source_game or producer.blocked or producer.paused):
             self.reason='SOURCE_GENERATION_CHANGED';return
         scope=digest(producer.identity)
+        run_hash=digest(producer.run_id)
         source_setup=(producer.previous or {}).get('setup_fingerprint')
         active={item['id']:item for item in definitions if item.get('kind') in ('corner','chain')}
         bindings={}
@@ -471,16 +482,7 @@ class PracticalSlipCoaching(SlipCoaching):
         source_rejections=defaultdict(int)
         conflicts=set()
         for raw in raw_rows:
-            row=_clean(raw)
-            if row is None and isinstance(raw,dict) and not raw.get('sample') and not raw.get('replay_only'):
-                marker=clean_pass(raw)
-                meta=(marker or {}).get('practical',{})
-                if (marker is not None and practical_source_allowed(marker)
-                        and marker['method'] in ('body_rear_v1','body_beta_v1')
-                        and meta and (meta['window_complete'] is False or meta['phase_complete'] is False)):
-                    # A newer incomplete source window is a tombstone, not
-                    # permission to reuse an older complete bad traversal.
-                    row=dict(marker,validity='INVALID')
+            row=_clean(raw,retain_incomplete=True)
             if row is None:
                 reason=('RECORDED_OR_UNTRUSTED_SOURCE' if isinstance(raw,dict)
                     and (raw.get('source') not in ('IRACING_LIVE','LMU_PYTHON')
@@ -493,7 +495,7 @@ class PracticalSlipCoaching(SlipCoaching):
                 continue
             meta=row['practical']
             if (row['session']!=producer.session or row['scope']!=scope
-                    or meta['run_hash']!=digest(producer.run_id) or meta['producer_generation']!=producer.generation
+                    or meta['run_hash']!=run_hash or meta['producer_generation']!=producer.generation
                     or meta['stint_id']!=producer.practical_stint_id or (row['corner'],row['window']) not in bindings):
                 source_rejections['SOURCE_CONTEXT_MISMATCH']+=1
                 continue
@@ -521,8 +523,7 @@ class PracticalSlipCoaching(SlipCoaching):
                 source_rejections['LATEST_ATTEMPT_UNAVAILABLE']+=1
                 continue  # A newer unavailable traversal cannot revive an old cue.
             corner,window=bindings[(rows[0]['corner'],rows[0]['window'])]
-            selected=_select(rows,now,kind=window['kind'])
-            audit=_pass_readiness(rows,now,kind=window['kind'],selected=selected)
+            selected,audit=_select_with_readiness(rows,now,kind=window['kind'])
             shadow_selected,shadow_audits=_shadow_select(rows,now,kind=window['kind'])
             if audit is not None:
                 audit['actions'].extend(shadow_audits)

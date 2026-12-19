@@ -74,12 +74,14 @@ export function cornerAnnotations(corner, rows, trackLength, controls = {}) {
     if (!a.runs.length && !b.runs.length) continue;
     // An intervention is useful context even when durations are similar. Missing
     // coverage is never treated as zero, nor compared with an aggregate lap.
-    const comparable = a.complete && b.complete;
-    add({ key: `${kind}_active`, label: `${kind.toUpperCase()} 개입`, channel, at: a.at, refAt: b.at,
+    const estimated = a.estimated || b.estimated;
+    const comparable = a.complete && b.complete && !estimated;
+    add({ key: `${kind}_active`, label: `${kind.toUpperCase()} 개입${estimated ? ' (추정 포함)' : ''}`, channel, at: a.at, refAt: b.at,
       difference: comparable ? a.duration - b.duration : 0, score: comparable ? 1 + Math.abs(a.duration - b.duration) / .2 : .8,
       value: a.pointOnly ? '개입 관측 · 시간 확인 필요' : a.observed ? `${a.duration.toFixed(2)}초${a.complete ? '' : ' 이상'}` : '내 랩 관측 없음',
-      text: `내 랩 ${a.pointOnly ? '순간 개입 (시간 확인 필요)' : a.observed ? `${a.duration.toFixed(2)}초${a.complete ? '' : ' (일부 관측)'}` : '확인 필요'} / 기준 ${b.pointOnly ? '순간 개입 (시간 확인 필요)' : b.observed ? `${b.duration.toFixed(2)}초${b.complete ? '' : ' (일부 관측)'}` : '확인 필요'}`,
-      hint: '실제 개입 신호의 첫 위치로 이동합니다. 개입 자체를 실수로 판단하지 않으며 페달·속도와 함께 확인하세요.' });
+      text: `내 랩 ${a.estimated ? '추정 ' : ''}${a.pointOnly ? '순간 개입 (시간 확인 필요)' : a.observed ? `${a.duration.toFixed(2)}초${a.complete ? '' : ' (일부 관측)'}` : '확인 필요'} / 기준 ${b.estimated ? '추정 ' : ''}${b.pointOnly ? '순간 개입 (시간 확인 필요)' : b.observed ? `${b.duration.toFixed(2)}초${b.complete ? '' : ' (일부 관측)'}` : '확인 필요'}`,
+      hint: estimated ? '제동 신호로 개입을 추정했습니다. 실측값과 직접 비교하지 않습니다.' :
+        '실제 개입 신호의 첫 위치로 이동합니다. 개입 자체를 실수로 판단하지 않으며 페달·속도와 함께 확인하세요.' });
   }
   const deltaAt = pct => {
     if (!finite(pct)) return null;

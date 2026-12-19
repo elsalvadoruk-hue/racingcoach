@@ -137,7 +137,8 @@ def backend_running():
 def make_collector():
     import irsdk
     from live_telemetry import LiveTelemetry
-    collector = LiveTelemetry(sdk_factory=irsdk.IRSDK)
+    # The diagnostic drain may fall behind and needs the original slip rows.
+    collector = LiveTelemetry(sdk_factory=irsdk.IRSDK, retain_full_history=True)
     collector.slip_shadow_enabled = True
     collector.speech_shortcuts_managed = True
     return collector

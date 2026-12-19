@@ -64,6 +64,14 @@ test('one-sided ABS is observed context, not a fabricated reference comparison',
   assert.equal(note.difference,0);
 });
 
+test('an estimated active interval never ranks as a difference from measured ABS', () => {
+  const signal={available:true,coverage:[[.2,.5]],events:[[.25,.26,.1]]};
+  const controls={abs:{target:{...signal,estimated:true},reference:{...signal,events:[]}}};
+  const [note]=cornerAnnotations({entry_pct:.2,apex_pct:.3,exit_pct:.5,target:{},reference:{}},[],1000,controls);
+  assert.match(note.text,/추정/);
+  assert.equal(note.difference,0);
+});
+
 test('legacy TC payloads never create a comparison point', () => {
   const signal={available:true,coverage:[[.2,.5]],events:[[.25,.26,.1]]};
   const notes=cornerAnnotations({entry_pct:.2,apex_pct:.3,exit_pct:.5,target:{},reference:{}},[],1000,{tc:{target:signal,reference:signal}});

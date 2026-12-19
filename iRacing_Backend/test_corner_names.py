@@ -128,12 +128,59 @@ class ConfirmationTests(unittest.TestCase):
         self.store = CornerDefinitionStore(self.path)
         api._CORNER_DEFINITIONS.clear()
 
+    def test_slow_name_save_never_holds_up_live_ingest_or_spotter(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        identity = dict(game='iracing', car_id='car', track_id='523', track_config='')
+        self.store.put(('car', 'p', 'n', '523', 'tp', 'tn', '', 'v1', 7000), segments(.1, .4))
+        live = LiveTelemetry()
+        live.corners.lookup = api.live_corner_definitions
+        entered, release = Event(), Event()
+        save = self.store._save
+
+        def delayed_save():
+            entered.set()
+            release.wait(3)
+            save()
+
+        with patch.object(api, '_CORNER_DEFINITION_STORE', self.store), patch.object(
+                self.store, '_save', delayed_save), ThreadPoolExecutor(max_workers=3) as pool:
+            writer = pool.submit(self.store.set_track_names, '523', '', [dict(pct=.1, number='1')])
+            try:
+                self.assertTrue(entered.wait(2))
+                pool.submit(live.ingest, identity, dict(session_time=1.)).result(timeout=.5)
+                self.assertTrue(pool.submit(live.spotter_link_health).result(timeout=.5)['connected'])
+                self.assertIsNone(live.corners.definitions[0]['call'])
+                self.assertFalse(writer.done())
+            finally:
+                release.set()
+            writer.result()
+            self.assertTrue(api.live_corner_definitions(identity)[0]['call'])
+            self.assertIsNone(api.live_corner_definitions(dict(identity, track_config='GP')))
+
+    def test_failed_save_is_not_published_even_on_repeated_warmup(self):
+        self.store.put(('car', 'p', 'n', '523', 'tp', 'tn', '', 'v1', 7000), segments(.1, .4))
+        with patch.object(self.store, '_save', side_effect=OSError), self.assertRaises(OSError):
+            self.store.set_track_names('523', '', [dict(pct=.1, number='1')])
+        self.store.prepare_live()
+        self.assertEqual(self.store.live_segments('car', '523', ''), (segments(.1, .4), {}))
+        self.assertIsNone(self.store.track_names('523', ''))
+        key = ('car', 'p', 'n', '999', 'tp', 'tn', '', 'v1', 7000)
+        with patch.object(self.store, '_save', side_effect=OSError), self.assertRaises(OSError):
+            self.store.put(key, segments(.6))
+        self.assertIsNone(self.store.get(key))
+        self.store.put(key, segments(.2))
+        self.assertEqual(self.store.live_segments('car', '999', '')[0], segments(.2))
+        self.assertIsNone(CornerDefinitionStore(self.path).track_names('523', ''))
+
     def test_confirmed_names_follow_the_layout_across_cars_and_restarts(self):
         self.assertEqual(self.store.names_for(segments(.1, .4), '523', ''), {})
         self.store.put(('car-1', 'p', 'n', '523', 'tp', 'tn', '', 'v1', 7000), segments(.1, .4))
         self.store.set_track_names('523', '', [{'pct': .1, 'number': '1', 'name': 'La Source', 'spoken': None},
                                                {'pct': .4, 'number': None, 'name': 'Raidillon', 'spoken': '라디용'}])
         restarted = CornerDefinitionStore(self.path)
+        restarted.prepare_live()
+        self.assertEqual(restarted.live_segments('car-1', '523', '')[0], segments(.1, .4))
         # Another car split the lap differently: the saved positions land on its own segments.
         other = segments(.105, .25, .395)
         self.assertEqual(restarted.names_for(other, '523', ''), {'C1': {'number': '1', 'name': 'La Source', 'spoken': None},

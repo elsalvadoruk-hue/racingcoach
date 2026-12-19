@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -199,6 +200,8 @@ class FrameProcessor:
         self._version_struct=struct.Struct('<'+self._scalar_code(self.output_type.find('generic.gameVersion').type))
         self._size_struct=struct.Struct('<'+self._scalar_code(self.output_type.find('scoring.scoringStreamSize').type))
         self._header_structs={name:struct.Struct('<'+self._scalar_code(member.type)) for name,member in self._header_fields.items()}
+        self._empty_si=self._si_decoder(self.copy,self._si_offset)
+        self._cached_si=self._empty_si
         self._scoring_rows=[]; self._telemetry_rows=[]
 
     def _header(self, raw):
@@ -256,7 +259,7 @@ class FrameProcessor:
         self.game_version=version
         reset=any(self.layout.events[name] in events for name in ('SME_START_SESSION','SME_END_SESSION','SME_UNLOAD','SME_SHUTDOWN'))
         if su and self.scoring:
-            old=self._si_decoder(self.copy,self._si_offset)
+            old=self._cached_si
             reset=reset or old.mSession!=si.mSession or si.mCurrentET+.001<old.mCurrentET
         incoming=self._decode_telem(raw,index) if tu and has_vehicle and index<active else None
         model=_cstring(incoming.mVehicleModel) if incoming else b''
@@ -265,7 +268,7 @@ class FrameProcessor:
                 reset=reset or (self.player_known and (self.player_id!=incoming.mID or self.player_model!=model))
                 old_active,old_index,old_has=self._header(self.copy)
                 if self.telemetry and old_has and old_index<old_active:
-                    old=self._decode_telem(self.copy,old_index)
+                    old=self._telemetry_rows[old_index]
                     reset=reset or incoming.mElapsedTime+.001<old.mElapsedTime
             else:
                 reset=reset or self.player_known or self.telemetry
@@ -285,25 +288,33 @@ class FrameProcessor:
             self.copy[offset:offset+size]=raw[offset:offset+size]
         if su and not flagged: self._copy_scoring(raw,si)
         self.seen_scoring=True; self.seen_session=si.mSession; self.seen_et=si.mCurrentET
+        # Replace one section at a time, even when both are reset. Decoded
+        # scalar values belong to their section and never reference raw.
         if tu:
             self.telemetry=self.player_known=incoming is not None
             self.player_id=incoming.mID if incoming else -1; self.player_model=model
-        if su: self.scoring=True
-        self._cached_si=self._si_decoder(self.copy,self._si_offset)
-        # Decode only after the lock has been released, and only once per row.
-        count,player_index,player_has=self._header(self.copy)
-        self._telemetry_rows=[]
-        for i in range(count):
-            if self.telemetry and player_has and i==player_index:
-                row=self._decode_telem(self.copy,i)
-            else:
-                row=self._traffic_decoder(self.copy,self._ti_offset+i*self._types['TelemInfoV01'].size)
-                row.mPos=(row.mPos.x,row.mPos.y,row.mPos.z)
-            self._telemetry_rows.append(row)
-        self._scoring_rows=[self._vs_decoder(self.copy,self._vs_offset+i*self._types['VehicleScoringInfoV01'].size)
-                            for i in range(max(0,self._cached_si.mNumVehicles))]
-        for row in self._scoring_rows:
-            row.mLocalVel=(row.mLocalVel.x,row.mLocalVel.y,row.mLocalVel.z)
+            self._telemetry_rows=[]
+            if incoming is not None:
+                for i in range(active):
+                    if i==index:
+                        row=incoming
+                    else:
+                        row=self._traffic_decoder(self.copy,self._ti_offset+i*self._types['TelemInfoV01'].size)
+                        row.mPos=(row.mPos.x,row.mPos.y,row.mPos.z)
+                    self._telemetry_rows.append(row)
+        elif reset:
+            self._telemetry_rows=[]
+        if su:
+            self.scoring=True
+            self._cached_si=self._si_decoder(self.copy,self._si_offset)
+            self._scoring_rows=[]
+            for i in range(self._cached_si.mNumVehicles):
+                row=self._vs_decoder(self.copy,self._vs_offset+i*self._types['VehicleScoringInfoV01'].size)
+                row.mLocalVel=(row.mLocalVel.x,row.mLocalVel.y,row.mLocalVel.z)
+                self._scoring_rows.append(row)
+        elif reset:
+            self._cached_si=self._empty_si
+            self._scoring_rows=[]
         return tu,su
 
     def process_frame(self, raw):
@@ -349,30 +360,30 @@ class FrameProcessor:
         groups={}
         classes=[class_key(row.mVehicleClass) for row in rows]
         for row,cls in zip(rows,classes): groups.setdefault(cls,[]).append(row.mPlace)
-        valid_groups={cls:bool(cls and all(places) and len(set(places))==len(places)) for cls,places in groups.items()}
+        # Only complete, unambiguous classes can be ranked. Keep SDK row order.
+        ranks={cls:{place:rank for rank,place in enumerate(sorted(places),1)}
+               for cls,places in groups.items()
+               if cls and all(places) and len(set(places))==len(places)}
         results=[]
         for row,cls in zip(rows,classes):
-            places=groups[cls]
-            valid=valid_groups[cls] and row.mPlace>0
-            result={'vehicle_id':row.mID,'class_id':cls or None,
-                    'class_position':1+sum(place<row.mPlace for place in places) if valid else None,
-                    'overall_position':row.mPlace if row.mPlace>0 else None}
-            def num(key,condition,value): result[key]=_number(value) if condition else None
-            num('total_laps',row.mTotalLaps>=0,row.mTotalLaps)
-            num('lap_distance_m',True,row.mLapDist)
-            num('last_lap_time',row.mLastLapTime>0,row.mLastLapTime)
-            num('best_lap_time',row.mBestLapTime>0,row.mBestLapTime)
-            num('lap_start_et',row.mLapStartET>=0,row.mLapStartET)
-            num('speed_mps',True,math.hypot(*row.mLocalVel))
-            num('path_lateral_m',True,row.mPathLateral); num('track_edge_m',True,row.mTrackEdge)
-            num('time_behind_next_s',row.mTimeBehindNext>=0,row.mTimeBehindNext)
-            num('laps_behind_next',row.mLapsBehindNext>=0,row.mLapsBehindNext)
-            num('time_behind_leader_s',row.mTimeBehindLeader>=0,row.mTimeBehindLeader)
-            num('laps_behind_leader',row.mLapsBehindLeader>=0,row.mLapsBehindLeader)
-            num('pit_stops',row.mNumPitstops>=0,row.mNumPitstops)
-            result.update(finish_status=row.mFinishStatus,control_code=row.mControl,
-                          sector=row.mSector if 0<=row.mSector<=2 else None,in_pits=bool(row.mInPits))
-            results.append(result)
+            results.append({
+                'vehicle_id':row.mID,'class_id':cls or None,
+                'class_position':ranks[cls][row.mPlace] if cls in ranks and row.mPlace>0 else None,
+                'overall_position':row.mPlace if row.mPlace>0 else None,
+                'total_laps':_number(row.mTotalLaps) if row.mTotalLaps>=0 else None,
+                'lap_distance_m':_number(row.mLapDist),
+                'last_lap_time':_number(row.mLastLapTime) if row.mLastLapTime>0 else None,
+                'best_lap_time':_number(row.mBestLapTime) if row.mBestLapTime>0 else None,
+                'lap_start_et':_number(row.mLapStartET) if row.mLapStartET>=0 else None,
+                'speed_mps':_number(math.hypot(*row.mLocalVel)),
+                'path_lateral_m':_number(row.mPathLateral),'track_edge_m':_number(row.mTrackEdge),
+                'time_behind_next_s':_number(row.mTimeBehindNext) if row.mTimeBehindNext>=0 else None,
+                'laps_behind_next':_number(row.mLapsBehindNext) if row.mLapsBehindNext>=0 else None,
+                'time_behind_leader_s':_number(row.mTimeBehindLeader) if row.mTimeBehindLeader>=0 else None,
+                'laps_behind_leader':_number(row.mLapsBehindLeader) if row.mLapsBehindLeader>=0 else None,
+                'pit_stops':_number(row.mNumPitstops) if row.mNumPitstops>=0 else None,
+                'finish_status':row.mFinishStatus,'control_code':row.mControl,
+                'sector':row.mSector if 0<=row.mSector<=2 else None,'in_pits':bool(row.mInPits)})
         return results
 
     def snapshot(self, tu, su):
@@ -610,8 +621,11 @@ class PythonSharedMemorySource:
         self._api=api
         self._dll=None; self._layout=None; self._processor=None
         self._handles=[]; self._views=[]; self._handle=None
+        self._raw_buffer=self._view=self._busy=self._waiters=None
+        self._lock_event=self._hold=self._data=None
         self._connection_id=None
         self._guard=threading.RLock()
+        self.read_diagnostics = None
 
     def configuration(self):
         return sdk_configuration(self.sdk_dir,source=self._sdk_source)
@@ -700,7 +714,7 @@ class PythonSharedMemorySource:
 
     def _check_headers(self):
         try:
-            current=load_layout(self.sdk_dir)
+            current=load_layout(self.sdk_dir,_resolved=True)
         except LayoutUnstable as exc:
             raise _unavailable('SDK_UNAVAILABLE') from exc
         except LayoutUnsupported as exc:
@@ -715,42 +729,80 @@ class PythonSharedMemorySource:
         if isinstance(timeout_ms,bool) or not isinstance(timeout_ms,int) or not 0<=timeout_ms<=1000:
             raise ValueError('대기 시간은 0~1000밀리초 정수여야 합니다.')
 
-    def _copy_next_raw(self,timeout_ms):
+    @staticmethod
+    def _stage_ms(start):
+        return round(max(0., time.perf_counter() - start) * 1000., 3)
+
+    def _check_process(self, diagnostics):
+        start = time.perf_counter()
+        result = self._api.wait(self._handle, 0)
+        diagnostics['process_check_ms'] = round(diagnostics.get('process_check_ms', 0.) + self._stage_ms(start), 3)
+        if result != 258:  # Only WAIT_TIMEOUT means the process is still alive.
+            if result != 0:
+                diagnostics['wait_error_stage'] = 'process'
+            raise _unavailable('GAME_EXITED')
+
+    def _copy_next_raw(self, timeout_ms, diagnostics):
         if not self._handle: raise _unavailable('NOT_OPEN')
+        started = time.perf_counter()
         self._check_headers()
-        api=self._api
-        if api.wait(self._handle,0)!=258: raise _unavailable('GAME_EXITED')
-        budget=timeout_ms//2
-        if api.wait(self._hold,budget)!=0 or api.wait(self._data,budget)!=0:
-            if api.wait(self._handle,0)!=258: raise _unavailable('GAME_EXITED')
-            return None
-        if not self._dll.lmu_copy_locked(self._busy,self._waiters,self._lock_event,self._view,self._raw_buffer,self._layout.root.size,1000):
-            return None
-        member=self._layout.root.find('data')
-        return self._raw_buffer.raw[member.offset:member.offset+member.size]
+        diagnostics['header_ms'] = self._stage_ms(started)
+        self._check_process(diagnostics)
+        budget = timeout_ms // 2
+        for stage, handle in (('hold', self._hold), ('data', self._data)):
+            started = time.perf_counter()
+            result = self._api.wait(handle, budget)
+            diagnostics[f'{stage}_wait_ms'] = self._stage_ms(started)
+            if result != 0:
+                diagnostics['timeout_stage' if result == 258 else 'wait_error_stage'] = stage
+                self._check_process(diagnostics)
+                return None
+        started = time.perf_counter()
+        copied = self._dll.lmu_copy_locked(self._busy,self._waiters,self._lock_event,self._view,self._raw_buffer,self._layout.root.size,1000)
+        if copied:
+            member = self._layout.root.find('data')
+            # The DLL has already copied under the game lock. Borrow only our
+            # private buffer, and release it before leaving the reader guard.
+            raw = memoryview(self._raw_buffer).cast('B')[member.offset:member.offset + member.size].toreadonly()
+        else:
+            diagnostics['copy_busy'] = True
+            raw = None
+        diagnostics['copy_ms'] = self._stage_ms(started)
+        return raw
 
     def capture_raw(self,timeout_ms=200):
         """For the local developer capture tool; contains private game bytes."""
         self._timeout(timeout_ms)
         with self._guard:
             try:
-                raw=self._copy_next_raw(timeout_ms)
-                if raw is not None and self._api.wait(self._handle,0)!=258: raise _unavailable('GAME_EXITED')
-                return raw
+                raw=self._copy_next_raw(timeout_ms, {})
+                if raw is None:
+                    return None
+                with raw:
+                    if self._api.wait(self._handle,0)!=258: raise _unavailable('GAME_EXITED')
+                    return bytes(raw)
             except LmuLiveUnavailable:
                 self.close(); raise
 
     def read(self,timeout_ms=200):
         self._timeout(timeout_ms)
         with self._guard:
+            diagnostics = {}
+            started = time.perf_counter()
             try:
-                raw=self._copy_next_raw(timeout_ms)
-                if raw is None: return None
-                tu,su=self._processor.validate_and_copy(raw)
+                raw=self._copy_next_raw(timeout_ms, diagnostics)
+                if raw is None:
+                    return None
+                decode_started = time.perf_counter()
+                with raw:
+                    tu,su=self._processor.validate_and_copy(raw)
+                diagnostics['decode_ms'] = self._stage_ms(decode_started)
                 # Released lmu_read validates first, then checks process exit,
                 # then serializes. Preserve that error precedence.
-                if self._api.wait(self._handle,0)!=258: raise _unavailable('GAME_EXITED')
+                self._check_process(diagnostics)
+                snapshot_started = time.perf_counter()
                 result=self._processor.snapshot(tu,su)
+                diagnostics['snapshot_ms'] = self._stage_ms(snapshot_started)
                 result['session_id']=self._connection_id+':'+result['session_id']
                 return result
             except LmuLiveUnavailable:
@@ -758,6 +810,9 @@ class PythonSharedMemorySource:
             except (ValueError,TypeError,KeyError,struct.error) as exc:
                 self.close()
                 raise _unavailable('SHARED_LAYOUT_INVALID') from exc
+            finally:
+                diagnostics['total_ms'] = self._stage_ms(started)
+                self.read_diagnostics = diagnostics
 
     def close(self):
         with self._guard:
@@ -766,6 +821,8 @@ class PythonSharedMemorySource:
                 for handle in reversed(self._handles): self._api.close(handle)
             self._views=[]; self._handles=[]; self._handle=None
             self._connection_id=None; self._processor=None
+            self._raw_buffer=self._view=self._busy=self._waiters=None
+            self._lock_event=self._hold=self._data=None
 
     def __enter__(self):
         self.open(); return self

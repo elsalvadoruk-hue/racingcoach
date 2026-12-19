@@ -3811,13 +3811,13 @@ def last_analysed_session(identity: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 live_telemetry.history_lookup = last_analysed_session
 def live_corner_definitions(identity: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
-    definitions = _CORNER_DEFINITION_STORE.find(identity.get("car_id"), identity.get("track_id"), identity.get("track_config"))
+    definitions, names = _CORNER_DEFINITION_STORE.live_segments(
+        identity.get("car_id"), identity.get("track_id"), identity.get("track_config"))
     if not definitions and identity.get("game") == "lmu":
         import lmu_corner_registry
         return lmu_corner_registry.lookup(identity)
     if not definitions:
         return definitions
-    names = _CORNER_DEFINITION_STORE.names_for(definitions, identity.get("track_id"), identity.get("track_config"))
     return [{**definition, "call": corner_names.spoken_call(**names[definition["id"]]) if definition["id"] in names else None}
             for definition in definitions]
 
@@ -4021,6 +4021,7 @@ async def app_lifespan(_app):
         cleanup.add('personal_best_library', lambda: shutdown_background(_personal_best_library))
         cleanup.add('history_refresh', lambda: shutdown_background(_driver_history_refresh))
         cleanup.add('history_library', lambda: shutdown_background(_driver_history_library))
+        await asyncio.to_thread(_CORNER_DEFINITION_STORE.prepare_live)
         # Retain partial constructions on app.state before invoking constructors.
         # Constructors are inert today; this also owns any future partial start.
         previous = getattr(_app.state, 'owned_thread_services', [])

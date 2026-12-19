@@ -38,6 +38,42 @@ class DrivingObservationTests(unittest.TestCase):
         self.assertEqual(row['metrics']['relifts'],0)
         self.assertNotIn('impact_score',row['metrics'])
 
+    def test_abs_duty_integrates_only_valid_braking_time(self):
+        raw = frames()
+        for i, frame in enumerate(raw):
+            # The first 40 of 80 intervals account for a third of the time.
+            frame.update(brake=.6 if 350 <= i < 430 else 0.,
+                         abs_active=i < 390 or i > 450,
+                         session_time=i / 100 + max(0, i - 390) / 100)
+        metrics = self.observe(raw)[0]['metrics']
+        self.assertAlmostEqual(metrics['abs_duty'], 1/3)
+        self.assertAlmostEqual(metrics['abs_brake_s'], 1.2)
+        raw[371]['abs_active'] = None
+        self.assertNotIn('abs_duty', self.observe(raw)[0]['metrics'])
+        raw[371]['abs_active'] = 2
+        self.assertNotIn('abs_duty', self.observe(raw)[0]['metrics'])
+
+    def test_missing_and_zero_abs_exposure_are_distinct(self):
+        raw = frames()
+        self.assertEqual(self.observe(raw)[0]['metrics']['abs_duty'], 0.)
+        for frame in raw:
+            frame['brake'] = 0.
+        self.assertNotIn('abs_duty', self.observe(raw)[0]['metrics'])
+
+    def test_two_tc_channels_cannot_look_like_one_trial(self):
+        raw = frames()
+        for frame in raw:
+            frame['tc_setting_2'] = 5.
+        self.assertEqual(self.observe(raw)[0]['controls']['tc2'], 5.)
+        raw[391]['tc_setting_2'] = 6.
+        self.assertEqual(self.observe(raw)[1], 'CONTROL_CHANGED')
+
+    def test_legacy_rms_is_not_mixed_with_seconds_based_abs(self):
+        row = self.observe()[0]
+        row['metrics'].pop('abs_brake_s', None)
+        row['metrics']['abs_duty'] = .9
+        self.assertNotIn('abs_duty', clean_row(row)['metrics'])
+
     def test_all_required_safety_channels_withhold_when_missing(self):
         for key in ('session_flags','engine_warnings','pit_repair_left_s','car_left_right','incidents',
                     'on_track','on_pit_road','is_replay','track_surface'):

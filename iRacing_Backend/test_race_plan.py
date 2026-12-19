@@ -33,6 +33,32 @@ def option(name,entry,saving,cost):
 
 
 class StrategyTests(unittest.TestCase):
+    def test_busy_finish_clip_cannot_trigger_an_early_pit_call(self):
+        from types import SimpleNamespace
+        plan, radio = RacePlan(), RaceRadio()
+        radio.run_id = 'one'
+        radio.metadata = dict(session_type='Race')
+        facts = view(active=True, fuel_laps=1.1, remaining_laps=1.5, fuel_save_pct=5,
+                     fuel_finish_shortfall_l=.2, fuel_save_feasible=True)
+        sample = dict(on_track=True, on_pit_road=False, session_state=4, session_flags=0,
+                      is_replay=False, lap_number=8, distance_pct=.2, session_time=1,
+                      speed_mps=40, workload_in_s=18, steering_rad=0, brake=0,
+                      car_left_right=1, track_surface=3)
+        live = SimpleNamespace(run_id='one', game='iracing', radio=radio, pit_wall=RaceEngineer(),
+                               race_options={}, plan_options={'run':'one', 'pit_lap':8},
+                               _pit_view=lambda *a, **kw:facts, energy=SimpleNamespace(history=[]),
+                               corners=SimpleNamespace(definitions=[]), fuel_feedback=[], fuel_history=[])
+        with patch('race_plan.pit_target', return_value={'target_call':'plan_fuel_save'}):
+            for t, ready, expected in [(1,None,None), (2,True,'plan_fuel_save'), (3,False,'plan_fuel_early')]:
+                live.finish_save_audio_ready = lambda _: ready
+                sample['session_time'] = t
+                radio.latest, radio.last_sample = sample, t
+                plan.ingest(live, sample, None, t)
+                self.assertEqual(plan.view.get('target_call'), expected)
+                if ready is None:
+                    self.assertNotIn('plan_fuel_early', plan.choices)
+                    self.assertFalse(radio.pending)
+
     def test_finish_savings_require_measured_range_and_yield_to_stops_and_depletion(self):
         wall = RaceEngineer()
         facts = dict(game='lmu', remaining_laps=1.25, fuel_finish_shortfall_l=.23, fuel_save_pct=6.4,

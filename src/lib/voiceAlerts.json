@@ -359,8 +359,13 @@
         {
           "id": "abs",
           "label": "ABS 조절",
-          "description": "깨끗한 랩에서 반복된 제동 상태에 따른 제안",
-          "example": "ABS 개입을 조금 늘려 보세요.",
+          "description": "제동 중 잠김이 반복될 때 연습용 시험 제안과 웨트 맵 확인",
+          "example": "웨트 ABS 맵 확인.",
+          "lmuText": {
+            "label": "ABS 관측",
+            "description": "LMU에서는 화면으로만 제동 시간과 ABS 작동 시간을 알려줍니다.",
+            "example": "제동 3초 중 ABS 작동 시간은 0.5초입니다."
+          },
           "keys": [
             "control_abs_*"
           ]
@@ -368,8 +373,13 @@
         {
           "id": "tc",
           "label": "TC 조절",
-          "description": "반복되는 탈출 불안정에 따른 제안",
-          "example": "TC 개입을 조금 늘려 보세요.",
+          "description": "반복된 휠스핀을 알리고 맵과 가속 상태가 확인되면 시험할 값을 제안합니다.",
+          "example": "다음 랩 TC 4번을 시험해 보세요.",
+          "lmuText": {
+            "label": "TC 관측",
+            "description": "LMU에서는 화면으로만 TC 작동 시간과 가속 상태를 알려줍니다.",
+            "example": "가속 중 TC 작동 신호가 0.4초 관측됐습니다."
+          },
           "keys": [
             "control_tc_*"
           ]
@@ -377,8 +387,13 @@
         {
           "id": "bbal",
           "label": "브레이크 바이어스 조절",
-          "description": "반복되는 제동 불안정에 따른 제안",
-          "example": "브레이크 바이어스를 조금 앞으로 옮겨 보세요.",
+          "description": "앞뒤 바퀴의 미끄러짐과 제동 안정성을 확인해 지원 차량에서 조절을 제안합니다.",
+          "example": "다음 9번 코너. 바이어스 50.75퍼센트.",
+          "lmuText": {
+            "label": "제동 안정성 관측",
+            "description": "LMU에서는 화면으로만 제동 중 반대 조향을 알려줍니다.",
+            "example": "제동 구간 세 번 중 두 번 반대 조향이 관측됐습니다."
+          },
           "keys": [
             "control_bias_*"
           ]

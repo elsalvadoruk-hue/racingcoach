@@ -18,7 +18,15 @@ def control_signal(distance, times, values, track_length, source, allowed=None):
         return unavailable()
     distance, times, values = (np.asarray(a, dtype=float) for a in (distance, times, values))
     valid = np.isfinite(distance) & np.isfinite(times) & np.isfinite(values) & (distance >= 0) & (distance <= 1)
-    valid &= values >= 0 if source == 'BrakeABScutPct' else np.isin(values, [0, 1])
+    estimated = source == 'BrakeABScutPct'
+    if estimated:
+        # iRacing stores the remaining fraction. At the float32 boundary
+        # the corresponding active bit cannot be inferred reliably.
+        valid &= (values >= 0) & (values <= 1) & (np.abs(values - .95) > 3e-8)
+        active = values < .95
+    else:
+        valid &= np.isin(values, [0, 1])
+        active = values == 1
     if allowed is not None:
         valid &= np.asarray(allowed, dtype=bool)
     if not np.any(valid):
@@ -35,9 +43,10 @@ def control_signal(distance, times, values, track_length, source, allowed=None):
             coverage[-1][1] = b
         else:
             coverage.append([a, b])
-        if values[i] > 0:
+        if active[i]:
             events.append([a, b, round(float(times[end] - times[i]), 6)])
-    return {'available': True, 'reason': None, 'source': source, 'events': events, 'coverage': coverage}
+    return {'available': True, 'reason': None, 'source': source, 'estimated': estimated,
+            'events': events, 'coverage': coverage}
 
 
 def _controls(distance, times, channels, track_length, allowed=None):
@@ -50,8 +59,9 @@ def lap_controls(api, telemetry, lap, grid=None):
     if lap is None:
         return {kind: unavailable('NO_REFERENCE') for kind in SIGNALS}
     cache = telemetry.__dict__.setdefault('_native_control_observations', {})
-    if lap.lap_number in cache:
-        return cache[lap.lap_number]
+    lap_key = (lap.lap_number, lap.start_idx, lap.end_idx)
+    if lap.valid and lap_key in cache:
+        return cache[lap_key]
     channels = telemetry.channels
     extra = {key for keys in SIGNALS.values() for key in keys if key in telemetry.variables and key not in channels}
     if extra:
@@ -69,14 +79,19 @@ def lap_controls(api, telemetry, lap, grid=None):
         indices = np.clip(np.searchsorted(axis, distance), 0, len(axis) - 1)
         allowed = (np.asarray(grid.get('_coverage', np.ones(len(axis), dtype=bool))) &
                    np.asarray(grid.get('_analysis_coverage', np.ones(len(axis), dtype=bool))))[indices]
-    result = _controls(distance, times[section], {key: values[section] for key, values in channels.items()
-                       if any(key in keys for keys in SIGNALS.values())}, telemetry.metadata.get('track_length_m'), allowed)
-    cache[lap.lap_number] = result
+    signals = {key: channels[key][section] for keys in SIGNALS.values() for key in keys if key in channels}
+    if telemetry.metadata.get('game', 'iracing') != 'iracing':
+        signals.pop('BrakeABScutPct', None)
+    result = _controls(distance, times[section], signals, telemetry.metadata.get('track_length_m'), allowed)
+    # Invalid laps use the caller's grid-specific coverage mask.
+    if lap.valid:
+        cache[lap_key] = result
     return result
 
 
 def external_controls(api, reference, track_length):
-    return _controls(reference.distance_pct, reference.sample_time_s, reference.channels, track_length)
+    return _controls(reference.distance_pct, reference.sample_time_s,
+                     {k: v for k, v in reference.channels.items() if k != 'BrakeABScutPct'}, track_length)
 
 
 def comparison_controls(api, telemetry, target, reference, grid=None, external=None, aggregate=False):

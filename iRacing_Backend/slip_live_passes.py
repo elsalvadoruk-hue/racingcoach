@@ -611,12 +611,9 @@ def analyze_live_pass(job):
         elif field in EVIDENCE_FIELDS and any(name in f.get('evidence_channels',()) for f in frames):
             channels[name] = np.full(len(frames),np.nan)
     raw = RawLap(stamp,distance,channels,1/hz,job.track_length_m,'IRACING_LIVE')
-    # JSON is also a valid YAML mapping. Reuse the strict named-corner reader
-    # with the already cached setup, never request another SDK session dump.
-    session_text = job.session_text
-    if session_text is None and isinstance(job.setup,dict):
-        session_text = json.dumps({'CarSetup':job.setup},allow_nan=False)
-    shape = geometry(job.identity.get('car_path'),session_text)
+    # configure already detached and size-checked the decoded setup. Keep the
+    # explicit session dump authoritative when a replay supplies one.
+    shape = geometry(job.identity.get('car_path'), job.session_text, setup=job.setup)
     vx,vy,yaw = (np.array([number(f.get(key)) for f in frames],dtype=float)
                  for key in ('vx_mps','vy_mps','yaw_left_radps'))
     beta,rear = body_angles(vx,vy,yaw,shape['rear_offset_m'])

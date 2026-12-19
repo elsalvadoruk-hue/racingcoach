@@ -238,7 +238,8 @@ async def managed_lifespan(live, overlay, warm_references, tire_overlay=None, *,
         for preparation in preparations:
             await asyncio.to_thread(preparation.start_readiness)
         live.start()
-        overlay.start_monitor(live.overlay_state, lambda detail=False: live.overlay_state(detail=detail, graph=False))
+        overlay.start_monitor(live.overlay_state, lambda detail=False: live.overlay_state(detail=detail, graph=False),
+                              getattr(live, 'overlay_updated', None))
         worker.start()
         if tire_overlay is not None:
             await asyncio.to_thread(tire_overlay.start)

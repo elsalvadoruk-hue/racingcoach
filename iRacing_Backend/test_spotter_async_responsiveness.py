@@ -1,5 +1,6 @@
 """ASGI responsiveness under bounded synthetic lock and worker contention."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from types import SimpleNamespace
@@ -25,6 +26,47 @@ class FakeSocket:
 
 
 class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_and_health_survive_busy_background_and_http_workers(self):
+        app, stream, _ = self.app()
+        # Use a private event loop's only default worker, as a long file read would.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original = limiter.total_tokens
+        limiter.total_tokens = 1
+        release = threading.Event()
+        busy = [threading.Event(), threading.Event()]
+
+        def occupy(slot):
+            busy[slot].set()
+            release.wait(3)
+
+        workers = [asyncio.create_task(asyncio.to_thread(occupy, 0)),
+                   asyncio.create_task(anyio.to_thread.run_sync(occupy, 1))]
+        sent = []
+
+        class Stream(FakeSocket):
+            async def send_json(self, value):
+                sent.append(value['type'])
+                await super().send_json(value)
+
+        try:
+            for _ in range(200):
+                if all(event.is_set() for event in busy):
+                    break
+                await asyncio.sleep(.005)
+            self.assertTrue(all(event.is_set() for event in busy))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                reads = asyncio.gather(stream(Stream()), client.get('/api/live-coach/spotter/link-health'))
+                _, response = await asyncio.wait_for(reads, .5)
+            self.assertEqual(sent, ['ready', 'spotter'])
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()['connected'])
+            self.assertFalse(any(worker.done() for worker in workers))
+        finally:
+            release.set()
+            limiter.total_tokens = original
+            await asyncio.gather(*workers)
+
     def app(self, status=None, lock=None):
         def view(**kwargs):
             return dict(serial=0, active=True, state=1, raw_state=1, run_id='synthetic',

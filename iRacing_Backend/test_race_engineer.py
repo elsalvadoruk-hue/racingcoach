@@ -152,6 +152,46 @@ class RaceTests(unittest.TestCase):
         self.assertEqual(read_race(sdk, [], 0)['car_rule_set'], '')
         self.assertEqual(read_race({}, [], 0)['car_rule_set'], '')
 
+    def test_explicit_blank_is_a_rule_only_with_stable_irsdk_source_evidence(self):
+        from game_sdk import AutoGameSdk
+        class Sim(dict):
+            game='iracing'
+            is_connected=is_initialized=True
+            session_info_update=last_session_info_update=7
+            parse_yaml_async=False
+            binary=b'WeekendInfo:\n Encoding: UTF-8\n AltAssetTag: \n TrackID: 1'
+            def _get_session_info_binary(self,key):
+                if key!='WeekendInfo': raise AssertionError(key)
+                return self.binary
+        active=Sim(WeekendInfo=dict(AltAssetTag=None),SessionInfo={},LmuScoringHeld=False,
+                   DriverInfo=dict(DriverCarIdx=0,Drivers=[dict(CarIdx=0,CarPath='bmwm4gt3')]))
+        sdk=AutoGameSdk([])
+        sdk.active=active
+        result=read_race(sdk,[],0)
+        self.assertTrue(result['car_rule_set_known'])
+        self.assertEqual(result['car_rule_set'],'')
+        self.assertIsNone(active['WeekendInfo']['AltAssetTag'])
+        for binary in (None,b'',b'WeekendInfo:\n TrackID: 1',b'WeekendInfo:\n AltAssetTag: null',
+                       b'WeekendInfo:\n AltAssetTag: ~',b'WeekendInfo:\n AltAssetTag: NOABSTC',
+                       b'WeekendInfo:\n  AltAssetTag: ',Sim.binary+b'\n AltAssetTag: NOTC'):
+            active.binary=binary
+            self.assertFalse(read_race(sdk,[],0)['car_rule_set_known'])
+        active.binary=Sim.binary
+        for attribute,value in (('session_info_update',8),('is_connected',False),('parse_yaml_async',True),
+                                ('game','lmu'),('is_initialized',False)):
+            with patch.object(active,attribute,value):
+                self.assertFalse(read_race(sdk,[],0)['car_rule_set_known'])
+        with patch.object(active,'_get_session_info_binary',side_effect=ValueError()):
+            self.assertFalse(read_race(sdk,[],0)['car_rule_set_known'])
+        def refresh(key):
+            active.session_info_update += 1
+            return Sim.binary
+        with patch.object(active,'_get_session_info_binary',side_effect=refresh):
+            self.assertFalse(read_race(sdk,[],0)['car_rule_set_known'])
+        active.session_info_update=7
+        active['WeekendInfo'].clear()
+        self.assertFalse(read_race(sdk,[],0)['car_rule_set_known'])
+
     def test_each_driver_brings_a_rating_and_the_pace_car_none(self):
         sdk = {'DriverInfo': {'DriverCarIdx': 1, 'Drivers': [
             {'CarIdx': 0, 'CarIsPaceCar': 1, 'IRating': 0}, {'CarIdx': 1, 'CarClassID': 10, 'IRating': 2412},

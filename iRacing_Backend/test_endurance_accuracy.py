@@ -348,6 +348,40 @@ class EndurancePresentationTests(unittest.TestCase):
 
 
 class EnduranceAudioTests(unittest.TestCase):
+    def test_slow_report_audio_probe_allows_fresh_frames_and_rechecks_owner(self):
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from test_race_engineer import PitWallIntegrationTests
+        from voice_coach import ReportRequest
+        fixture = PitWallIntegrationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        live, coach = fixture.live, fixture.coach
+        decision = fixture.current_decision('last_lap', prepared_only=True)
+        live.pit_wall.candidates = lambda *args: [decision]
+        entered, release = Event(), Event()
+
+        def slow_cache(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return True
+
+        coach.fixed_audio.cached = slow_cache
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            report = pool.submit(asyncio.run, coach.report(ReportRequest()))
+            try:
+                self.assertTrue(entered.wait(2))
+                frame = pool.submit(live.spotter_status).result(timeout=.5)
+                self.assertEqual(frame['game'], live.game)
+                pool.submit(live.ingest, dict(live.identity, track_id='different'),
+                            dict(fixture.sample, session_time=1.)).result(timeout=.5)
+                self.assertNotEqual(live.run_id, decision['decision_owner'][1])
+            finally:
+                release.set()
+            self.assertIsNone(report.result(timeout=3)['report'])
+        fixture.speech.synthesize.assert_not_called()
+
     def test_actual_report_prepare_recheck_ack_suppresses_trace_but_keeps_urgent_number(self):
         import asyncio
         import base64

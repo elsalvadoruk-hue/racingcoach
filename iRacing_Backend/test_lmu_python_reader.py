@@ -140,6 +140,12 @@ class PythonReaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.layout=load_layout()
 
+    def setUp(self):
+        self._sys_path = list(sys.path)
+
+    def tearDown(self):
+        sys.path[:] = self._sys_path
+
     def source(self):
         frame=base_frame(self.layout)
         api=FakeWindows(self.layout,frame.data)
@@ -210,6 +216,37 @@ class PythonReaderTests(unittest.TestCase):
             self.assertIn(('wait',5,100),api.calls)
             self.assertIn(('wait',6,100),api.calls)
             self.assertEqual(struct.unpack_from('<l',api.lock,4)[0],0)
+            self.assertIsInstance(source.read_diagnostics, dict)
+            self.assertIn('header_ms', source.read_diagnostics)
+            self.assertIn('decode_ms', source.read_diagnostics)
+            self.assertIn('total_ms', source.read_diagnostics)
+            for stage in ('process_check_ms', 'hold_wait_ms', 'data_wait_ms', 'copy_ms', 'snapshot_ms'):
+                self.assertGreaterEqual(source.read_diagnostics[stage], 0.)
+
+    def test_read_distinguishes_wait_errors_from_timeout_and_clears_previous_stages(self):
+        source, api = self.source()
+        with source:
+            for handle, stage in ((5, 'hold'), (6, 'data')):
+                for result, field in ((258, 'timeout_stage'), (0xffffffff, 'wait_error_stage')):
+                    def wait(current, budget):
+                        if current == 1:
+                            return 258
+                        self.assertEqual(budget, 100)
+                        return result if current == handle else 0
+                    with patch.object(api, 'wait', side_effect=wait):
+                        self.assertIsNone(source.read(201))
+                    diag = source.read_diagnostics
+                    self.assertEqual(diag[field], stage)
+                    self.assertIn(stage + '_wait_ms', diag)
+                    self.assertNotIn('copy_ms', diag)
+                    self.assertNotIn('decode_ms', diag)
+                    self.assertEqual('timeout_stage' in diag, result == 258)
+                    self.assertEqual('wait_error_stage' in diag, result != 258)
+            self.assertIsNotNone(source.read())
+            self.assertNotIn('wait_error_stage', source.read_diagnostics)
+            with patch.object(api, 'wait', return_value=0xffffffff):
+                self.assert_code('GAME_EXITED', source.read)
+            self.assertEqual(source.read_diagnostics['wait_error_stage'], 'process')
 
     def test_timeout_busy_exit_and_timeout_validation(self):
         source,api=self.source()
@@ -220,6 +257,8 @@ class PythonReaderTests(unittest.TestCase):
             api.timeout=True; self.assertIsNone(source.read())
             api.timeout=False
             struct.pack_into('<l',api.lock,4,1); self.assertIsNone(source.read())
+            self.assertTrue(source.read_diagnostics['copy_busy'])
+            self.assertNotIn('timeout_stage', source.read_diagnostics)
             struct.pack_into('<l',api.lock,4,0)
             api.alive=False; self.assert_code('GAME_EXITED',source.read)
         self.assertIsNone(source._handle)
@@ -256,6 +295,36 @@ class PythonReaderTests(unittest.TestCase):
                 self.assert_code('ABI_MISMATCH',source.read)
         self.assertIsNone(source._handle)
 
+    def test_open_reader_reuses_folder_but_checks_header_bytes_on_every_read(self):
+        import shutil
+        import lmu_sdk_layout as sdk
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)
+            for name in self.layout.dependencies:
+                (folder/name).parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(resolve_sdk_dir()/name,folder/name)
+            header=folder/self.layout.dependencies[-1]
+            original=header.read_bytes()+b'\n// test 0\n'
+            header.write_bytes(original)
+            stamps=header.stat()
+            api=FakeWindows(self.layout,base_frame(self.layout).data)
+            with PythonSharedMemorySource(api=api,sdk_dir=folder) as source:
+                with patch.object(sdk,'resolve_sdk_dir',wraps=sdk.resolve_sdk_dir) as resolve, \
+                     patch.object(sdk,'_fingerprint',wraps=sdk._fingerprint) as fingerprint:
+                    source.read()
+                    source.read()
+                    self.assertEqual(fingerprint.call_count,2)
+                    for call in fingerprint.call_args_list:
+                        self.assertEqual(tuple(call.args[1]),self.layout.dependencies)
+                    self.assertEqual(resolve.call_count,0)
+                # Same timestamp and size. No native access with a stale ABI.
+                header.write_bytes(original[:-2]+b'1\n')
+                os.utime(header,ns=(stamps.st_atime_ns,stamps.st_mtime_ns))
+                api.calls.clear()
+                self.assert_code('ABI_MISMATCH',source.read)
+                self.assertEqual(api.calls,[])
+                self.assertIsNone(source._handle)
+
     def test_unknown_protocol_maps_to_unsupported(self):
         from lmu_sdk_layout import LayoutUnsupported
         source,api=self.source()
@@ -271,6 +340,37 @@ class PythonReaderTests(unittest.TestCase):
             self.assert_code('SHARED_LAYOUT_INVALID',source.read)
             self.assertIsNone(source._handle)
 
+    def test_scoring_ranks_follow_overall_place_and_reject_invalid_classes(self):
+        frame=base_frame(self.layout,10)
+        places=[8,3,9,1,6,4,4,0,2,10]
+        for i,(cls,place) in enumerate(zip(('A','B','A','B','A','C','C','D','D',''),places)):
+            frame.set(f'scoring.vehScoringInfo[{i}]',{'mPlace':place,'mVehicleClass':cls})
+        processor=FrameProcessor(self.layout)
+        snapshot=processor.process_frame(frame.data)
+        rows=snapshot['scoring_cars']
+        self.assertEqual([row['vehicle_id'] for row in rows],list(range(77,87)))
+        self.assertEqual([row['overall_position'] for row in rows],[p or None for p in places])
+        self.assertEqual([row['class_position'] for row in rows],[2,2,3,1,1,None,None,None,None,None])
+        self.assertEqual((snapshot['class_position'],snapshot['class_vehicle_count']),(2,3))
+        frame.set('scoring.vehScoringInfo[1].mID',77)
+        self.assertIsNone(processor.process_frame(frame.data)['scoring_cars'])
+
+    def test_large_class_does_not_rescan_the_grid_per_car(self):
+        class Place(int):
+            comparisons=0
+            def __lt__(self,other):
+                Place.comparisons+=1
+                return super().__lt__(other)
+
+        processor=FrameProcessor(self.layout)
+        processor.validate_and_copy(base_frame(self.layout,104).data)
+        places=[(i*59)%104+1 for i in range(104)]
+        for row,place in zip(processor._scoring_rows,places):
+            row.mPlace=Place(place)
+        rows=processor.scoring_cars(True)
+        self.assertEqual([row['class_position'] for row in rows],places)
+        self.assertLess(Place.comparisons,104*12)
+
     def test_cache_resets_and_unflagged_scoring_adoption(self):
         b=base_frame(self.layout)
         processor=FrameProcessor(self.layout,pid=1,process_identity=2)
@@ -285,6 +385,64 @@ class PythonReaderTests(unittest.TestCase):
         self.assertIsNone(result['scoring_et'])
         self.assertTrue(result['session_id'].endswith(':1:unknown'))
 
+    def test_decode_only_updated_sections_and_do_not_expose_cached_rows(self):
+        b=base_frame(self.layout)
+        p=FrameProcessor(self.layout,include_slip=True)
+        with patch.object(p,'_decode_telem',wraps=p._decode_telem) as player, \
+             patch.object(p,'_vs_decoder',wraps=p._vs_decoder) as scoring, \
+             patch.object(p,'_traffic_decoder',wraps=p._traffic_decoder) as traffic:
+            first=p.process_frame(b.data)
+            first['scoring_cars'][0]['vehicle_id']=888
+            first['traffic']['vehicles'][0]['position_m'].clear()
+            first['wheels'][0]['temperature_c'].clear()
+            first['slip_observation']['wheels'].clear()
+            # Changes to unannounced sections of the source must stay invisible.
+            b.events().set('scoring.vehScoringInfo[0].mPlace',2)
+            b.set('telemetry.telemInfo[0].mEngineRPM',7000.)
+            same=p.process_frame(b.data)
+            self.assertEqual(same['scoring_cars'][0]['vehicle_id'],77)
+            self.assertEqual(same['overall_position'],1)
+            self.assertEqual(same['engine_rpm'],6500.)
+            self.assertEqual(same['traffic']['vehicles'][0]['position_m'],[101.,2.5,-5.25])
+            self.assertEqual(len(same['wheels'][0]['temperature_c']),3)
+            self.assertEqual(len(same['slip_observation']['wheels']),4)
+            telemetry=p.process_frame(b.events('SME_UPDATE_TELEMETRY').data)
+            self.assertEqual((telemetry['engine_rpm'],telemetry['overall_position']),(7000.,1))
+            score=p.process_frame(b.events('SME_UPDATE_SCORING').data)
+            self.assertEqual((score['engine_rpm'],score['overall_position']),(7000.,2))
+            self.assertIsNone(score['class_position'])
+            self.assertEqual((player.call_count,scoring.call_count,traffic.call_count),(2,6,4))
+
+    def test_session_reset_without_new_sections_discards_decoded_cars(self):
+        b=base_frame(self.layout)
+        p=FrameProcessor(self.layout)
+        first=p.process_frame(b.data)
+        reset=p.process_frame(b.events('SME_END_SESSION').data)
+        self.assertNotEqual(first['session_id'],reset['session_id'])
+        self.assertIsNone(reset['scoring_cars'])
+        self.assertEqual(reset['traffic']['status'],'UNAVAILABLE')
+        self.assertFalse(p._telemetry_rows or p._scoring_rows)
+        for event in (None,'SME_UPDATE_SCORING','SME_UPDATE_TELEMETRY'):
+            after=p.process_frame(b.events(*([event] if event else [])).data)
+            if event!='SME_UPDATE_TELEMETRY':
+                self.assertIsNone(after['engine_rpm'])
+                self.assertIsNone(after['scoring_cars'])
+            else:
+                self.assertEqual(first['scoring_cars'],after['scoring_cars'])
+                self.assertEqual(first['traffic'],after['traffic'])
+
+    def test_unavailable_map_cannot_measure_inactive_control(self):
+        from lmu_frame import normalise
+        for maximum, setting, expected in [(0, 0, None), (2, 3, None), (3, 0, False), (3, 3, False)]:
+            b=base_frame(self.layout)
+            for kind in ('TC', 'ABS'):
+                b.set('telemetry.telemInfo[0].m'+kind+'Max', maximum)
+                b.set('telemetry.telemInfo[0].m'+kind, setting)
+            row=normalise(FrameProcessor(self.layout).process_frame(b.data))
+            for kind in ('tc', 'abs'):
+                self.assertIs(row[kind+'_active'], expected)
+                self.assertEqual(row[kind+'_setting'], setting if expected is False else None)
+
     def test_nonfinite_null_and_traffic_boundary(self):
         b=base_frame(self.layout).set('telemetry.telemInfo[1].mElapsedTime',24.75)
         p=FrameProcessor(self.layout)
@@ -297,6 +455,55 @@ class PythonReaderTests(unittest.TestCase):
         self.assertIsNone(result['engine_rpm'])
         self.assertIsNone(result['wheels'][0]['temperature_c'][0])
         json.dumps(result,allow_nan=False)
+
+    def test_read_borrows_local_copy_only_and_capture_owns_bytes(self):
+        source,api=self.source()
+        with source:
+            expected=bytes(api.frame)
+            captured=source.capture_raw()
+            self.assertIs(type(captured),bytes)
+            self.assertEqual(captured,expected)
+            original=source._processor.validate_and_copy
+            views=[]
+            def decode(raw):
+                self.assertIsInstance(raw,memoryview)
+                self.assertTrue(raw.readonly)
+                self.assertIs(raw.obj,source._raw_buffer)
+                views.append(raw)
+                # A producer may already be writing another frame after unlock.
+                field=self.layout.root.find('data.telemetry.telemInfo[0].mGear')
+                struct.pack_into('<i',api.frame,field.offset,3)
+                return original(raw)
+            with patch.object(source._processor,'validate_and_copy',side_effect=decode):
+                self.assertEqual(source.read()['gear'],4)
+            with self.assertRaises(ValueError):len(views[0])
+            self.assertEqual(source.read()['gear'],3)
+            self.assertNotEqual(captured,source.capture_raw())
+        self.assertEqual(captured,expected)
+
+    def test_close_releases_buffers_and_pointers_after_reopen_and_failures(self):
+        import weakref
+        source,api=self.source()
+        for failure in ('close','decode','initialization'):
+            if failure=='initialization':
+                with patch('lmu_python_reader.FrameProcessor',side_effect=RuntimeError('init')):
+                    with self.assertRaises(RuntimeError):source.open()
+            else:
+                source.open()
+                buffer=weakref.ref(source._raw_buffer)
+                self.assertEqual(source.read()['vehicle_id'],77)
+                if failure=='decode':
+                    version=self.layout.root.find('data.generic.gameVersion')
+                    struct.pack_into('<i',api.frame,version.offset,0)
+                    self.assert_code('GAME_VERSION_INVALID',source.read)
+                else:
+                    source.close()
+                self.assertIsNone(buffer())
+            source.close()
+            for attr in ('_handle','_raw_buffer','_processor','_view','_busy','_waiters','_hold','_data','_lock_event'):
+                self.assertIsNone(getattr(source,attr),attr)
+        self.assertEqual(len(api.closed),18)
+        self.assertEqual(len(api.unmapped),6)
 
     def test_capture_round_trip_and_truncation_rejection(self):
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
@@ -414,6 +621,12 @@ class PythonReaderTests(unittest.TestCase):
 
 
 class ReaderPureTests(unittest.TestCase):
+    def setUp(self):
+        self._sys_path = list(sys.path)
+
+    def tearDown(self):
+        sys.path[:] = self._sys_path
+
     def test_adapter_allowance_is_only_for_four_approved_variable_paths(self):
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
         from dev_lmu_oracle import difference

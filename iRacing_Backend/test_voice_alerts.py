@@ -78,11 +78,15 @@ class VoiceAlertTests(unittest.TestCase):
 
     def test_disabled_control_does_not_starve_enabled_control(self):
         live = MagicMock()
+        live._corner_failure = False
         live.radio = self.radio()
         live.radio.configure_alerts(pitwall={'abs': False, 'tc': True})
         live.corners.focus = None
         live.corners.definitions = []
-        live.corner_controls.card = None
+        # A truthy child mock for feedback or followup.current represents an
+        # active trial, which intentionally suppresses the general selector.
+        from corner_controls import CornerControls
+        live.corner_controls = CornerControls()
         live.controls.view.return_value = {'ready': True, 'advice': [dict(call='control_abs_more'), dict(call='control_tc_more')]}
         live.setup_advisor.view.return_value = {'advice': []}
         live.controls.laps = []
@@ -93,7 +97,8 @@ class VoiceAlertTests(unittest.TestCase):
         from unittest.mock import Mock
         live.control_recommendations = ControlRecommendations(live.radio)
         live.control_recommendations.choose = Mock(return_value=None)
-        LiveCoaching._coach_corners(live, {}, {}, 100)
+        LiveCoaching._coach_corners(live, {}, {'session_time': 100.}, 100)
+        self.assertFalse(live._corner_failure)
         choices = live.control_recommendations.choose.call_args.args[0]
         self.assertEqual(['control_tc_more'], [a['call'] for a in choices])
 

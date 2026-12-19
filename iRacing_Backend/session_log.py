@@ -313,9 +313,13 @@ def export(store, run_id, app_version, include_questions=False, extras=(), limit
             summary = document['control_trials']
             practice = observed.get('game') == 'iracing' and str(observed.get('session_type') or '').strip().lower() in PRACTICE_SESSIONS
             counters = summary.setdefault('practice_counts', {}) if practice else summary['counts']
-            keys = {'tc':'control_tc_wheelspin', 'abs':'control_abs_wet_map', 'brake_bias':'control_bias_corner'}
-            for control, key in keys.items():
-                accepted = (key, 'control_tc_exit') if practice and control == 'tc' else (key,)
+            keys = {'tc':('control_tc_wheelspin',), 'abs':('control_abs_wet_map',),
+                    'brake_bias':('control_bias_corner',)}
+            if practice:
+                keys['tc'] += ('control_tc_exit','control_tc_more')
+                keys['abs'] += ('control_abs_more',)
+                keys['brake_bias'] += ('control_bias_forward',)
+            for control, accepted in keys.items():
                 calls = [e for e in radio if e.get('key') in accepted and e.get('event_id')]
                 if practice and not calls:
                     continue

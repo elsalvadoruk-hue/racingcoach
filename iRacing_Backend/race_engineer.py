@@ -200,6 +200,10 @@ def read_race(sdk, names, session_num):
         if (idx == data['player_idx'] and data['game'] == 'iracing'
                 and (driver.get('CarPath') in GT3 or driver.get('CarPath') == TEMERARIO)):
             rule = weekend.get('AltAssetTag')
+            if rule is None and 'AltAssetTag' in weekend:
+                verify_blank = getattr(sdk, 'explicit_blank_asset_tag', None)
+                if callable(verify_blank) and verify_blank(weekend) is True:
+                    rule = ''
             data['car_rule_set_known'] = isinstance(rule, str)
             data['car_rule_set'] = rule.strip().upper() if isinstance(rule, str) else ''
         car = {'idx': idx, 'name': driver.get('UserName') or f'차량 {idx}', 'number': driver.get('CarNumber'), 'class_id': driver.get('CarClassID'),

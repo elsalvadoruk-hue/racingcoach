@@ -1,9 +1,26 @@
-import { radioSpeechBudget, selectedAudioTiming, speechPlaybackRate, straightSpeechFits } from './radioSpeechTiming';
+import { controlSpeechFits, radioSpeechBudget, selectedAudioTiming, speechPlaybackRate, straightSpeechFits } from './radioSpeechTiming';
 
 const timing = durations => ({ version: 1, basis: 'selected_audio_bytes',
   duration_s: durations.reduce((a, b) => a + b, 0), part_seconds: durations,
   part_sha256: durations.map(() => 'a'.repeat(64)) });
 const info = { key: 'position', engineer: 'spotter', priority: 1, speech_required_s: 9 };
+
+test('control speech uses actual parts, fresh progress and the shorter learned approach', () => {
+  const e = { ...info, key: 'control_tc_wheelspin', run_id: 'r', control_window: 'straight', control_parts: 2 };
+  const p = { audio: ['call', 'trial'], audioTiming: timing([1, 1.915]), droppedParts: 0 };
+  const s = { connected: true, quiet: true, run_id: 'r', session_time: 5, source_age_s: .1, workload_in_s: 8.38, corner_in_s: 7.5 };
+  const a = { run: 'r', at: 5, receivedAt: 1000, transportAge: .1, advancing: true };
+  const fits = (sample = {}, approach = {}, prepared = {}, event = {}) =>
+    controlSpeechFits({ ...e, ...event }, { ...p, ...prepared }, { ...s, ...sample }, { ...a, ...approach }, 1100, { rate: 1 });
+  expect(fits()).toBe(true);
+  for (const sample of [{ quiet: false }, { source_age_s: .31 }, { workload_in_s: null },
+    { corner_in_s: null }, { corner_in_s: 7.2 }, { control_workload_in_s: null }, { control_workload_in_s: 7.2 },
+    { session_time: 5.1 }, { run_id: 'new' }]) expect(fits(sample)).toBe(false);
+  for (const approach of [{ advancing: false }, { transportAge: null }, { receivedAt: 500 }, { receivedAt: 1200 }]) expect(fits({}, approach)).toBe(false);
+  for (const prepared of [{ droppedParts: 1 }, { audioTiming: null }, { audio: ['one'] }]) expect(fits({}, {}, prepared)).toBe(false);
+  expect(fits({}, {}, {}, { control_window: 'pit' })).toBe(false);
+  expect(fits({ workload_in_s: null }, { advancing: false }, {}, { control_window: 'pit', key: 'control_abs_wet_map' })).toBe(true);
+});
 
 test('multipart whole duration follows retained part count and its own absolute rate', () => {
   const prepared = { audio: ['first', 'last'], audioTiming: timing([2.6, 1.2]) };

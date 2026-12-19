@@ -3,12 +3,89 @@ from live_telemetry import LiveTelemetry
 from race_braking import ABS_KEY, BIAS_KEY, BIAS_STEP, DRY_ABS, WET_CHECK, bias_ticks, voice_catalog
 
 
+class BiasMeasurementTests(unittest.TestCase):
+    def measure(self, change=None, slip=(.1, .55)):
+        from race_braking import BrakingSamples
+        samples = BrakingSamples()
+        for i in range(-20, 51):
+            t = .05*i
+            speed = 55. - max(0., t)*10.
+            pos = 910. + t*55. - 5.*max(0., t)**2
+            s = dict(session_time=10+t, lap_number=1, distance_pct=pos/3000.,
+                     brake=.7 if t>=0 else 0., throttle=0., speed_mps=speed,
+                     on_track=True, is_replay=False, on_pit_road=False, session_state=4,
+                     session_flags=0, track_surface=3, car_left_right=1, incidents=0,
+                     steering_rad=0., gear=4, vert_accel_mps2=9.81, abs_active=False,
+                     brake_bias=51., tc_setting=3, abs_setting=4, track_wetness=1, tire_compound=0)
+            for wheel in ('LF','RF','LR','RR'):
+                sliding = wheel.endswith('F') and slip[0] <= t <= slip[1]
+                s[wheel+'_wheel_speed'] = speed*(.89 if sliding else 1.)
+            if change:
+                change(s, i)
+            samples.ingest(s, True, ())
+        corner = dict(lap=1, entry_pct=1020/3000., apex_pct=1095/3000.)
+        return samples.measure(corner, 3000., 'bmwm4gt3')
+
+    def test_bias_compares_the_same_braking_phase_as_the_axle_symptom(self):
+        result = self.measure()
+        self.assertEqual(result['axle'], 'front')
+        self.assertAlmostEqual(result['distance'], (55**2-(55-40/3.6)**2)/20, delta=.01)
+        # Loss of front grip only after the comparison endpoint is not
+        # evidence about the distance to that endpoint.
+        late = self.measure(slip=(1.35, 2.))
+        self.assertFalse(late and late['axle'])
+
+    def test_normal_pedal_handoff_starts_the_comparison_after_the_throttle_closes(self):
+        def handoff(s,i):
+            if i<4:
+                s['throttle'] = .7 if i<0 else .2
+
+        row = self.measure(handoff)
+        self.assertEqual(row['axle'], 'front')
+        self.assertAlmostEqual(row['speed'], 53.*3.6)
+        self.assertAlmostEqual(row['onset_m'], 920.8)
+        self.assertAlmostEqual(row['distance'], (53**2-(53-40/3.6)**2)/20, delta=.01)
+        self.assertIsNone(self.measure(lambda s,i:s.update(throttle=.3) if i<8 else None))
+
+    def test_mixed_axle_and_single_wheel_are_not_evidence_of_a_clean_target(self):
+        for wheels in (('LF',), ('RR',), ('LF','RF','LR','RR'), ('LF','RF','RR')):
+            with self.subTest(wheels=wheels):
+                def ambiguous(s,i):
+                    if 3<=i<=14:
+                        for k in wheels:
+                            s[k+'_wheel_speed'] = .82*s['speed_mps']
+                self.assertIsNone(self.measure(ambiguous,slip=(0.,-1.)))
+
+    def test_bad_coordinates_or_uncertain_inputs_cannot_support_a_bias_change(self):
+        def jump(s, i):
+            if i>=7:
+                s['distance_pct'] += .002  # a plausible-looking six metre jump
+
+        def creeping(s, i):
+            if i>=0:
+                s['distance_pct'] += min(22,i)*.00008
+
+        for name, change in (
+                ('jump',jump), ('drift',creeping),
+                ('throttle', lambda s,i: s.update(throttle=.3) if 3<=i<13 else None),
+                ('raw demand', lambda s,i: s.update(throttle_raw=.3) if 3<=i<13 else None),
+                ('gear', lambda s,i: s.update(gear=5) if i<0 else None),
+                ('rollback', lambda s,i: s.update(incidents=1) if i>=0 else None),
+                ('abs', lambda s,i: s.update(abs_active=True) if i==15 else None),
+                ('wheel', lambda s,i: s.update(LR_wheel_speed=.1) if i==17 else None),
+                ('steering', lambda s,i: s.update(steering_rad=.4) if 7<=i<14 else None)):
+            with self.subTest(reason=name):
+                self.assertIsNone(self.measure(change))
+
+
 class RaceBrakingTests(unittest.TestCase):
     def setUp(self):
         self.t=0.
         self.live=LiveTelemetry(clock=lambda:self.t)
         self.addCleanup(self.live.driving_learning.close)
         self.live.driving_audio_ready=lambda _:True
+        from test_race_wheelspin import measured_clips
+        measured_clips(self.live.radio)
         self.car=dict(game='iracing',car_path='bmwm4gt3',track_id='1')
         self.rule = ''
         self.definition=dict(id='C1',call='9번 코너',entry_pct=1020/3000,apex_pct=1095/3000,exit_pct=1160/3000)
@@ -22,6 +99,7 @@ class RaceBrakingTests(unittest.TestCase):
         self.t+=.05
         s={**self.base,**s,'session_time':self.t}
         race=dict(session_type='Race',sample_time=self.t,track_length_m=3000,wet_compounds=list(wet_ids),car_rule_set=self.rule,
+                  car_rule_set_known=True,
                   player_idx=0,cars=[dict(idx=0,track_surface=s['track_surface'],on_pit_road=s['on_pit_road'],
                                          lap_completed=s['lap_number']-1,distance_pct=s['distance_pct'],class_est_lap_s=61.)])
         self.live.ingest(self.car,s,race)
@@ -104,7 +182,7 @@ class RaceBrakingTests(unittest.TestCase):
     def test_wet_map_waits_for_a_clear_learned_straight_and_withdraws_in_traffic(self):
         radio=self.live.radio
         monitor=self.live.wet_abs
-        radio.metadata.update(session_type='Race',wet_compounds=[1])
+        radio.metadata.update(session_type='Race',wet_compounds=[1],car_rule_set='',car_rule_set_known=True)
         sample=dict(self.base,speed_mps=45.,steering_rad=0.,throttle=.9,brake=0.,
                     track_wetness=5,tire_compound=1)
         def advance(seconds,context,**fields):
@@ -118,7 +196,7 @@ class RaceBrakingTests(unittest.TestCase):
         advance(2.,'SOLO',workload_in_s=None)
         advance(2.,'SOLO',workload_in_s=3.)
         self.assertFalse(radio.pending)
-        advance(.1,'SOLO',workload_in_s=12.)
+        advance(.3,'SOLO',workload_in_s=12.)
         event=radio.pending[-1]
         self.assertTrue(monitor.event_valid(event['condition'][1],sample,radio,self.t))
         advance(.1,'TRAFFIC_PRESENT')
@@ -174,6 +252,11 @@ class RaceBrakingTests(unittest.TestCase):
 
     def test_two_click_improvement_does_not_authorize_a_spoken_target(self):
         self.assertIsNone(self.drive_bias(better=50.50))
+
+    def test_different_braking_gears_cannot_prove_a_bias_gain(self):
+        def change(s,lap,dx):
+            s['gear'] = 3 if lap%2 else 4
+        self.assertIsNone(self.drive_bias(change=change))
 
     def test_absent_target_audio_suppresses_the_whole_bias_call(self):
         self.live.driving_audio_ready=lambda text:not text.startswith('바이어스 ')

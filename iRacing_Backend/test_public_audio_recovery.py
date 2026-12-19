@@ -1,5 +1,7 @@
 """Confirmed silent public recordings must never masquerade as delivered speech."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import os
 import re
 import tempfile
@@ -169,6 +171,43 @@ class PublicAudioRecoveryTests(unittest.TestCase):
 
 class PublicAudioRecoveryApiTests(unittest.TestCase):
     setUp=test_race_radio.RadioRouteTests.setUp
+
+    def test_live_probes_skip_busy_voice_locks_then_resume(self):
+        packs = self.coach.custom_packs
+        packs.selections = {'coach': 'userpack@1'}
+        def probe():
+            with self.live.lock:
+                return (self.live.driving_audio_ready('test'), self.live.setup_audio_ready('test'),
+                        self.live.brief_audio_ready('coach', ['test']), self.live.finish_save_audio_ready(1),
+                        self.live.radio.prepared_seconds('coach', 'test', None))
+        with ThreadPoolExecutor(1) as pool, patch.object(self.coach.fixed_audio, 'cached', return_value=True):
+            for lock in (packs.lock, packs.reviewed.lock):
+                with lock:
+                    self.assertEqual(pool.submit(probe).result(timeout=.5), (False, False, False, None, None))
+            with patch.object(packs, 'has', return_value=True):
+                self.assertTrue(pool.submit(self.live.driving_audio_ready, 'test').result(timeout=.5))
+
+    def test_replacement_lookup_allows_health_check_and_rejects_expired_event(self):
+        old = '클래스 51위로 올라섰습니다.'
+        event = self.live.radio.emit('position', self.now[0], old, speech_text=old)
+        packs = self.coach.custom_packs
+        packs.selections = {'spotter': 'userpack@1'}
+        entered, release = Event(), Event()
+        def slow_lookup(*args):
+            entered.set()
+            release.wait(4)
+            return False
+        with TestClient(self.app) as client, ThreadPoolExecutor(2) as pool, patch.object(packs, 'has', slow_lookup):
+            request = pool.submit(client.post, f"/api/live-coach/spotter/radio/{event['id']}/render")
+            try:
+                self.assertTrue(entered.wait(2))
+                pool.submit(self.live.spotter_link_health).result(timeout=.5)
+                with self.live.lock:
+                    self.now[0] += 120
+            finally:
+                release.set()
+            self.assertEqual(request.result(timeout=2).json(), {'event': None})
+        self.speech.synthesize.assert_not_called()
 
     def test_missing_alternative_is_suppressed_then_exact_prepared_bytes_and_wording_are_returned(self):
         old='클래스 51위로 올라섰습니다.'

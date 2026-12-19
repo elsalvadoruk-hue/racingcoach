@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import threading
 from time import monotonic
 
@@ -26,6 +27,28 @@ class SlipShadowJob:
     invalidated: tuple
     completed: tuple
     safety: dict
+    refresh_only: bool = False
+
+
+def _diagnostic_chunks(value):
+    """Keep the original JSON format without materializing the full history twice."""
+    def encode(item):
+        return json.dumps(item, ensure_ascii=False, allow_nan=False)
+
+    yield b'{'
+    for index, (key, item) in enumerate(value.items()):
+        prefix = (', ' if index else '') + encode(key) + ': '
+        if key not in ('recent', 'passes', 'attempts') or not isinstance(item, list):
+            yield (prefix + encode(item)).encode('utf-8')
+            continue
+        yield (prefix + '[').encode('utf-8')
+        step = 4 if key == 'recent' else 32
+        for start in range(0, len(item), step):
+            if start:
+                yield b', '
+            yield encode(item[start:start+step])[1:-1].encode('utf-8')
+        yield b']'
+    yield b'}'
 
 
 class SlipShadow:
@@ -55,12 +78,16 @@ class SlipShadow:
             self.publication = None
             self.question = None
             self.diagnostic_at = float('-inf')
+            self._invalidation_at = float('-inf')
+            self._invalidation_drops = 0
+            self._pending_quality = False
 
     def job(self, run_id, batch, safety, producer):
         with self.lock:
             if self.run_id != run_id:
                 self.reset()
                 self.run_id = run_id
+            previous = self.producer
             self.producer = dict(producer)
             self.safety = deepcopy(safety)
             windows = tuple(batch.get('jobs', ()))
@@ -90,30 +117,52 @@ class SlipShadow:
                     self.attempt_revision += 1
             invalidated = tuple(batch.get('invalidate_laps', ()))
             completed = tuple(batch.get('completed_laps', ()))
+            new_invalid = any(key not in self.invalidated for key in invalidated)
             # Lifecycle evidence must survive a full worker queue. Invalidation
             # dominates completion, including for a currently running old job.
-            self.invalidated.update(invalidated)
-            self.completed.update(completed)
+            if new_invalid:
+                self.invalidated.update(invalidated)
+            if completed:
+                self.completed.update(completed)
+                self._pending_quality = True
             if invalidated:
+                # Even a repeat must revoke answers published since the last tick.
                 self.question_comparison.invalidate(invalidated)
                 self.publication = None
                 self.question = None
                 self.question_comparison.reset()
+            if new_invalid:
                 self.rows = {key:self._quality(row) for key,row in self.rows.items()}
-            for name in ('invalidated','completed'):
-                setattr(self,name,set(sorted(getattr(self,name),key=lambda p:p[1])[-256:]))
-            if not windows and not invalidated and not completed and not attempts:
-                # Persist missing-corner/source/safety reasons even before the
-                # first complete window, at most once per five seconds.
-                if monotonic()-self.diagnostic_at < 5:
-                    return None
-                self.diagnostic_at = monotonic()
+            self._bound_laps()
+            if not windows and not completed and not attempts:
+                now = monotonic()
+                if invalidated:
+                    # A pit or reverse can repeat the same invalidation at 30 Hz.
+                    # Coaching still needs the new stint and source on every job.
+                    changed = any(previous.get(k) != producer.get(k)
+                                  for k in ('generation', 'blocked', 'paused'))
+                    if (not new_invalid and not changed and self._invalidation_drops == self.dropped
+                            and now-self._invalidation_at < 5):
+                        return SlipShadowJob(self.generation, run_id, (), invalidated, (), deepcopy(self.safety),
+                                             refresh_only=True)
+                    self._invalidation_at = now
+                    self._invalidation_drops = self.dropped
+                else:
+                    if now-self.diagnostic_at < 5:
+                        return None
+                    self.diagnostic_at = now
             return SlipShadowJob(self.generation, run_id, windows, invalidated, completed, deepcopy(safety))
+
+    def _bound_laps(self):
+        for name in ('invalidated', 'completed'):
+            laps = getattr(self, name)
+            if len(laps) > 256:
+                setattr(self, name, set(sorted(laps, key=lambda p:p[1])[-256:]))
 
     def _quality(self, row):
         key = (row['session'], row['lap'])
         if key in self.invalidated:
-            return dict(row,validity='INVALID')
+            return row if row['validity'] == 'INVALID' else dict(row,validity='INVALID')
         elif key in self.completed and row['validity'] == 'PROVISIONAL':
             return dict(row,validity='VALID')
         return row
@@ -127,9 +176,12 @@ class SlipShadow:
             if job.generation != self.generation or job.run_id != self.run_id:
                 self.stale += 1
                 return
+            if job.refresh_only and not self._pending_quality:
+                return
             self.invalidated.update(job.invalidated)
             self.completed.update(job.completed)
             self.rows = {key:self._quality(row) for key,row in self.rows.items()}
+            self._pending_quality = False
             for window, result in zip(job.windows, results):
                 added = []
                 outcome_rows = result.get('rows', []) if getattr(window,'kind','outcome') == 'outcome' else []
@@ -184,8 +236,7 @@ class SlipShadow:
                                        self.publication['history'], self.publication['exit_at']))
             # Bound even a very long session and retain invalidation dominance.
             self.rows = dict(sorted(self.rows.items(), key=lambda p:(p[1]['end_s'],p[0]))[-1800:])
-            for name in ('invalidated', 'completed'):
-                setattr(self, name, set(sorted(getattr(self, name), key=lambda p:p[1])[-256:]))
+            self._bound_laps()
             self.failure = None
             readiness_state = (self.processed, frozenset(self.invalidated), frozenset(self.completed))
         # Reuse the actual event selection, outside the telemetry/status lock.
@@ -201,18 +252,26 @@ class SlipShadow:
                 # Reuse the production comparison gates on this worker. This
                 # detached diagnostic cannot add a candidate or live permission.
                 from slip_practical import _clean, _group
-                from slip_practical_coaching import _pass_readiness, _select, _shadow_select
-                cleaned_history={}
-                for raw in history:
-                    candidate=_clean(raw)
-                    if candidate is not None:cleaned_history.setdefault(_group(candidate),[]).append(candidate)
-                for row,diagnostic in zip(rows,diagnostics):
-                    cleaned=_clean(row)
-                    if cleaned is None:continue
+                from slip_practical_coaching import _select_with_readiness, _shadow_select
+                # The private history contains only clean_pass results. Restrict
+                # revalidation to phases that could contribute to this diagnostic.
+                targets = [(_clean(row), diagnostic) for row, diagnostic in zip(rows, diagnostics)]
+                wanted = {(row['corner'], row['window'], row['phase'])
+                          for row, _ in targets if row is not None}
+                cleaned_history = {}
+                if wanted:
+                    for raw in history:
+                        if (raw['corner'], raw['window'], raw['phase']) not in wanted:
+                            continue
+                        candidate = _clean(raw)
+                        if candidate is not None:
+                            cleaned_history.setdefault(_group(candidate), []).append(candidate)
+                for cleaned, diagnostic in targets:
+                    if cleaned is None:
+                        continue
                     prior=[candidate for candidate in cleaned_history.get(_group(cleaned),())
                            if candidate['end_s']<=cleaned['end_s']]
-                    selected=_select(prior,cleaned['end_s'])
-                    coaching=_pass_readiness(prior,cleaned['end_s'],selected=selected)
+                    _,coaching=_select_with_readiness(prior,cleaned['end_s'])
                     if coaching is not None:
                         _,hypotheses=_shadow_select(prior,cleaned['end_s'])
                         coaching['actions'].extend(hypotheses)
@@ -289,21 +348,41 @@ class SlipShadow:
         return value
 
     def _save(self, value):
-        if self.path is None:
+        path = self.path
+        if path is None:
             return
         # One rolling diagnostic, not a second raw telemetry collector. No names,
         # voice, SDK commands, model promotion or reads of previous personal data.
-        payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
-        if len(payload) > 4_000_000:
-            self._save_failure(value, 'SLIP_SHADOW_SIZE_LIMIT')
-            return
-        temporary = self.path.with_name(self.path.name+'.tmp')
+        temporary = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_bytes(payload)
-            os.replace(temporary, self.path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, prefix=path.name+'.', suffix='.tmp',
+                                    delete=False) as stream:
+                temporary = Path(stream.name)
+                written = 0
+                for chunk in _diagnostic_chunks(value):
+                    written += len(chunk)
+                    if written > 4_000_000:
+                        self._save_failure(value, 'SLIP_SHADOW_SIZE_LIMIT')
+                        return
+                    if stream.write(chunk) != len(chunk):
+                        raise OSError('incomplete diagnostic write')
+            # Reset can occur while serializing. Never hold the telemetry lock
+            # during file I/O, including a potentially slow Windows replacement.
+            with self.lock:
+                if (value['generation'] != self.generation or value['run_id'] != self.run_id
+                        or path != self.path):
+                    return
+            os.replace(temporary, path)
+            temporary = None
         except OSError:
             self._save_failure(value, 'SLIP_SHADOW_SAVE_FAILED')
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    self._save_failure(value, 'SLIP_SHADOW_SAVE_FAILED')
 
     def _save_failure(self, value, reason):
         with self.lock:

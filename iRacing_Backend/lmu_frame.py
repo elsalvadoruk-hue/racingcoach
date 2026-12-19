@@ -179,6 +179,12 @@ def normalise(raw):
     result['events'] = sorted({e for e in events if isinstance(e, str) and e in _EVENTS}) if isinstance(events, list) else []
     result['traffic'] = normalise_traffic(raw.get('traffic'), result.get('telemetry_et'), result.get('vehicle_id'))
     result.update(normalise_race_signals(raw))
+    # Both native readers explicitly emit a null setting for max=0 or
+    # out-of-range maps. Their default False bit isn't an observation.
+    for control in ('tc', 'abs'):
+        setting = control + '_setting'
+        if setting in raw and result.get(setting) is None:
+            result[control + '_active'] = None
     return result
 
 

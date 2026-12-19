@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from itertools import islice, repeat
 from pathlib import Path
 import threading
 import tempfile
@@ -22,8 +24,41 @@ from overlay_timing import reference_clearance
 from overlay_reference_quality import check_csv, check_lap
 
 
+_GRAPH_BATCH = 384
+
+
+def _trace(columns):
+    if columns:
+        return {'offset': [], 'brake': [], 'throttle': [], 'break': [], 'steering_deg': []}
+    return []
+
+
+def _append_point(trace, offset, brake, throttle, gap, steering):
+    if isinstance(trace, list):
+        trace.append({'offset': offset, 'brake': brake, 'throttle': throttle,
+                      'break': gap, 'steering_deg': steering})
+    else:
+        # In the private monitor path the child already reconstructs each row.
+        trace['offset'].append(offset)
+        trace['brake'].append(brake)
+        trace['throttle'].append(throttle)
+        trace['break'].append(gap)
+        trace['steering_deg'].append(steering)
+
+
+def _mark_break(trace):
+    if isinstance(trace, list):
+        if trace:
+            trace[-1]['break'] = True
+    elif trace['break']:
+        trace['break'][-1] = True
+
+
 def finite(value):
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    try:
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def live_request(view):
@@ -152,6 +187,13 @@ class AlignedReference:
         self.distance = self.grid['distance_pct']
         self.times = self.grid['time_s']
         self._join_finish(length)
+        # Whole-grid interpolation requires strictly ordered, finite distances.
+        # Keep scalar lookup for unusual grids, including lower-precision knots.
+        self._batch_times = (
+            isinstance(self.distance, np.ndarray) and self.distance.dtype == np.float64
+            and isinstance(self.times, np.ndarray) and self.times.dtype.type in (np.float16, np.float32, np.float64)
+            and np.isfinite(self.distance).all() and (self.distance[1:] > self.distance[:-1]).all()
+            and not np.isinf(self.times).any())
 
     def _join_finish(self, length):
         """Interpolate a short circular interval between observed finish/start samples."""
@@ -205,7 +247,48 @@ class AlignedReference:
             return None
         return gear_value(float(gears[index]))
 
-    def window(self, view):
+    def _aligned_points(self, history):
+        """Look up recent positions in small batches, stopping at the first gap."""
+        points = reversed(history)
+        while block := list(islice(points, _GRAPH_BATCH)):
+            if not self._batch_times or not all(type(p) is dict for p in block):
+                for point in block:
+                    if not isinstance(point, Mapping):
+                        return
+                    pct = finite(point.get('distance_pct'))
+                    yield point, pct, self.at(pct)
+                continue
+            pcts = [finite(p.get('distance_pct')) for p in block]
+            # Preserve holes in the measured lap. Never extrapolate across
+            # unobserved ends or drop a bad point and join two distinct runs.
+            times = np.interp(pcts, self.distance, self.times, left=np.nan, right=np.nan)
+            for point, pct, position in zip(block, pcts, times.tolist()):
+                if pct is None or not 0 <= pct <= 1 or not math.isfinite(position):
+                    return
+                yield point, pct, position
+
+    def _reference_rows(self, anchor, window, future, columns):
+        """Convert only the visible region, preserving gaps across batch boundaries."""
+        reference = _trace(columns)
+        angles = self.grid.get('SteeringWheelAngle')
+        for shift in (-self.duration, 0, self.duration):
+            offsets = self.times+shift-anchor
+            indices = np.flatnonzero(np.isfinite(offsets) & (offsets >= -window) & (offsets <= future))
+            previous = None
+            for start in range(0, len(indices), _GRAPH_BATCH):
+                block = indices[start:start+_GRAPH_BATCH]
+                values = zip(block.tolist(), offsets[block].tolist(),
+                             self.grid['Brake'][block].tolist(), self.grid['Throttle'][block].tolist(),
+                             angles[block].tolist() if angles is not None else repeat(None))
+                for index, offset, brake, throttle, angle in values:
+                    value = finite(angle)
+                    _append_point(reference, float(offset), finite(brake), finite(throttle),
+                                  previous is None or index-previous > 1,
+                                  abs(math.degrees(value)) if value is not None else None)
+                    previous = index
+        return reference
+
+    def window(self, view, *, columns=False):
         options = view.get('graph_options') or {}
         window = options.get('window', 10)
         future = 2 if options.get('future', True) else 0
@@ -213,34 +296,19 @@ class AlignedReference:
         anchor, lap = self.at(sample.get('distance_pct')), finite(sample.get('lap_number'))
         if anchor is None or lap is None:
             return None
-        reference = []
-        for shift in (-self.duration, 0, self.duration):
-            offsets = self.times+shift-anchor
-            indices = np.flatnonzero(np.isfinite(offsets) & (offsets >= -window) & (offsets <= future))
-            previous = None
-            for index in indices:
-                row = {'offset': float(offsets[index]), 'break': bool(previous is None or index-previous > 1)}
-                for channel, name in (('brake', 'Brake'), ('throttle', 'Throttle')):
-                    row[channel] = finite(self.grid[name][index].item())
-                angle = self.grid.get('SteeringWheelAngle')
-                value = finite(angle[index].item()) if angle is not None else None
-                row['steering_deg'] = abs(math.degrees(value)) if value is not None else None
-                reference.append(row)
-                previous = index
-        current, newer = [], None
+        reference = self._reference_rows(anchor, window, future, columns)
+        current, newer = _trace(columns), None
         anchor_pct = finite(sample.get('distance_pct'))
         cycle = 0
         history = view.get('_history')
-        for point in reversed(history if history is not None else view.get('points') or []):
+        for point, pct, position in self._aligned_points(history if history is not None else view.get('points') or []):
             if history is not None and (point.get('on_track') is not True or point.get('is_replay') is not False):
                 break
             if point.get('on_pit_road') is not False:
                 break
             at, point_lap = finite(point.get('session_time')), finite(point.get('lap_number'))
-            position = self.at(point.get('distance_pct'))
             if at is None or point_lap is None or position is None:
                 break
-            pct = finite(point.get('distance_pct'))
             newer_pct = newer[2] if newer else anchor_pct
             newer_lap = newer[3] if newer else lap
             if not 0 <= newer_lap-point_lap <= 1:
@@ -261,8 +329,7 @@ class AlignedReference:
                     # Do not carry inputs from before an Active Reset backwards jump.
                     break
                 if not 0 < newer[0]-at <= .5 or not 0 <= newer[1]-absolute <= .5:
-                    if current:
-                        current[-1]['break'] = True
+                    _mark_break(current)
                     # A collection gap may include a reset. Older private history
                     # must not reconnect to the new driving sequence.
                     if history is not None and not 0 < newer[0]-at <= .5:
@@ -270,13 +337,17 @@ class AlignedReference:
             if offset < -window:
                 break
             if -window <= offset <= .02:
-                current.append({'offset': min(0, offset), 'brake': point.get('brake'),
-                                'throttle': point.get('throttle'), 'break': False,
-                                'steering_deg': abs(math.degrees(point['steering_rad'])) if finite(point.get('steering_rad')) is not None else None})
+                steering = finite(point.get('steering_rad'))
+                _append_point(current, min(0, offset), point.get('brake'), point.get('throttle'),
+                              False, abs(math.degrees(steering)) if steering is not None else None)
             newer = at, absolute, pct, point_lap
-        if current:
-            current[-1]['break'] = True
-        return {'reference': reference, 'current': current[::-1]}
+        _mark_break(current)
+        if columns:
+            for channel in current.values():
+                channel.reverse()
+        else:
+            current.reverse()
+        return {'reference': reference, 'current': current}
 
 
 class OverlayReference:
@@ -363,7 +434,7 @@ class OverlayReference:
                 self.worker.start()
             self.condition.notify_all()
 
-    def enrich(self, view):
+    def enrich(self, view, *, columns=False):
         with self.condition:
             reference, status = self.reference, dict(self.state)
         active = driving(view) and (view.get('snapshot') or {}).get('on_pit_road') is False
@@ -372,7 +443,7 @@ class OverlayReference:
         return {**view, 'reference_status': status, '_aligned_reference': reference,
                 'diagnostics': self.diagnostics.build(reference, view),
                 'card_window': reference_clearance(reference, view) if reference and active else None,
-                'comparison': reference.window(view) if reference and active else None,
+                'comparison': reference.window(view, columns=columns) if reference and active else None,
                 'feedback': corner_feedback(reference, view) if reference and active else None,
                 'gear_comparison': gear_display((view.get('snapshot') or {}).get('gear') if driving(view) else None,
                                                reference.gear_at((view.get('snapshot') or {}).get('distance_pct')) if reference and active else None)}

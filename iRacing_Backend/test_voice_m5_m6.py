@@ -81,6 +81,28 @@ class PassEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(row['abs_s'], .4)
         self.assertIsNone(self.a.view()['abs_duty_pct'])
 
+    def test_intervals_are_charged_to_the_last_known_state(self):
+        self.tick(.09)
+        self.t=.02
+        self.tick(.10,brake=.6,abs_active=True)
+        self.tick(.11,brake=.6,abs_active=False)
+        self.tick(.12,brake=.6,abs_active=False)
+        self.tick(.13)
+        row = self.a.view()['passes'][0]
+        self.assertAlmostEqual(row['brake_s'],.3)
+        self.assertAlmostEqual(row['abs_s'],.1)
+        self.assertEqual(self.a.view()['abs_duty_pct'],33)
+
+    def test_gap_within_braking_cannot_supply_a_duty_ratio(self):
+        self.tick(.09)
+        for i in range(12):
+            if i==6:
+                self.t+=.15
+            self.tick(.1+i*.001,brake=.5,abs_active=True)
+        self.tick(.12)
+        self.assertFalse(self.a.view()['passes'])
+        self.assertIsNone(self.a.view()['abs_duty_pct'])
+
     def test_setting_change_retires_previous_generation_and_questions_use_passes(self):
         self.braking()
         self.tick(.4, tc_setting=5)
@@ -364,9 +386,11 @@ class ObservationPipelineTests(unittest.TestCase):
         live = LiveTelemetry(clock=lambda: self.t)
         self.addCleanup(live.driving_learning.close)
         live.driving_audio_ready = lambda text: text == WET_CHECK
+        from test_race_wheelspin import measured_clips
+        measured_clips(live.radio)
         car = dict(game='iracing', car_path='bmwm4gt3', track_id='1')
-        for i in range(261):
-            self.t = t = i / 4
+        for i in range(651):
+            self.t = t = i / 10
             pit = t >= 35
             brake = any(start <= t < start + 1 for start in (10, 20, 30))
             pct = min(t, 35) / 120
@@ -377,7 +401,7 @@ class ObservationPipelineTests(unittest.TestCase):
                      steering_rad=0., yaw_rate=0., brake=1. if pit else .5 if brake else 0.,
                      throttle=0. if brake or pit else .95, vert_accel_mps2=9.81)
             race = dict(session_type='Race', sample_time=t, track_length_m=5400, wet_compounds=[1],
-                        car_rule_set='', player_idx=0, cars=[dict(idx=0, track_surface=s['track_surface'],
+                        car_rule_set='', car_rule_set_known=True, player_idx=0, cars=[dict(idx=0, track_surface=s['track_surface'],
                         on_pit_road=pit, lap_completed=0, distance_pct=pct, class_est_lap_s=120.)])
             live.ingest(car, s, race)
             self.assertFalse(live._corner_failure)

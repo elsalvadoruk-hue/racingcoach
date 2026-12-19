@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { controlWindow, controlStatus } from './controlEvents.js';
 
+test('a cut-based estimate stays labelled even without a pulse', () => {
+  const signal = { available: true, source: 'BrakeABScutPct', coverage: [[0, 1]], events: [] };
+  assert.match(controlStatus(signal, 0, 1), /추정/);
+  assert.match(controlStatus({ ...signal, events: [[.1, .2, .3]] }, 0, 1), /추정/);
+});
+
 test('native adjacent pulses merge for drawing while retaining time when clipping', () => {
   const signal = { available: true, coverage: [[0, 1]], events: [[.1, .2, .3], [.2, .3, .6], [.5, .5, 0]] };
   const view = controlWindow(signal, .15, .6);

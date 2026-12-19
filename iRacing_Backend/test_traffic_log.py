@@ -104,6 +104,31 @@ class TrafficLogTests(unittest.TestCase):
         for idx in (0, 2, 3, 4):
             self.assertNotIn(idx, cars)
 
+    def test_snapshot_gate_preserves_header_and_rate_boundary(self):
+        log = self.new_log()
+        self.assertTrue(log.snapshot_due('run', None))
+        log.record(self.snapshot(), 'run', None)
+        self.assertFalse(log.snapshot_due('run', None))
+        log.record(self.snapshot(), 'run', 1.)
+        self.assertFalse(log.snapshot_due('run', 1.0999))
+        self.assertTrue(log.snapshot_due('run', 1.1))
+        self.assertTrue(log.snapshot_due('next', 0.))
+        log.close()
+        self.assertFalse(log.snapshot_due('next', 0.))
+
+    def test_live_reader_only_builds_snapshots_for_due_frames(self):
+        sdk, now = adapter([frame(100.+i/30) for i in range(7)])
+        live = LiveTelemetry(clock=lambda: now[0])
+        live.traffic_log = self.new_log()
+        with patch('live_telemetry.traffic_snapshot', wraps=traffic_snapshot) as snapshot:
+            for _ in range(7):
+                self.assertTrue(live._tick(sdk))
+                now[0] += 1/30
+        self.assertEqual(len(live.samples), 7)
+        self.assertEqual(snapshot.call_count, 3)
+        live.traffic_log.close()
+        self.assertEqual(len(read(live.traffic_log.path)[1]), 3)
+
     def test_ten_hertz_and_thirty_second_flush(self):
         log = self.new_log()
         snap = self.snapshot()

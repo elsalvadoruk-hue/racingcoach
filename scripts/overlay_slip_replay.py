@@ -11,7 +11,12 @@ import io
 
 from slip_history import finite
 from slip_events import clean_presentation
-from overlay_slip import draw_slip
+if __package__:
+    from .overlay_slip import draw_slip
+    from .overlay_theme import COLORS
+else:
+    from overlay_slip import draw_slip
+    from overlay_theme import COLORS
 
 
 class NativeSlipReplay:
@@ -84,7 +89,6 @@ class NativeSlipReplay:
 
 def _capture(hud, appearance, ratio):
     from scripts.overlay_preview import canvas_svg
-    from overlay_theme import COLORS
     width, height = hud.x(390), hud.y(150)
     back, _ = canvas_svg(hud, hud.background_canvas)
     front, texts = canvas_svg(hud, hud.canvas)
