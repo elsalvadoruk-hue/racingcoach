@@ -176,7 +176,7 @@ def _pattern(rows, feature, minimum, low_action, high_action=None):
     supported = set(outcome['evidence_ids'])
     observed = [r['metrics'][feature] for r in good if r['id'] in supported]
     first = available[0]
-    return dict(outcome, scope=first['scope'], source=first['source'], window=first['window'], kind=first['kind'], members=first.get('members', []),
+    return dict(outcome, scope=first['scope'], source=first['source'], window=first['window'], kind=first['kind'], members=list(first.get('members', ())),
                 start_pct=first.get('start_pct'), end_pct=first.get('end_pct'),
                 entry_pct=first.get('entry_pct'),
                 feature=feature, action=action, text=ACTION_TEXT[action],
@@ -312,7 +312,7 @@ def _fit_snapshot(rows):
                 text = (f'{control.upper()} 두 값의 시간·탈출·안정성에서 일관된 이득을 확인하지 못했습니다.' if preferred is None
                         else f'{control.upper()} {preferred:g} 사용 구간에서 반복 '+('안정성 이득이 관측됐습니다. 시간 개선은 미확인입니다.'
                              if outcome['state']=='STABILITY_CONFIRMED' else '시간 이득이 관측됐습니다.'))
-                result['settings'].append(dict(outcome, actionable=False, window=values[0]['window'], members=values[0].get('members', []),
+                result['settings'].append(dict(outcome, actionable=False, window=values[0]['window'], members=list(values[0].get('members', ())),
                     control=control, values=[a,b], preferred_value=preferred,text=text))
     if any(item.get('state') in ('CONFIRMED','STABILITY_CONFIRMED') for key in ('technique', 'settings', 'chains', 'impacts') for item in result[key]):
         result['state'] = 'CONFIRMED'
@@ -512,18 +512,23 @@ class DrivingHistory:
         return self._rows
 
     @staticmethod
-    def _snapshot(rows, scope):
+    def _snapshot(rows, scope, *, _for_fit=False):
+        if _for_fit:
+            # Private fitting path. Only ordinal is modified. Nested values
+            # are never edited in place by history, and published members
+            # and support are detached by the fitter.
+            return [row.copy() for row in rows if scope is None or row['scope'] == scope]
         # clean_row allows only scalars and these four containers of scalars.
         # Copy each owned container once, after filtering to the requested car/track.
         return [dict(row, members=row['members'].copy(), conditions=row['conditions'].copy(),
                      controls=row['controls'].copy(), metrics=row['metrics'].copy())
                 for row in rows if scope is None or row['scope'] == scope]
 
-    def rows(self, *, scope=None):
+    def rows(self, *, scope=None, _for_fit=False):
         with _LOCK:
-            return self._snapshot(self._refresh(), scope)
+            return self._snapshot(self._refresh(), scope, _for_fit=_for_fit)
 
-    def update(self, rows, *, scope=None):
+    def update(self, rows, *, scope=None, _for_fit=False):
         with _LOCK:
             current = self._refresh()
             added = (cleaned for r in rows if (cleaned := clean_row(r)) is not None)
@@ -549,4 +554,4 @@ class DrivingHistory:
                     temporary.unlink(missing_ok=True)
                 self._digest = digest
             self._rows = merged
-            return self._snapshot(merged, scope)
+            return self._snapshot(merged, scope, _for_fit=_for_fit)

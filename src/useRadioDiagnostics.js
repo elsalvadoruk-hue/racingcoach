@@ -32,7 +32,17 @@ export default function useRadioDiagnostics(apiBase) {
     if (queue.current.length > 512) countForRun(totals.current, queue.current.shift(), 'diagnostics_dropped');
     if (needsImmediateReceipt({ ...event, status })) notifyReceipt.current?.();
   }, []);
-  record.observePath = useCallback((observation, reason) => record(observation, 'observed', reason), [record]);
+  const lastPathFlush = useRef(null);
+  record.observePath = useCallback((observation, reason) => {
+    record(observation, 'observed', reason);
+    // Background tabs can suspend the interval while socket frames still
+    // arrive. Wake the existing single writer, coalescing bursts.
+    const now = Date.now();
+    if (lastPathFlush.current === null || now < lastPathFlush.current || now - lastPathFlush.current >= 1000) {
+      lastPathFlush.current = now;
+      notifyReceipt.current?.();
+    }
+  }, [record]);
   const observeBanter = useCallback((observation) => {
     shadowQueue.current.push(observation);
     if (shadowQueue.current.length > 64) shadowQueue.current.shift();

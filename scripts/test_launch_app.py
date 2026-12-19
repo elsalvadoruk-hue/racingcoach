@@ -130,6 +130,25 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(launch_app.run(1, False), 0)
                     stop.assert_called_once_with(process)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows console status')
+    def test_console_close_of_frontend_allows_backend_cleanup_before_taskkill(self):
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                backend, frontend = Mock(), Mock()
+                backend.poll.return_value = None
+                frontend.poll.return_value = 0xC000013A
+                with patch.object(launch_app, 'port_busy', return_value=False), \
+                     patch.object(launch_app, 'apply_update'), \
+                     patch.object(launch_app, 'commands', return_value={'backend': ['api'], 'frontend': ['ui']}), \
+                     patch.object(launch_app.subprocess, 'Popen', side_effect=[backend, frontend]), \
+                     patch.object(launch_app, 'api_ready', return_value=ready), \
+                     patch.object(launch_app, 'ui_ready', return_value=ready), \
+                     patch.object(launch_app, 'stop_process') as stop:
+                    stop.side_effect = lambda child: backend.wait.assert_called_once_with(timeout=5)
+                    self.assertEqual(launch_app.run(1, False), 0)
+                frontend.wait.assert_not_called()
+                self.assertEqual([call.args[0] for call in stop.call_args_list], [backend, frontend])
+
     def test_startup_failure_closes_started_processes_before_reporting_error(self):
         process = Mock()
         process.poll.return_value = 1

@@ -30,6 +30,10 @@ export default function useSlipSafety({apiBase, enabled, game, runId, connected,
         || typeof runId !== 'string' || !runId) return undefined;
     const identity = {owner:ownerId(), game, run_id:runId};
     let closed = false, leaving = false, token = null, sequence = 0, request = null, retryAt = 0, pending = false, sentSafe = false;
+    let expiresAt = 0;
+    // Count from request start so network delay cannot extend the lease.
+    const expires = (start, result) => start + (Number.isFinite(result.expires_ms)
+      ? Math.max(0, Math.min(2000, result.expires_ms)) : 2000);
     const post = async (path, body, signal, keepalive=false) => {
       const response = await fetch(`${apiBase}/api/live-coach/slip-safety/${path}`, {
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal, keepalive,
@@ -39,7 +43,7 @@ export default function useSlipSafety({apiBase, enabled, game, runId, connected,
     };
     const release = () => {
       const previous = token;
-      token = null; sequence = 0;
+      token = null; expiresAt = 0;
       if (previous) post('release', {...identity,token:previous}, undefined, true).catch(()=>{});
     };
     const flush = async () => {
@@ -66,14 +70,18 @@ export default function useSlipSafety({apiBase, enabled, game, runId, connected,
       const controller = new AbortController(); request = controller;
       const timer = setTimeout(()=>controller.abort(), 750);
       try {
-        if (!token) {
+        const started = Date.now();
+        if (!token || started >= expiresAt) {
+          // A background timer can wake after expiry. Claim is idempotent
+          // for this owner. Preserve sequence and any existing busy veto.
           const result = await post('claim', identity, controller.signal);
-          if (closed) {
+          if (closed || leaving || controller.signal.aborted) {
             if (typeof result.token === 'string') post('release', {...identity,token:result.token}, undefined, true).catch(()=>{});
             return;
           }
           if (typeof result.token !== 'string' || !/^[0-9a-f]{32}$/.test(result.token)) throw Error('invalid lease');
           token = result.token;
+          expiresAt = expires(started, result);
         }
         // Read again after claim: microphone/audio state can change while the
         // initial request is in flight. Never send its earlier idle snapshot.
@@ -82,9 +90,11 @@ export default function useSlipSafety({apiBase, enabled, game, runId, connected,
         sentSafe = current.question_idle === true && current.audio_idle === true && current.urgent_idle === true
           && current.focused !== null;
         const sentToken = token;
+        const observedAt = Date.now();
         const result = await post('observe', {...identity,token:sentToken,sequence:++sequence,...current},controller.signal);
         if (closed || token !== sentToken) return;
         if (result.accepted !== true) throw Error('observation rejected');
+        expiresAt = expires(observedAt, result);
         retryAt = 0;
       } catch {
         if (!controller.slipSuperseded) { release(); retryAt = Date.now()+1000; }

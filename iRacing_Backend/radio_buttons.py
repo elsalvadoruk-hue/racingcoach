@@ -452,7 +452,8 @@ class ButtonRadio:
                 captures = [q for q, capture in self.clients.items() if capture]
                 game = batch.foreground
                 began = batch.oldest()
-                age = time.perf_counter() - began
+                received = time.perf_counter()
+                age = received - began
                 if batch.reset or age >= MAX_PRESS_AGE or batch.policy != self.input_policy():
                     # Never route an old queued press into a new binding, game,
                     # recording listener or capture dialog.
@@ -463,7 +464,10 @@ class ButtonRadio:
                         speech.poll(batch.held, self.coach.live.game, bool(captures))
                     last_game = None
                     if age >= MAX_PRESS_AGE:
-                        logging.getLogger(__name__).warning('Stale wheel input reconciled age_ms=%.1f', age * 1000)
+                        logging.getLogger(__name__).warning(
+                            'Stale wheel input reconciled age_ms=%.1f os_queue_est_ms=%.1f '
+                            'decode_ms=%.1f handoff_ms=%.1f messages=%d reports=%d backlogged=%d',
+                            age * 1000, *batch.delay_ms(received), batch.messages, batch.reports, batch.backlogged)
                     if batch.reset:
                         logging.getLogger(__name__).warning('Wheel input overflow, resynchronized held buttons')
                     continue

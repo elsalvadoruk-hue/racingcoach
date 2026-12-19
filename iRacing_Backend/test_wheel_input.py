@@ -61,6 +61,36 @@ class Controller:
 
 
 class OwnerTests(unittest.TestCase):
+    def test_delay_split_uses_one_oldest_transition_and_no_identifiers(self):
+        from wheel_input import Batch, Timing
+        batch = Batch(None, None, frozenset(), frozenset(), frozenset(), (KEY,), (),
+                      (Timing(100, 12., 11.98), Timing(1500, 11., 10.75)), sampled_at=12.)
+        self.assertEqual(batch.oldest(), 9.5)
+        self.assertEqual(batch.delay_ms(12.25), (1250., 250., 1250.))
+        from dataclasses import replace
+        self.assertEqual(replace(batch, waits=(None,)).delay_ms(13.), (-1., -1., 1000.))
+        self.assertEqual(replace(batch, waits=(Timing(0, 11., 10.99),)).delay_ms(12.)[0], 0)
+
+    def test_only_short_win64_calls_hold_the_interpreter_lock(self):
+        import ctypes
+        from radio_button_input import WindowsButtons
+        from unittest.mock import MagicMock
+        blocking, quick = MagicMock(), MagicMock()
+        blocking.CreateWindowExW.return_value = 1
+        blocking.CreateEventW.return_value = 2
+        with patch.object(ctypes, 'WinDLL', return_value=blocking, create=True), \
+                patch.object(ctypes, 'PyDLL', return_value=quick):
+            native = WindowsButtons()
+            expected = quick if ctypes.sizeof(ctypes.c_void_p) == 8 else blocking
+            for fn, name in ((native.raw, 'GetRawInputData'), (native.tick_count, 'GetTickCount'),
+                             (native.keys, 'GetAsyncKeyState'), (native.get_usages, 'HidP_GetUsages'),
+                             (native.get_hat, 'HidP_GetUsageValue')):
+                self.assertIs(fn, getattr(expected, name))
+            self.assertIs(native.wait_messages, blocking.MsgWaitForMultipleObjectsEx)
+            self.assertIs(native.dispatch, blocking.DispatchMessageW)
+            self.assertIs(native.peek, blocking.PeekMessageW)
+            native.close()
+
     def test_input_drains_during_a_blocked_web_loop_and_replays_ordered_edges(self):
         async def scenario():
             buttons, speech, queue = service()

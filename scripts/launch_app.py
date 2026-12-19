@@ -703,6 +703,17 @@ def stop_process(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
+def _finish_console_shutdown(processes: dict[str, subprocess.Popen]) -> int:
+    # On window close the UI may receive STATUS_CONTROL_C_EXIT before our
+    # own handler runs. Do not taskkill an owned backend mid-lifespan.
+    if os.name == 'nt' and 'backend' in processes:
+        try:
+            processes['backend'].wait(timeout=5)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            pass
+    return 0
+
+
 def run(startup_timeout: float, open_browser: bool) -> int:
     print("기존 실행 상태 확인 중…", flush=True)
     # On Windows a GET to an absent localhost service can wait for both IPv6
@@ -743,7 +754,10 @@ def run(startup_timeout: float, open_browser: bool) -> int:
         deadline = time.monotonic() + startup_timeout
         while not (api_ready() and ui_ready()):
             for name, process in processes.items():
-                if process.poll() is not None:
+                code = process.poll()
+                if os.name == 'nt' and name == 'frontend' and code == 0xC000013A:
+                    return _finish_console_shutdown(processes)
+                if code is not None:
                     raise RuntimeError(f"{name} 실행이 종료되었습니다. 로그를 확인하세요: {LOG_DIR / (name + '.log')}")
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"시작 대기 시간이 지났습니다. 로그를 확인하세요: {LOG_DIR}")
@@ -761,6 +775,8 @@ def run(startup_timeout: float, open_browser: bool) -> int:
                 code = process.poll()
                 if code is None:
                     continue
+                if os.name == 'nt' and name == 'frontend' and code == 0xC000013A:
+                    return _finish_console_shutdown(processes)
                 if name == "backend" and code == app_update.RESTART_EXIT:
                     print("\n업데이트를 적용하려고 다시 시작합니다…", flush=True)
                     return app_update.RESTART_EXIT
@@ -768,14 +784,7 @@ def run(startup_timeout: float, open_browser: bool) -> int:
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n이번에 시작한 서버를 종료합니다.", flush=True)
-        # The Windows console also signals our backend. Let it close its
-        # overlays and stores before stop_process falls back to taskkill.
-        if os.name == "nt" and "backend" in processes:
-            try:
-                processes["backend"].wait(timeout=5)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                pass
-        return 0
+        return _finish_console_shutdown(processes)
     finally:
         for process in processes.values():
             stop_process(process)

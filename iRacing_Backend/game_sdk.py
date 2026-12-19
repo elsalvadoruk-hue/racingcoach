@@ -159,7 +159,7 @@ class AutoGameSdk:
             return False
 
     def __getitem__(self, name):
-        if name in ('DriverInfo', 'SessionInfo') and self.game == 'iracing':
+        if name in ('DriverInfo', 'SessionInfo', 'WeekendInfo', 'CarSetup') and self.game == 'iracing':
             return _read_section(self.active, name)
         return self.active[name]
 

@@ -8,6 +8,19 @@ beforeEach(() => {
 });
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
 
+test('path observations reach the server even when the interval is suspended', async () => {
+  const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
+  const observe = () => result.current.observePath({ key: 'radio_path_observation' }, 'socket');
+  await act(async () => observe());
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(async () => observe());
+  expect(fetch).toHaveBeenCalledTimes(1);
+  jest.setSystemTime(Date.now() + 5000);
+  await act(async () => observe());
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(fetch.mock.calls[1][1].body).events.map(e => e.status)).toEqual(['observed', 'observed']);
+});
+
 test('a completed class approach immediately reaches the other channel', async () => {
   const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
   act(() => result.current({ event_id: 'car', key: 'traffic_faster_behind' }, 'interrupted'));

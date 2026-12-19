@@ -1,10 +1,12 @@
 """Application construction, display state and owned resource lifecycle."""
 from __future__ import annotations
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import inspect
+import logging
 import os
 import signal
+import sys
 import threading
 from threading import Lock
 from fastapi import FastAPI
@@ -19,6 +21,55 @@ from overlay_control import routes as overlay_routes
 DEFAULT_CORS_ORIGINS = ",".join(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (24157, 3001, 3000))
 
 
+def _console_registration():
+    import ctypes
+    from ctypes import wintypes
+    register = ctypes.WinDLL('kernel32', use_last_error=True).SetConsoleCtrlHandler
+    register.argtypes = (ctypes.c_void_p, wintypes.BOOL)
+    register.restype = wintypes.BOOL
+    return register
+
+
+@contextmanager
+def _console_close(server):
+    """Windows sends the window's X separately from Ctrl+C/Break."""
+    import ctypes
+    from ctypes import wintypes
+    register = _console_registration()
+    finished = threading.Event()
+    closing = threading.Event()
+    returned = threading.Event()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    def handler(code):
+        if code != 2:  # CTRL_CLOSE_EVENT only
+            return False
+        closing.set()
+        server.should_exit = True
+        # Returning ends the process. Let Uvicorn perform lifespan cleanup
+        # on the main thread within the Windows console close deadline.
+        finished.wait(4.5)
+        returned.set()
+        return True
+
+    installed = register(handler, True)
+    try:
+        yield
+    finally:
+        # SetConsoleCtrlHandler(FALSE) may wait for an executing callback.
+        # Release that callback before unregistering, even on server errors.
+        finished.set()
+        if closing.is_set():
+            returned.wait(.25)
+        if installed and not register(handler, False):
+            # Windows may still own the callback until process exit.
+            _retained_handlers.append(handler)
+            logging.getLogger(__name__).warning('Console close handler remains registered')
+
+
+_retained_handlers = []
+
+
 def run_server(server, sockets):
     """Keep Windows console shutdown in Python through Uvicorn's signal replay."""
     if os.name != 'nt':
@@ -28,12 +79,74 @@ def run_server(server, sockets):
     # after lifespan cleanup. The CRT default for SIGBREAK aborts the process.
     previous = signal.signal(signal.SIGBREAK, signal.default_int_handler)
     try:
-        server.run(sockets=sockets)
+        with _console_close(server):
+            server.run(sockets=sockets)
     except KeyboardInterrupt:
         if not server.should_exit:
             raise
     finally:
         signal.signal(signal.SIGBREAK, previous)
+
+
+def _finish_reset(context):
+    """Finish CPython 3.12 cleanup only if socket.shutdown itself was reset."""
+    from asyncio.proactor_events import _ProactorBasePipeTransport
+    from linecache import getline
+    error = context.get('exception')
+    callback = getattr(context.get('handle'), '_callback', None)
+    lost = _ProactorBasePipeTransport._call_connection_lost
+    if (not isinstance(error, ConnectionResetError) or getattr(error, 'winerror', None) != 10054
+            or error.__context__ is not None or getattr(callback, '__func__', None) is not lost):
+        return False
+    tb = error.__traceback__
+    while tb and tb.tb_frame.f_code is not lost.__code__:
+        tb = tb.tb_next
+    if not tb or getline(lost.__code__.co_filename, tb.tb_lineno).strip() != 'self._sock.shutdown(socket.SHUT_RDWR)':
+        return False
+    # protocol.connection_lost already ran. Repeating it can double-decrement
+    # connection counters. Resume only the skipped tail of the finally block.
+    transport = callback.__self__
+    if transport._called_connection_lost or transport._sock is None:
+        return False
+    transport._sock.close()
+    transport._sock = None
+    if transport._server is not None:
+        transport._server._detach()
+        transport._server = None
+    transport._called_connection_lost = True
+    return True
+
+
+@asynccontextmanager
+async def _transport_cleanup():
+    if os.name != 'nt' or sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+        yield
+        return
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    count = 0
+
+    def handle(loop, context):
+        nonlocal count
+        try:
+            if _finish_reset(context):
+                count += 1
+                logging.getLogger(__name__).warning('Peer reset during socket shutdown (WinError 10054), '
+                                                    'transport cleanup completed count=%d', count)
+                return
+        except Exception:
+            logging.getLogger(__name__).exception('Reset connection cleanup failed')
+        if previous is not None:
+            previous(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handle)
+    try:
+        yield
+    finally:
+        if loop.get_exception_handler() is handle:
+            loop.set_exception_handler(previous)
 
 
 def new_analysis_state():
@@ -215,7 +328,7 @@ def stop_live_resources(live):
 @asynccontextmanager
 async def managed_lifespan(live, overlay, warm_references, tire_overlay=None, *, coaches=(), before_start=None):
     # Pre-existing resources are owned even if the first start partially fails.
-    async with OwnedCleanup(live) as cleanup:
+    async with _transport_cleanup(), OwnedCleanup(live) as cleanup:
         cleanup.add('drill.history', live.drill.history.close)
         cleanup.add('practice', lambda: live.practice.reset('APP_CLOSED'))
         cleanup.add('drill', live.drill.stop)

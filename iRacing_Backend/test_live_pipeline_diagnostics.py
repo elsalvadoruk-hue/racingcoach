@@ -12,6 +12,22 @@ from live_pipeline_diagnostics import PipelineDiagnostics, source_fingerprint
 
 
 class PipelineDiagnosticsTests(unittest.TestCase):
+    def test_slow_read_log_includes_all_stages_and_does_not_repeat_each_frame(self):
+        from live_telemetry import LiveTelemetry
+        live = LiveTelemetry.__new__(LiveTelemetry)
+        live.clock = lambda: 10.
+        def read(_):
+            live._read_marks = (1.02, 1.04, 1.06, 1.07, 1.19)
+            return True
+        live._read_tick = read
+        with patch('live_telemetry.perf_counter', side_effect=[1., 1.2, 1., 1.2]), \
+                patch('live_telemetry.logger') as log:
+            self.assertTrue(live._tick(None))
+            self.assertTrue(live._tick(None))
+        log.warning.assert_called_once()
+        fmt, *values = log.warning.call_args.args
+        self.assertIn('ingest_ms=120.0 tail_ms=10.0', fmt % tuple(values))
+
     def test_wait_and_hold_are_separate_bounded_and_run_scoped(self):
         from live_telemetry import LiveTelemetry
         live = LiveTelemetry()
@@ -52,7 +68,7 @@ class PipelineDiagnosticsTests(unittest.TestCase):
                              'driving_observations.py', 'race_engineer.py'}.issubset(accessed))
             self.assertTrue({'lmu_python_reader.py', 'lmu_irsdk.py', 'lmu_sdk_layout.py',
                              'voice_notes.py', 'live_reporting.py'}.issubset(accessed))
-            self.assertTrue({'live_delay_probe.py', 'live_formation.py', 'radio_button_input.py', 'radio_buttons.py', 'asgi_watchdog.py',
+            self.assertTrue({'live_delay_probe.py', 'live_formation.py', 'radio_button_input.py', 'wheel_input.py', 'radio_buttons.py', 'asgi_watchdog.py',
                              'application_runtime.py', 'speech_shortcuts.py', 'speech_timing.py',
                              'speech_window_cache.py', 'local_speech.py', 'local_question_dialogue.py',
                              'radio_audio.py', 'spotter.py', 'number_splice.py', 'local_speech_worker.py',
@@ -193,6 +209,9 @@ class SessionTreeTests(unittest.TestCase):
             gc.set_threshold(700, 10, 10)
             with patch.object(game_sdk, '_tune_yaml', True), patch.object(game_sdk.gc, 'isenabled', return_value=True):
                 self.assertIs(auto['SessionInfo'], value)
+                for section in ('WeekendInfo', 'CarSetup'):
+                    self.assertIs(auto[section], value)
+                    self.assertEqual(seen.pop(), (section, (16384, 10, 10), True))
                 self.assertEqual(gc.get_threshold(), (700, 10, 10))
                 with self.assertRaises(ValueError):
                     auto['DriverInfo']

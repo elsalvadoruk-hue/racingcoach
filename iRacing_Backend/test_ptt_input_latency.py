@@ -17,6 +17,8 @@ class TimedNativeQueue(NativeQueue):
     """Explicit synthetic 2kHz source and 0.2ms/report processing cost."""
     def __init__(self):
         super().__init__()
+        # Match the descriptor used by the native device filter to CODE.
+        self.native.devices[1] = (None, CODE.split(':')[1], 1, None)
         self.now = 0.
         self.next_report = 0
         self.native.foreground_game = lambda: 'iracing'

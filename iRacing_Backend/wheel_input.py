@@ -41,6 +41,9 @@ class Batch:
     waits: tuple
     reset: bool = False
     sampled_at: float = field(default_factory=time.perf_counter)
+    messages: int = 0
+    reports: int = 0
+    backlogged: bool = False
 
     def oldest(self):
         start = self.sampled_at
@@ -48,6 +51,19 @@ class Batch:
             if stamp is not None:
                 start = min(start, stamp.decoded_at - stamp.os_ms / 1000)
         return start
+
+    def delay_ms(self, now):
+        """Estimate stages for the same oldest edge. -1 means no timestamp."""
+        oldest = min((s for s in self.waits if s is not None),
+                     key=lambda s: s.decoded_at - s.os_ms / 1000, default=None)
+        if oldest is None or self.sampled_at < oldest.decoded_at - oldest.os_ms / 1000:
+            return -1., -1., (now - self.sampled_at) * 1000
+        handoff = (now - oldest.decoded_at) * 1000
+        if oldest.read_at is None:
+            return -1., -1., handoff
+        decode = max(0., (oldest.decoded_at - oldest.read_at) * 1000)
+        # MSG.time has coarser resolution than perf_counter.
+        return max(0., oldest.os_ms - decode), decode, handoff
 
 
 class InputState:
@@ -100,7 +116,8 @@ class InputState:
             return None
         self.keys, self.game, self.policy = keys, game, policy
         return Batch(policy, game, before, keys, self.held | keys, tuple(edges),
-                     tuple(states), tuple(waits))
+                     tuple(states), tuple(waits), messages=getattr(native, 'slice_messages', 0),
+                     reports=getattr(native, 'slice_reports', 0), backlogged=getattr(native, 'backlogged', False))
 
 
 class InputThread:

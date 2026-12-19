@@ -621,7 +621,22 @@ class OverlayController:
                 if updated is not None:
                     updated.clear()
                 try:
-                    if summary:
+                    # Predict only the cost of the next read from the previous
+                    # frame. sync still checks the fresh view, target, visibility
+                    # and preview under its lock before any display command.
+                    if (summary and self.auto_show is True and not self.preview
+                            and not self.suspended and driving(self.latest)):
+                        try:
+                            view = provider()
+                        except Exception:
+                            # A chart failure must not strand the previous HUD
+                            # on screen after the driver leaves the car.
+                            fallback = summary()
+                            if not driving(fallback):
+                                self.sync(fallback, report=False)
+                            raise
+                        self.sync(view, report=False)
+                    elif summary:
                         self.sync(summary(), full_view=provider, report=False)
                     else:
                         self.sync(provider())

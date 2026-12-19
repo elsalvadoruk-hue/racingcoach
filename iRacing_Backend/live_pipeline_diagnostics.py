@@ -33,7 +33,7 @@ def source_fingerprint():
                      'race_wheelspin.py','race_braking.py','temerario_controls.py',
                      'race_radio.py','radio_policy.py','voice_coach.py','voice_notes.py','live_reporting.py',
                      'analysis_support.py','backend_api.py','pit_voice_commands.py','race_plan.py',
-                     'live_formation.py','radio_button_input.py','radio_buttons.py','speech_shortcuts.py','speech_timing.py','speech_window_cache.py',
+                     'live_formation.py','radio_button_input.py','wheel_input.py','radio_buttons.py','speech_shortcuts.py','speech_timing.py','speech_window_cache.py',
                      'application_runtime.py','asgi_watchdog.py','local_speech.py','local_question_dialogue.py',
                      'radio_audio.py','spotter.py','number_splice.py','local_speech_worker.py',
                      'speech_input.py','speech_capture_diagnostics.py'):

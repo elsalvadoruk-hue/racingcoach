@@ -875,6 +875,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
 
     def _tick(self, sdk):
         started = perf_counter()
+        self._read_marks = None
         cpu = cpu_sample(started)
         wall = self.clock()
         try:
@@ -903,6 +904,14 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                                         lock_wait=acquired - acquiring, gc_window=getattr(self, '_gc_window', None),
                                         cpu=cpu, probe=getattr(self, '_delay_probe', None),
                                         read_stages=read_stages)
+            if result and self._read_marks is not None:
+                ended = perf_counter()
+                if ended - started >= .100 and ended >= getattr(self, '_next_slow_read_log', 0.):
+                    self._next_slow_read_log = ended + 5.
+                    marks = (started, *self._read_marks, ended)
+                    logger.warning('Slow live read total_ms=%.1f channels_ms=%.1f session_ms=%.1f '
+                                   'setup_ms=%.1f race_ms=%.1f ingest_ms=%.1f tail_ms=%.1f',
+                                   (ended-started)*1000, *((b-a)*1000 for a,b in zip(marks, marks[1:])))
             return result
         except Exception:
             # Logic/read errors are not evidence that the driver left a game.
@@ -1024,6 +1033,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             else:
                 self._note_link('DRIVING' if sdk_boolean(sample.get('on_track')) is True
                                 and sdk_boolean(sample.get('is_replay')) is False else 'UNKNOWN', sdk)
+                channels_at = perf_counter()
                 weekend, drivers = sdk['WeekendInfo'] or {}, sdk['DriverInfo'] or {}
                 identity = session_identity(weekend, drivers)
                 identity['game'] = self.game
@@ -1031,6 +1041,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if self.game == 'iracing':
                     player_idx = sdk['PlayerCarIdx'] if 'PlayerCarIdx' in names else drivers.get('DriverCarIdx')
                     sample.update(read_pacing(sdk, names, player_idx))
+                session_at = perf_counter()
                 setup_key=(self.game,identity.get('car_path'),identity.get('subsession_id'),sample.get('session_num'))
                 if setup_key!=getattr(self,'_setup_cache_key',None) or self.clock()-getattr(self,'_setup_read_at',-1e9)>=1:
                     from race_ibt_costs import profile_key
@@ -1050,6 +1061,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 # CarSetup is a garage snapshot, not proof of post-stop installation.
                 # No current adapter confirms installed wing/cold pressures.
                 sample['setup_values_verified']=False
+                setup_at = perf_counter()
                 sample['side_closing_mps'] = self._side_closing(sdk, names, sample, weekend, drivers)
                 sample['side_relative_mps'] = (number(sdk['SideRelativeMps']) if 'SideRelativeMps' in names
                                                else self.alongside.relative if self.game == 'iracing' else None)
@@ -1058,7 +1070,9 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if self.clock() - self._race_read_at >= 1 or race_key != self._race_session:
                     race = read_race(sdk, names, sample.get('session_num'))
                     self._race_read_at, self._race_session = self.clock(), race_key
+                race_at = perf_counter()
                 self.ingest(identity, sample, race)
+                self._read_marks = (channels_at, session_at, setup_at, race_at, perf_counter())
                 if self.traffic_log.folder is not None:
                     try:
                         when = sample.get('session_time')

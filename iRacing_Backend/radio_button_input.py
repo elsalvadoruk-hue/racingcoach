@@ -43,28 +43,37 @@ class WindowsButtons:
         user = c.WinDLL('user32', use_last_error=True)
         kernel = c.WinDLL('kernel32', use_last_error=True)
         hid = c.WinDLL('hid', use_last_error=True)
+        # At 1 kHz a single GIL reacquisition behind a CPU-bound thread can
+        # cost several reports. Only retain it for short, non-waiting reads
+        # and in-memory HID decoding. Never hold it over message dispatch,
+        # device discovery, window/process operations or the idle wait.
+        # Win64 has one calling convention. Win32 still needs stdcall.
+        quick_user, quick_kernel, quick_hid = user, kernel, hid
+        if c.sizeof(c.c_void_p) == 8:
+            quick_user, quick_kernel, quick_hid = (
+                c.PyDLL(lib, use_last_error=True) for lib in ('user32', 'kernel32', 'hid'))
         pointer = c.POINTER
         self.wait_messages = function(user, 'MsgWaitForMultipleObjectsEx', w.DWORD,
                                       w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.DWORD)
         create_event = function(kernel, 'CreateEventW', w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR)
         self.signal = function(kernel, 'SetEvent', w.BOOL, w.HANDLE)
-        self.tick_count = function(kernel, 'GetTickCount', w.DWORD)
+        self.tick_count = function(quick_kernel, 'GetTickCount', w.DWORD)
         self.info = function(user, 'GetRawInputDeviceInfoW', w.UINT, w.HANDLE, w.UINT, w.LPVOID, pointer(w.UINT))
-        self.raw = function(user, 'GetRawInputData', w.UINT, w.HANDLE, w.UINT, w.LPVOID, pointer(w.UINT), w.UINT)
+        self.raw = function(quick_user, 'GetRawInputData', w.UINT, w.HANDLE, w.UINT, w.LPVOID, pointer(w.UINT), w.UINT)
         self.register = function(user, 'RegisterRawInputDevices', w.BOOL, pointer(Registration), w.UINT, w.UINT)
         self.peek = function(user, 'PeekMessageW', w.BOOL, pointer(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)
         self.dispatch = function(user, 'DispatchMessageW', c.c_ssize_t, pointer(w.MSG))
         self.destroy = function(user, 'DestroyWindow', w.BOOL, w.HWND)
-        self.keys = function(user, 'GetAsyncKeyState', w.SHORT, c.c_int)
+        self.keys = function(quick_user, 'GetAsyncKeyState', w.SHORT, c.c_int)
         self.foreground = function(user, 'GetForegroundWindow', w.HWND)
         self.window_pid = function(user, 'GetWindowThreadProcessId', w.DWORD, w.HWND, pointer(w.DWORD))
         self.open_process = function(kernel, 'OpenProcess', w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         self.process_name = function(kernel, 'QueryFullProcessImageNameW', w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR, pointer(w.DWORD))
         self.close_handle = function(kernel, 'CloseHandle', w.BOOL, w.HANDLE)
         self.get_caps = function(hid, 'HidP_GetCaps', w.LONG, w.LPVOID, w.LPVOID)
-        self.get_usages = function(hid, 'HidP_GetUsages', w.LONG, c.c_int, w.USHORT, w.USHORT,
+        self.get_usages = function(quick_hid, 'HidP_GetUsages', w.LONG, c.c_int, w.USHORT, w.USHORT,
                                    pointer(w.USHORT), pointer(w.ULONG), w.LPVOID, w.LPVOID, w.ULONG)
-        self.get_hat = function(hid, 'HidP_GetUsageValue', w.LONG, c.c_int, w.USHORT, w.USHORT, w.USHORT,
+        self.get_hat = function(quick_hid, 'HidP_GetUsageValue', w.LONG, c.c_int, w.USHORT, w.USHORT, w.USHORT,
                                 pointer(w.ULONG), w.LPVOID, w.LPVOID, w.ULONG)
         self.get_value_caps = function(hid, 'HidP_GetSpecificValueCaps', w.LONG, c.c_int, w.USHORT, w.USHORT,
                                        w.USHORT, w.LPVOID, pointer(w.USHORT), w.LPVOID)
@@ -198,6 +207,13 @@ class WindowsButtons:
         if (header.kind != 2 or not stride or not count or header.size > used
                 or stride * count > header.size - header_size - 8):
             return None
+        # Unknown devices still reach report() for descriptor discovery.
+        # InputState includes previously held controls until their release.
+        watched = getattr(self, 'watched', None)
+        if watched is not None:
+            entry = self.devices.get(header.device)
+            if entry and entry[1] not in watched:
+                return None
         payload = c.string_at(c.addressof(data) + header_size + 8, stride * count)
         return header.device, payload, stride, 0
 
@@ -267,6 +283,7 @@ class WindowsButtons:
                     self.dispatch(c.byref(message))
                 continue
             self.dispatch(c.byref(message))
+        self.slice_messages, self.slice_reports = messages, reports
         return changes
 
     def shortcuts_down(self, bindings):

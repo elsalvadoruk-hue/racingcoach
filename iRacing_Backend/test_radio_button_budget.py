@@ -94,6 +94,16 @@ class NativeQueue:
 
 
 class NativeBudgetTests(unittest.TestCase):
+    def test_unwatched_device_skips_payload_copy_but_still_dispatches(self):
+        queue = NativeQueue([bytes([1, 0]), bytes([1])])
+        queue.native.watched = frozenset()
+        with patch('radio_button_input.c.string_at', side_effect=AssertionError('unneeded copy')):
+            self.assertEqual(queue.native.changes(), [])
+        self.assertEqual(queue.dispatched, 2)
+        queue.native.watched = None
+        queue.messages.append(bytes([1, 0]))
+        self.assertEqual(len(queue.native.changes()), 2)
+
     def test_a_continual_native_queue_yields_to_an_asgi_get(self):
         async def scenario(game):
             queue = NativeQueue(continuous=True)

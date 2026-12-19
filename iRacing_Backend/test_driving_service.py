@@ -17,6 +17,46 @@ from live_telemetry import LiveTelemetry
 
 
 class DrivingServiceTests(unittest.TestCase):
+    def test_worker_receives_only_bracketed_tail_with_identical_observations(self):
+        from driving_observations import observation
+        service = DrivingLearningService()
+        self.addCleanup(service.close)
+        jobs = []
+        def capture(job):
+            identity, run, lap, length, setup, tail, finished = job
+            whole = tuple(service.frames)
+            jobs.append(len(tail))
+            self.assertLess(len(tail), len(whole))
+            for window in finished:
+                def measure(data):
+                    row, reason = observation(data, window, identity, run, lap, length, setup=setup)
+                    if row:
+                        row.pop('created')
+                    return row, reason
+                self.assertEqual(measure(tail), measure(whole))
+        service._submit = capture
+        raw = frames()
+        raw.extend(dict(raw[-1], distance_pct=i*.0005, session_time=1+i/60) for i in range(1001,1401))
+        for frame in raw:
+            service.ingest(IDENTITY, dict(frame, lap_number=1), 'run', CORNERS, 1000, 100.)
+        self.assertGreaterEqual(len(jobs), 2)
+
+    def test_fitting_snapshot_only_copies_ordinals_and_protects_history_on_publish(self):
+        service = DrivingLearningService()
+        self.addCleanup(service.close)
+        rows = passes()
+        original = service.history.update(rows)
+        snapshot = service.history.rows(scope=original[0]['scope'], _for_fit=True)
+        self.assertIs(snapshot[0]['metrics'], service.history._rows[0]['metrics'])
+        self.assertIsNot(snapshot[0], service.history._rows[0])
+        snapshot[0]['ordinal'] = 1000
+        from driving_learning import _fit_snapshot
+        model = _fit_snapshot(snapshot)
+        self.assertEqual(model, learn(original))
+        model['technique'][0]['members'].append('changed')
+        model['technique'][0]['support'][0]['controls'].clear()
+        self.assertEqual(original, service.history.rows())
+
     def test_reset_while_pass_is_queued_saves_it_without_reassessing_old_laps(self):
         service = DrivingLearningService()
         self.addCleanup(service.close)
@@ -314,7 +354,7 @@ class DrivingServiceTests(unittest.TestCase):
                 service.history,'rows',wraps=service.history.rows) as read:
             service._submit((IDENTITY,'run',1,1000,None,(),[{}]))
             service.queue.join()
-            read.assert_called_once_with(scope=key)
+            read.assert_called_once_with(scope=key, _for_fit=True)
         self.assertEqual(service.results[key]['observations'],1)
         self.assertEqual(service.results[key]['last_rejections'],{'INCOMPLETE_WINDOW':1})
         self.assertEqual(window.events[-1][-1],'driving_learning')

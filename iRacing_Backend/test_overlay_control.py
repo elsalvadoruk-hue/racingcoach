@@ -559,6 +559,45 @@ class VisibilityTests(unittest.TestCase):
         self.assertEqual([flag for _, flag in waits], [True, False, False])
         self.assertTrue(all(0 < delay <= .07 for delay, _ in waits))
 
+    def test_exit_still_hides_when_detail_read_fails(self):
+        controller = OverlayController()
+        controller.latest = active()
+        controller.auto_show = True
+        controller.settings_target = controller._target({})
+        controller.process = Mock()
+        controller.process.poll.return_value = None
+        controller.current = {'visible': True}
+        controller.command = Mock()
+        summary = Mock(return_value=active(on_track=False))
+        provider = Mock(side_effect=ValueError('synthetic graph error'))
+        with patch.object(controller.monitor_stop, 'wait', side_effect=lambda _: controller.monitor_stop.set()), \
+                self.assertLogs('iRacingOverlay', level='ERROR') as errors:
+            controller.start_monitor(provider, summary)
+            controller.monitor.join(timeout=1)
+        self.assertFalse(controller.monitor.is_alive())
+        self.assertIn('synthetic graph error', errors.output[0])
+        controller.command.assert_called_once_with('display', {'mode': 'live', 'visible': False}, report=False)
+
+    def test_visible_monitor_reads_once_and_immediately_hides_on_exit(self):
+        controller = OverlayController()
+        controller.auto_show = True
+        controller._start_child = Mock()
+        controller.command = Mock()
+        summary = Mock(side_effect=[active(), active(on_track=False)])
+        provider = Mock(side_effect=[active(), active(on_track=False)])
+        frames = []
+        def wait(timeout):
+            frames.append(controller.latest)
+            if len(frames) == 3:
+                controller.monitor_stop.set()
+        with patch.object(controller.monitor_stop, 'wait', side_effect=wait):
+            controller.start_monitor(provider, summary)
+            controller.monitor.join(timeout=1)
+        self.assertFalse(controller.monitor.is_alive())
+        self.assertEqual([driving(item) for item in frames], [True, False, False])
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(summary.call_count, 2)
+
     def test_monitor_requests_full_view_only_when_visible_and_resyncs_on_pit_entry(self):
         controller = OverlayController()
         controller._start_child = Mock()

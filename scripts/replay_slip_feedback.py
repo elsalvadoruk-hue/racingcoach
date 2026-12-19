@@ -19,7 +19,10 @@ from slip_delivery import SlipDeliveryReplay
 from slip_events import build_feedback
 from slip_feedback import FLAGS
 from slip_history import MAX_BYTES, clean_pass, finite
-from replay_slip_pipeline import demo_rows, replay
+if __package__:
+    from .replay_slip_pipeline import demo_rows, replay
+else:
+    from replay_slip_pipeline import demo_rows, replay
 
 MAX_STEPS = 120
 

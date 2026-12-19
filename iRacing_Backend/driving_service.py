@@ -1,6 +1,9 @@
 """Bounded background learning; SDK ingestion never reads/writes a profile or fits models."""
 from __future__ import annotations
+from bisect import bisect_right
 from collections import deque
+from itertools import islice
+from operator import itemgetter
 from copy import deepcopy
 import logging
 import queue
@@ -174,8 +177,8 @@ class DrivingLearningService:
             else:
                 reasons[reason] = reasons.get(reason,0)+1
         key = scope(identity,'LIVE')
-        rows = self.history.update(added, scope=key) if added else self.history.rows(scope=key)
-        # Both history methods return independent, validated rows for this scope.
+        rows = (self.history.update(added, scope=key, _for_fit=True) if added
+                else self.history.rows(scope=key, _for_fit=True))
         result = _fit_snapshot(rows)
         result['last_rejections'] = reasons
         # Single immutable snapshot publication; readers do not take a worker lock.
@@ -318,8 +321,14 @@ class DrivingLearningService:
             return
         finished = [d for d in self.definitions if previous['distance_pct'] < d['end_pct'] <= pct]
         if finished:
+            # The lap deque resets on distance regression. Keep the left
+            # interpolation bracket for every window, including chains, and
+            # preserve observation's minimum length check for short windows.
+            start = min(d['start_pct'] for d in finished)
+            left = bisect_right(self.frames, start, key=itemgetter('distance_pct')) - 1
+            left = max(0, min(left, len(self.frames) - 5))
             self._submit((dict(identity),run,frame['lap_number'],length,frame.get('setup_fingerprint'),
-                          tuple(self.frames),finished))
+                          tuple(islice(self.frames, left, None)),finished))
 
     def _probe(self, model):
         if self.current is None:
