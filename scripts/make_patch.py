@@ -108,6 +108,20 @@ def identity(path: Path) -> tuple:
     return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
 
 
+def publication_identity(value) -> tuple:
+    """Identity fields that survive replacing a published path on Windows.
+
+    Windows exposes creation time as ``st_ctime_ns``.  When a staged file or
+    directory is moved over an existing destination, that value can remain
+    tied to the destination name even though the inode, size, and contents are
+    those of the staged object.  Keep ctime in source snapshots, where it helps
+    detect changes, but exclude it from publication ownership checks.
+    """
+    if hasattr(value, 'st_dev'):
+        return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+    return value[:4]
+
+
 def source_state(folder: Path) -> dict:
     """Bind path identity and content, including large files omitted from the ZIP."""
     from make_share_copy import tree_files
@@ -152,11 +166,11 @@ def _publication_state(path: Path, recovery: bool = False):
     """A pre-held namespace/identity description, also usable after stat failure."""
     def info(p):
         if not recovery:
-            return identity(p)
+            return publication_identity(identity(p))
         value = os.lstat(p)
         if stat.S_ISLNK(value.st_mode) or getattr(value, 'st_reparse_tag', 0):
             raise ValueError('Publication recovery refuses a path alias.')
-        return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        return publication_identity(value)
     value = os.lstat(path)
     if stat.S_ISLNK(value.st_mode) or getattr(value, 'st_reparse_tag', 0):
         raise ValueError('Publication refuses a path alias.')

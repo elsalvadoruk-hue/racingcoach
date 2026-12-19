@@ -576,7 +576,7 @@ def promote_staged_build(root: Path, candidate: dict, reviewed: dict, active_pin
                     if any(actual[key] != origin['source_pin'][key] for key in ('sha256', 'bytes', 'mtime_ns')):
                         raise ValueError('Promoted retained provenance changed.')
         staged = Path(candidate['output'])
-        expected = {str(Path(name)): tuple(value[key] for key in ('device', 'inode', 'bytes', 'mtime_ns', 'ctime_ns'))
+        expected = {str(Path(name)): tuple(value[key] for key in ('device', 'inode', 'bytes', 'mtime_ns'))
                     for name, value in reviewed['outputs'].items()}
         debt = make_patch.publish_outputs([(staged, root / 'build')], verify=precommit, post_verify=postcommit,
                                           expected_states={staged: expected})
