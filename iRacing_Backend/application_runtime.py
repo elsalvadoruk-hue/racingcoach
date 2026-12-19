@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import inspect
 import os
+import signal
 import threading
 from threading import Lock
 from fastapi import FastAPI
@@ -16,6 +17,23 @@ from lmu_telemetry import LmuTelemetryFormatError,LmuTelemetryUnavailable
 from overlay_control import routes as overlay_routes
 
 DEFAULT_CORS_ORIGINS = ",".join(f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (24157, 3001, 3000))
+
+
+def run_server(server, sockets):
+    """Keep Windows console shutdown in Python through Uvicorn's signal replay."""
+    if os.name != 'nt':
+        return server.run(sockets=sockets)
+
+    # Uvicorn restores the previous handlers and re-raises console signals
+    # after lifespan cleanup. The CRT default for SIGBREAK aborts the process.
+    previous = signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    try:
+        server.run(sockets=sockets)
+    except KeyboardInterrupt:
+        if not server.should_exit:
+            raise
+    finally:
+        signal.signal(signal.SIGBREAK, previous)
 
 
 def new_analysis_state():

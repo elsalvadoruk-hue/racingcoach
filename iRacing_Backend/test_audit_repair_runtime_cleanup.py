@@ -151,7 +151,8 @@ class RuntimeCleanupTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import ExitStack
         api=fixtures.api
         for failure in (None,'health.init','uploader.init','health.start','uploader.start','health.stop',
-                        'uploader.stop','history.shutdown','refresh.shutdown','personal.shutdown','result.shutdown'):
+                        'uploader.stop','history.shutdown','refresh.shutdown','personal.shutdown','result.shutdown',
+                        'collector.cancel'):
             with self.subTest(failure=failure):
                 calls=[]
                 def action(name):
@@ -183,6 +184,7 @@ class RuntimeCleanupTests(unittest.IsolatedAsyncioTestCase):
                         'tire_overlay_controller':NS(start=action('tire.start'),close=action('tire.close')),
                         'voice_coach':NS(audio_preparation=preparation),'session_log_extras':lambda **kw:(),
                         '_DATABASE_GIVEN':True,'warm_background':lambda cancel=None:None,
+                        'garage61_collector':NS(cancel=action('collector.cancel')),
                         '_driver_history_library':NS(shutdown=action('history.shutdown')),
                         '_driver_history_refresh':NS(shutdown=action('refresh.shutdown')),
                         '_personal_best_library':NS(shutdown=action('personal.shutdown')),
@@ -205,6 +207,7 @@ class RuntimeCleanupTests(unittest.IsolatedAsyncioTestCase):
                                  'scanner.close','history.shutdown','refresh.shutdown','personal.shutdown','result.shutdown','health.stop'):
                     self.assertIn(expected,calls)
                 self.assertIsNone(overlay.slip_reference_observer)
+                self.assertEqual(calls.count('collector.cancel'), 1)
                 self.assertLess(calls.index('scanner.close'),calls.index('store.close'))
 
 

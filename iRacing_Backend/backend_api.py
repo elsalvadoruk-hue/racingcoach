@@ -6,7 +6,7 @@ Runtime service bindings keep existing integrations and patched stores consisten
 from __future__ import annotations
 from application_runtime import (DEFAULT_CORS_ORIGINS, telemetry_file_busy_response,
     new_analysis_state, analysis_state_summary, managed_lifespan, create_application,
-    OwnedCleanup, stop_owned_thread_service, shutdown_background)
+    OwnedCleanup, stop_owned_thread_service, shutdown_background, run_server)
 from analysis_routes import AnalysisRoutesServices, register_routes as register_analysis_routes
 from reference_routes import ReferenceRoutesServices, register_routes as register_reference_routes
 from settings_routes import SettingsRoutesServices, register_routes as register_settings_routes
@@ -4021,6 +4021,8 @@ async def app_lifespan(_app):
         cleanup.add('personal_best_library', lambda: shutdown_background(_personal_best_library))
         cleanup.add('history_refresh', lambda: shutdown_background(_driver_history_refresh))
         cleanup.add('history_library', lambda: shutdown_background(_driver_history_library))
+        # The collector runs in its own process group and can outlive Ctrl+C.
+        cleanup.add('garage61_collector', garage61_collector.cancel)
         await asyncio.to_thread(_CORNER_DEFINITION_STORE.prepare_live)
         # Retain partial constructions on app.state before invoking constructors.
         # Constructors are inert today; this also owns any future partial start.
@@ -4739,5 +4741,5 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "24158"))
     host = os.getenv("IRACING_API_HOST", "").strip()
     UVICORN_SERVER = uvicorn.Server(uvicorn.Config(app, host=host or "127.0.0.1", port=port, timeout_graceful_shutdown=3))
-    UVICORN_SERVER.run(sockets=None if host else loopback_sockets(port))
+    run_server(UVICORN_SERVER, sockets=None if host else loopback_sockets(port))
     raise SystemExit(app_update.RESTART_EXIT if restart_requested.is_set() else 0)

@@ -111,6 +111,25 @@ class LauncherTests(unittest.TestCase):
             env = spawn.call_args.kwargs["env"]
             self.assertEqual((env["PORT"], env["BROWSER"]), ("24157", "none"))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows console signals')
+    def test_interrupt_waits_for_owned_backend_before_forced_cleanup(self):
+        for outcome in (0, subprocess.TimeoutExpired('backend', 5), KeyboardInterrupt()):
+            with self.subTest(outcome=outcome):
+                process = Mock()
+                process.poll.return_value = None
+                process.wait.side_effect = [outcome]
+                with patch.object(launch_app, 'port_busy', return_value=False), \
+                     patch.object(launch_app, 'apply_update'), \
+                     patch.object(launch_app, 'commands', return_value={'backend': ['python', 'api.py']}), \
+                     patch.object(launch_app.subprocess, 'Popen', return_value=process), \
+                     patch.object(launch_app, 'api_ready', return_value=True), \
+                     patch.object(launch_app, 'ui_ready', return_value=True), \
+                     patch.object(launch_app.time, 'sleep', side_effect=KeyboardInterrupt), \
+                     patch.object(launch_app, 'stop_process') as stop:
+                    stop.side_effect = lambda child: child.wait.assert_called_once_with(timeout=5)
+                    self.assertEqual(launch_app.run(1, False), 0)
+                    stop.assert_called_once_with(process)
+
     def test_startup_failure_closes_started_processes_before_reporting_error(self):
         process = Mock()
         process.poll.return_value = 1

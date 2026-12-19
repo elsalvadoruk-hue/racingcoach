@@ -768,6 +768,13 @@ def run(startup_timeout: float, open_browser: bool) -> int:
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n이번에 시작한 서버를 종료합니다.", flush=True)
+        # The Windows console also signals our backend. Let it close its
+        # overlays and stores before stop_process falls back to taskkill.
+        if os.name == "nt" and "backend" in processes:
+            try:
+                processes["backend"].wait(timeout=5)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                pass
         return 0
     finally:
         for process in processes.values():
