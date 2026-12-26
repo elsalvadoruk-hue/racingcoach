@@ -121,6 +121,9 @@ class WorkspaceRouteTests(BackToBackLaps, unittest.TestCase):
         options = result['initialComparison']['practiceSummary']['options']
         self.assertEqual(self.state['analysis_result']['practice_focuses']['WORKSPACE'], [option['focus'] for option in options])
         self.assertNotIn('analysisResult', result['initialComparison'])
+        self.assertIn('history', result['practice'])
+        self.assertEqual(result['practice'], result['analysisResult']['practice'])
+        self.assertEqual(result['practice'], api.json_safe(self.state['analysis_result']['practice']))
 
     def test_a_named_job_reports_every_analysis_stage_and_ends_complete(self):
         import analysis_progress
@@ -225,6 +228,75 @@ class WorkspaceRouteTests(BackToBackLaps, unittest.TestCase):
             self.assertTrue(measured)
             self.assertTrue(all(type(value) in (int, float) and np.isfinite(value) and value == 0 for value in measured))
 
+    def test_rejected_comparison_must_not_switch_the_active_voice_or_practice_file(self):
+        self.assertEqual(self.post('session').status_code, 200)
+        previous = self.state.copy()
+        with patch('workspace_routes.workspace_comparison', side_effect=ValueError('비교할 랩이 없습니다.')):
+            rejected = self.post('session', {'filename': 'candidate.ibt'})
+        self.assertEqual(rejected.status_code, 422)
+        self.assertIs(self.state['analysis_result'], previous['analysis_result'])
+        self.assertEqual(self.state['file_signature'], previous['file_signature'])
+        self.assertEqual(self.state['last_analysis_time'], previous['last_analysis_time'])
+
+    def test_source_replaced_during_comparison_never_becomes_the_active_file(self):
+        import workspace_routes
+        original = workspace_routes.workspace_comparison
+        self.assertEqual(self.post('session').status_code, 200)
+        previous = self.state['analysis_result']
+
+        def replaced(*args, **kwargs):
+            view = original(*args, **kwargs)
+            self.sources['candidate.ibt'].path.write_bytes(b'replaced during comparison')
+            return view
+
+        with patch.object(workspace_routes, 'workspace_comparison', replaced), \
+                patch.object(self.store, 'record', wraps=self.store.record) as record:
+            response = self.post('session', {'filename': 'candidate.ibt'})
+        record.assert_not_called()
+        api.refresh_live_practice.assert_called_once()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['code'], 'TELEMETRY_FILE_CHANGED')
+        self.assertIs(self.state['analysis_result'], previous)
+
+    def test_workspace_rejected_before_serialization_cannot_grade_a_task(self):
+        original = api.json_safe
+
+        def reject(value, *args, **kwargs):
+            if isinstance(value, dict) and 'analysisResult' in value:
+                raise ValueError('serialization failed')
+            return original(value, *args, **kwargs)
+
+        with patch.object(api, 'json_safe', reject), patch.object(self.store, 'record', wraps=self.store.record) as record:
+            response = self.post('session')
+        self.assertEqual(response.status_code, 422)
+        self.assertIsNone(self.state['analysis_result'])
+        record.assert_not_called()
+        api.refresh_live_practice.assert_not_called()
+
+    def test_workspace_normalization_and_file_laps_stay_off_the_event_loop(self):
+        import asyncio
+        import threading
+
+        async def exercise():
+            main_thread = threading.get_ident()
+            observed = []
+            safe, file_laps = api.json_safe, api.file_laps_payload
+
+            def observe(label, function):
+                def wrapped(*args, **kwargs):
+                    observed.append((label, threading.get_ident() == main_thread))
+                    return function(*args, **kwargs)
+                return wrapped
+            with patch.object(api, 'json_safe', observe('safe', safe)), \
+                    patch.object(api, 'file_laps_payload', observe('laps', file_laps)):
+                for route in ('file-laps', 'session'):
+                    view = await api.workspace_request(route=route, body={'filename': 'baseline.ibt'})
+                    self.assertIn('laps', view)
+            self.assertEqual({entry[0] for entry in observed}, {'safe', 'laps'})
+            self.assertFalse([label for label, blocked in observed if blocked])
+
+        asyncio.run(exercise())
+
     def test_previewing_another_file_keeps_current_analysis_and_practice_untouched(self):
         self.assertEqual(self.post('session').status_code, 200)
         original = self.state['analysis_result']
@@ -294,6 +366,48 @@ class WorkspaceRouteTests(BackToBackLaps, unittest.TestCase):
             response = self.post('references')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['files'][0]['name'], 'actual.csv')
+
+    def test_error_in_the_file_list_survives_a_failed_metadata_recheck(self):
+        from workspace_routes import _file_rows
+
+        existing = Path(self.work.name) / 'unreadable.ibt'
+        existing.write_bytes(b'bad')
+        info = dict(status='ERROR', analyzable=False, reason='unreadable file')
+        services = SimpleNamespace(quick_file_visibility=lambda path: info)
+        for error in (PermissionError, OSError):
+            with patch.object(type(existing), 'stat', side_effect=error('busy')):
+                rows = _file_rows(services, [existing])
+            self.assertEqual([r['name'] for r in rows], ['unreadable.ibt'])
+            self.assertEqual(rows[0]['status'], 'ERROR')
+            self.assertFalse(rows[0]['selectable'])
+            self.assertEqual(rows[0]['reason'], 'unreadable file')
+        self.assertEqual(_file_rows(services, [existing.with_name('gone.ibt')]), [])
+
+    def test_workspace_catalog_batches_headers_and_skips_only_missing_recordings(self):
+        import asyncio
+        import threading
+        original = asyncio.to_thread
+        calls = []
+
+        async def submit(fn, *args, **kwargs):
+            calls.append(threading.get_ident())
+            return await original(fn, *args, **kwargs)
+
+        def header(path):
+            self.assertNotIn(threading.get_ident(), calls)
+            return dict(status='ERROR' if path.name in ('invalid.ibt', 'lost.ibt') else 'PENDING')
+
+        paths = [Path(self.work.name) / (str(i) + '.ibt') for i in range(34)]
+        paths.extend(Path(self.work.name) / name for name in ('invalid.ibt', 'lost.ibt'))
+        for path in paths[:-1]:
+            path.write_bytes(b'sample')
+        with patch.object(asyncio, 'to_thread', submit), patch.object(api, 'list_ibt_files', return_value=paths), \
+                patch.object(api, 'quick_file_visibility', side_effect=header):
+            result = self.post('files')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual([r['name'] for r in result.json()['files']], [p.name for p in paths[:-1]])
+        self.assertEqual(result.json()['files'][-1]['status'], 'ERROR')
+        self.assertLessEqual(len(calls), 5)  # list, three batches, serialization
 
     def test_fast_catalogs_expose_selection_from_cached_counts_without_sample_reads(self):
         paths = [source.path for source in self.sources.values()]

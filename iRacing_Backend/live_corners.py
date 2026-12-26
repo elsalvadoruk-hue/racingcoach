@@ -35,7 +35,7 @@ def compare(current, best, track_length_m):
     if track_length_m:
         for key, source in (('brake_delta_m', 'brake_pct'), ('throttle_delta_m', 'throttle_pct')):
             if current.get(source) is not None and best.get(source) is not None:
-                item[key] = round((current[source] - best[source]) * track_length_m, 1)
+                item[key] = round(((current[source] - best[source] + .5) % 1 - .5) * track_length_m, 1)
     # Order follows the corner: the earliest measured difference is the one to try first.
     notes = []
     if item['brake_delta_m'] is not None and item['brake_delta_m'] <= -DISTANCE_NOTE_M:
@@ -69,6 +69,7 @@ CALL_ACCELERATING = .9
 class LiveCornerCoach:
     def __init__(self, lookup=None):
         self.lookup = lookup  # identity -> saved corner definitions, or None
+        self.checked_version = 0
         self.best = {}        # (car, track, layout) -> {corner id: reference pass}
         self.key = None
         self.geometry = {}    # same ids may refer to different physical segments after file analysis
@@ -129,8 +130,15 @@ class LiveCornerCoach:
         return (sample['run_id'],self.key,self.geometry.get(self.key),stint,*conditions[2:],mechanical)
 
     @staticmethod
-    def _comparison_sample_known(sample):
-        return (finite(sample.get('incidents')) is not None and sample['incidents']>=0 and sample.get('track_surface')==3
+    def _lmu_evidence(sample):
+        from lmu_frame import comparison_evidence
+        return comparison_evidence(sample)
+
+    def _comparison_sample_known(self, sample):
+        known = finite(sample.get('incidents')) is not None and sample['incidents'] >= 0
+        if self.key[0] == 'lmu' and sample.get('incidents') is None:
+            known = self._lmu_evidence(sample)
+        return (known and sample.get('track_surface')==3
                 and sample.get('session_state')==4 and sample.get('car_left_right')==1
                 and finite(sample.get('session_flags')) is not None and not int(sample['session_flags']) & 0xC119
                 and finite(sample.get('brake')) is not None and finite(sample.get('throttle')) is not None
@@ -231,8 +239,10 @@ class LiveCornerCoach:
             self.key, self.definitions, self.checked_at = key, [], -math.inf
             self.reset()
         # File analysis may save definitions, and the driver may confirm turn numbers, while the car is on track.
-        if self.lookup and now - self.checked_at >= (5 if not self.definitions else 30):
-            self.checked_at = now
+        version = getattr(self.lookup, 'version', int)()  # changes when the driver settles turn numbers
+        if self.lookup and (version != self.checked_version
+                            or now - self.checked_at >= (5 if not self.definitions else 30)):
+            self.checked_at, self.checked_version = now, version
             found = self.lookup(identity) or self.definitions
             definitions = sorted((dict(d) for d in found if all(finite(d.get(k)) is not None for k in ('entry_pct', 'apex_pct', 'exit_pct'))
                                   and d['entry_pct'] < d['apex_pct'] < d['exit_pct']), key=lambda d: d['entry_pct'])
@@ -484,7 +494,11 @@ class LiveCornerCoach:
                 'corner_count': len(definitions), 'reference_corners': len(best),
                 'reference_basis': '같은 실행·레이아웃·타이어 스틴트·컴파운드·노면에서 연료·온도·진입 속도가 비교 가능한 통과',
                 'comparison_skipped_reason': ('이번 랩은 트랙 위 저속 정차가 관측돼 코너 비교와 개선 안내에서 제외합니다. 다음 랩부터 다시 비교합니다.'
-                                              if self.paused_lap is not None else None),
+                                              if self.paused_lap is not None else
+                                              'LMU 랩 유효성 또는 충돌 정보를 확인할 수 없어 비교를 보류합니다.'
+                                              if self.key and self.key[0] == 'lmu' and self.previous
+                                              and self.previous.get('incidents') is None and not self._lmu_evidence(self.previous)
+                                              else None),
                 'last_lap': self.review, 'last_corner': self.last_pass,
                 'focus': {k: v for k, v in self.focus.items() if k != 'announced'} if self.focus else None}
 

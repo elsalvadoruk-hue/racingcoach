@@ -107,3 +107,25 @@ test('corner-number list displays a note icon only on the matching corner', () =
   expect(within(list).getAllByRole('img', { name: '내 메모 있음' })).toHaveLength(1);
   expect(within(list).getByRole('img', { name: '내 메모 있음' }).closest('button')).toHaveTextContent('C1');
 });
+
+test('a shifted apex edits and deletes the nearest note within entry and exit at its original position', async () => {
+  const notes = [{ pct: .115, text: '먼 메모' }, { pct: .12, text: '가까운 메모' }, { pct: .135, text: '다음 구간' }];
+  requestJson.mockImplementation((path, options) => Promise.resolve(options.method === 'PUT' ? JSON.parse(options.body) : { notes }));
+  render(<Editor selected={{ id: 'C1', entry_pct: .11, apex_pct: .126, exit_pct: .13 }} />);
+  await act(async () => {});
+  expect(screen.queryByText('가까운 메모')).toBeInTheDocument();
+  for (const text of ['수정한 메모', '']) {
+    fireEvent.click(screen.getByRole('button', { name: '메모 편집' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: text } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '메모 저장' })));
+    expect(JSON.parse(requestJson.mock.calls.at(-1)[1].body)).toMatchObject({ pct: .12, text });
+  }
+  expect(screen.getByText('먼 메모')).toBeInTheDocument();
+});
+
+test('the list icon uses the original apex within a narrow corner across a bucket boundary', () => {
+  requestJson.mockResolvedValue({ corners: [] });
+  render(<CornerNamesPage corners={[{ ...corner, entry_pct: .122, apex_pct: .1224, exit_pct: .124 }]} points={[]} names={{}}
+    onSaved={jest.fn()} onBack={jest.fn()} cornerNotes={[{ pct: .125, apex_pct: .123, text: '이전 차 메모' }]} />);
+  expect(screen.queryByRole('img', { name: '내 메모 있음' })).toBeInTheDocument();
+});

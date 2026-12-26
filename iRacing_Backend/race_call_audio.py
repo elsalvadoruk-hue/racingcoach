@@ -73,11 +73,43 @@ for traffic, prefix in [('single', '빠른 클래스,'), ('train', '빠른 클�
         BY_WORDING['race', short] = (standard, stem)
 
 
+def _pack_equivalent(event, packs):
+    """Check the chosen voice for another take before the usual default fallback."""
+    key = event.get('key')
+    if key == 've_need_stop':
+        name, values = 've_need_stop', {}
+    elif key in ('time_60', 'time_120', 'time_300', 'time_600'):
+        name, values = 'time_left', {'min': int(key[5:]) // 60}
+    else:
+        return event
+    role, original = event.get('engineer'), event.get('speech_text')
+    if not original or not packs.has_selection(role) or packs.has(role, original):
+        return event
+    import radio_phrases
+    expected, variants = radio_phrases.wordings(name)
+    texts = [radio_phrases.build(name, i, **values)['text'] for i in range(len(variants))]
+    # An expired countdown can carry a non-numeric reminder under the same key.
+    if role != expected or original not in texts:
+        return event
+    for text in sorted(texts, key=len):
+        if text != original and packs.has(role, text):
+            result = {**event, 'speech_text': text, 'spoken_text': text}
+            if event.get('text') == original:
+                result['text'] = text
+            if 'speech_required_s' in event:
+                from radio_policy import speech_seconds
+                result['speech_required_s'] = max(event['speech_required_s'], round(speech_seconds(text) + .5, 3))
+            return result
+    return event
+
+
 def selected_race_event(event, packs):
     short = event.get('race_short_text') if event else None
     if short and packs is not None and packs.is_builtin(packs.selections.get(event['engineer'])):
         return {**event, 'speech_text': short, 'spoken_text': short}
     from public_audio_recovery import recovered_event
+    if event and packs is not None:
+        event = _pack_equivalent(event, packs)
     return recovered_event(event, packs)
 
 

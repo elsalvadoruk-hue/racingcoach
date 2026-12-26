@@ -27,6 +27,31 @@ class ApiContractsTests(unittest.TestCase):
         self.source.laps[1]=replace(self.source.laps[1],lap_number=self.source.laps[0].lap_number)
         return self.source.laps[:2]
 
+    def test_retired_live_service_is_absent_and_old_clients_get_only_standard_logs(self):
+        import session_log
+
+        self.assertFalse(any(getattr(route, 'path', '').startswith('/api/live-coach/engineer')
+                             for route in api.app.routes))
+        for suffix in ('', '/memory', '/parked', '/logs'):
+            self.assertEqual(self.client.get('/api/live-coach/engineer' + suffix).status_code, 404)
+        self.assertFalse(hasattr(api.live_telemetry, 'engineer_feed'))
+        self.assertIsNotNone(api.live_telemetry.pit_wall)
+        with (patch.object(session_log, 'sessions', return_value=[]),
+              patch.object(session_log, 'export', return_value=('record.zip', b'ordinary')) as export,
+              patch.object(session_log, 'send') as send):
+            self.assertNotIn('engineer', self.client.get('/api/session-logs').json())
+            url = '/api/session-logs/test-run'
+            response = self.client.get(url + '/export?engineer=true')
+            self.assertEqual(response.content, b'ordinary')
+            self.assertEqual(response.headers['X-Log-File-Name'], 'record.zip')
+            self.assertNotIn('X-Engineer-Included', response.headers)
+            self.assertFalse(export.call_args.kwargs['include_questions'])
+            response = self.client.post(url + '/send', json={'engineer': True, 'questions': True})
+            self.assertEqual(response.json(), {'sent': True, 'name': 'record.zip'})
+            self.assertTrue(export.call_args.kwargs['include_questions'])
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[2], b'ordinary')
+
     def test_first_signature_failure_never_seeds_foreign_cache_and_files_remains_available(self):
         api._FILE_VISIBILITY_CACHE.clear()
         with patch.object(api,'list_ibt_files',return_value=[self.source.path]),patch.object(api,'file_signature',side_effect=FileNotFoundError('removed')):
@@ -35,6 +60,76 @@ class ApiContractsTests(unittest.TestCase):
         self.assertEqual(result.json()['files'][0]['status'],'UNAVAILABLE')
         self.assertFalse(api._FILE_VISIBILITY_CACHE)
         self.assertEqual(api.telemetry_file_visibility(self.source.path,self.source)['status'],'READY')
+
+    def test_removed_file_during_metadata_read_leaves_other_rows_and_events_usable(self):
+        other = self.fixture.sources['candidate.ibt'].path
+        for url in ('/api/files?fast=true', '/api/files?fast=false', '/api/status'):
+            with self.subTest(url=url):
+                vanished = other.with_name('vanished.ibt')
+                vanished.write_bytes(b'fixture')
+
+                def visibility(path):
+                    if path == vanished:
+                        path.unlink()
+                    return {'status': 'PENDING'}
+
+                with patch.object(api, 'list_ibt_files', return_value=[vanished, other]), \
+                     patch.object(api, 'quick_file_visibility', side_effect=visibility), \
+                     patch.object(api, 'telemetry_file_visibility', side_effect=visibility):
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 200)
+                    if url.startswith('/api/files'):
+                        self.assertEqual([f['name'] for f in response.json()['files']], [other.name])
+                    else:
+                        self.assertIsNone(response.json()['telemetry'])
+
+    def test_directory_metadata_reads_do_not_block_the_event_loop(self):
+        on_loop = []
+        original = Path.stat
+
+        async def fetch():
+            tid = threading.get_ident()
+
+            def checked(path, *args, **kwargs):
+                if path == self.source.path and threading.get_ident() == tid:
+                    on_loop.append(path)
+                return original(path, *args, **kwargs)
+
+            with patch.object(api, 'list_ibt_files', return_value=[self.source.path]), \
+                 patch.object(api, 'quick_file_visibility', return_value={'status': 'PENDING'}), \
+                 patch.object(Path, 'stat', new=checked):
+                self.assertEqual((await api.get_files(1, fast=True))['files'][0]['name'], self.source.path.name)
+                self.assertEqual((await api.get_status(fast=True))['telemetry']['file_name'], self.source.path.name)
+
+        asyncio.run(fetch())
+        self.assertFalse(on_loop)
+
+    def test_status_handlers_do_not_do_database_or_csv_io_on_the_event_loop(self):
+        async def probe():
+            loop_thread = threading.get_ident()
+            calls = []
+
+            def record(label, value):
+                calls.append((label, loop_thread == threading.get_ident()))
+                return value
+
+            store = NS(recent_sessions=lambda *_: [], get_session=lambda _: {'id': 'one'})
+            with patch.object(api, 'list_ibt_files', return_value=[]), \
+                    patch.object(api, 'resolve_telemetry_file', return_value=None), \
+                    patch.object(api, '_external_reference_paths', lambda: record('csv', [])), \
+                    patch.object(api, 'memory_runtime_info', lambda: record('memory', {'enabled': True})), \
+                    patch.object(api, 'memory_store', store):
+                self.assertEqual((await api.health())['external_references']['csv_files'], 0)
+                for fast in (True, False):
+                    self.assertTrue((await api.get_status(fast))['memory']['enabled'])
+                self.assertTrue((await api.get_memory_status())['enabled'])
+                self.assertTrue((await api.get_memory_sessions(1))['memory']['enabled'])
+                self.assertTrue((await api.get_memory_session('one'))['memory']['enabled'])
+            self.assertEqual(calls.count(('memory', False)), 6)
+            self.assertEqual(calls.count(('csv', False)), 1)
+            self.assertFalse(any(on_loop for _, on_loop in calls))
+
+        asyncio.run(probe())
 
     def test_busy_and_malformed_parse_remain_distinct(self):
         api._FILE_VISIBILITY_CACHE.clear()

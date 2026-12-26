@@ -22,11 +22,13 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import math
 from pathlib import Path
 import sqlite3
 import statistics
 
 from .snapshot import WHEELS
+from .recent_observations import COLD, PRESSURES
 
 ATM_KPA = 101.325
 MIN_LAPS = 3
@@ -36,7 +38,7 @@ FIT_MIN_SPAN_C = 4.0
 # 360 K: about 0.0014 of the absolute pressure ratio per degree. Used only without a fit.
 DEFAULT_SLOPE = .0014
 # iRacing: setup/pit service values with confirmation; LMU: cold pressures measured live (installed.py).
-EVIDENCE_SOURCES = ('garage_start', 'pit_tire_change', 'garage_measured', 'pit_new_tire_measured')
+EVIDENCE_SOURCES = ('garage_start', 'session_start_setup', 'pit_tire_change', 'garage_measured', 'pit_new_tire_measured')
 EVIDENCE_SESSIONS = {'Race', 'Practice', 'Offline Testing'}
 LEARN_MIN_OK = 30
 CHANGE_KPA = 1.5  # smaller differences (about 0.2 psi) are advised as "keep"
@@ -112,26 +114,30 @@ def current_set(path, game, car, track, installed, sources):
 
 def learned_window(path, car, game='iracing'):
     """Pressure range the dash colors called 'ok' for this car: (low_kpa, high_kpa, target_kpa) or None."""
-    ok, low, high = [], [], []
+    ok = []
+    low = high = None
     try:
         with _connect(path) as db:
-            rows = db.execute("SELECT data FROM tire_observations WHERE game=? AND car=? ORDER BY id DESC LIMIT 20000",
-                              (game, car)).fetchall()
+            for row in db.execute(PRESSURES, (game, car)):
+                for i in range(0, len(row), 2):
+                    state, kpa = row[i], row[i+1]
+                    if kpa is None or not math.isfinite(kpa):
+                        continue
+                    if state == 'ok':
+                        ok.append(kpa)
+                    elif state == 'low' and (low is None or kpa > low):
+                        low = kpa
+                    elif state == 'high' and (high is None or kpa < high):
+                        high = kpa
     except (OSError, sqlite3.Error):
         return None
-    for (text,) in rows:
-        try:
-            wheels = json.loads(text).get('wheels') or {}
-        except ValueError:
-            continue
-        for value in wheels.values():
-            kpa, state = value.get('pressure_kpa'), value.get('pressure_state')
-            if isinstance(kpa, (int, float)):
-                {'ok': ok, 'low': low, 'high': high}.get(state, []).append(kpa)
     if len(ok) < LEARN_MIN_OK:
         return None
-    lower = (max(low) + min(ok)) / 2 if low and max(low) < min(ok) else min(ok)
-    upper = (min(high) + max(ok)) / 2 if high and min(high) > max(ok) else max(ok)
+    lower, upper = min(ok), max(ok)
+    if low is not None and low < lower:
+        lower = (low + lower) / 2
+    if high is not None and high > upper:
+        upper = (high + upper) / 2
     return lower, upper, statistics.median(ok)
 
 
@@ -169,19 +175,14 @@ def lowest_used(path, game, car):
     lowest = {w: None for w in WHEELS}
     try:
         with _connect(path) as db:
-            rows = db.execute('SELECT data FROM tire_observations WHERE game=? AND car=? ORDER BY id DESC LIMIT 20000',
-                              (game, car)).fetchall()
+            for row in db.execute(COLD, (game, car)):
+                for i, value in enumerate(row):
+                    if value is not None and 40 <= value <= 400:
+                        wheel = WHEELS[i // 2]
+                        if lowest[wheel] is None or value < lowest[wheel]:
+                            lowest[wheel] = value
     except (OSError, sqlite3.Error):
-        return lowest
-    for (text,) in rows:
-        try:
-            data = json.loads(text)
-        except ValueError:
-            continue
-        for key in ('cold_pressure_kpa', 'installed_cold_kpa'):
-            for w, value in (data.get(key) or {}).items():
-                if w in lowest and isinstance(value, (int, float)) and 40 <= value <= 400:
-                    lowest[w] = value if lowest[w] is None else min(lowest[w], value)
+        return dict.fromkeys(WHEELS)
     return lowest
 
 
@@ -264,8 +265,10 @@ def recommendation(path, *, game, car, track, targets, fixed_setup, track_temp, 
     base = {'kind': kind, 'track_temp_c': track_temp, 'forecast': forecast}
     if fixed_setup is not False:
         return {**base, 'status': 'withheld', 'reason': 'fixed_or_unknown_setup'}
-    learned = learned_window(path, car, game)
-    target, source = target_kpa(targets, learned)
+    target, source = target_kpa(targets, None)
+    if target is None:
+        learned = learned_window(path, car, game)
+        target, source = target_kpa(targets, learned)
     if target is None:
         return {**base, 'status': 'withheld', 'reason': 'no_target_range', 'learned_window_kpa': learned}
     points = evidence(path, game, car, track)
@@ -274,10 +277,11 @@ def recommendation(path, *, game, car, track, targets, fixed_setup, track_temp, 
         for w, *point in stint_points(matched_set) if matched_set else []:
             # The tires on the car now are the closest evidence for this session.
             points[w].insert(0, tuple(point))
-    lowest = merge_lowest(lowest_used(path, game, car), file_lowest)
-    wheels = advise(points, target, track_temp, floors(targets, lowest, default_floor(game, car)), current)
-    if all(v['cold_kpa'] is None for v in wheels.values()):
+    if not any(points.values()):
         return {**base, 'status': 'withheld', 'reason': 'no_evidence', 'target_kpa': target, 'target_source': source}
+    lowest = (merge_lowest(lowest_used(path, game, car), file_lowest)
+              if targets.get('pressure_min_cold_bar') is None else {})
+    wheels = advise(points, target, track_temp, floors(targets, lowest, default_floor(game, car)), current)
     actions = {v.get('action') for v in wheels.values() if v.get('cold_kpa') is not None}
     return {**base, 'status': 'ready', 'target_kpa': round(target, 1), 'target_source': source, 'wheels': wheels,
             # 'change' only when a wheel should move; staying at the floor is not a change.

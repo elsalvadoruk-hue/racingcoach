@@ -15,4 +15,5 @@ export async function deviceIdentity(input, output) {
   const devices = await navigator.mediaDevices.enumerateDevices();
   return { mic: resolveDevice(devices, 'audioinput', input), speaker: resolveDevice(devices, 'audiooutput', output) };
 }
-export const sameDevice = (a, b) => !!a && !!b && a.id === b.id && a.group === b.group && a.label === b.label;
+// groupId is scoped to the document. Compare the physical devices resolved above across reloads.
+export const sameDevice = (a, b) => !!a?.id && !!a.label && a.id === b?.id && a.label === b.label;

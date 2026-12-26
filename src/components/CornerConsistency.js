@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Button } from './ui/button';
 import { comparisonColors } from '../chartTheme';
+import { lapChoice } from '../analysis/analysisShared';
 
 // How much each corner varies from lap to lap (RaceStudio 3's box plots), and the target lap against the
 // corner's three fastest passes (its "fastest N sectors"), over the laps picked with the lap filter.
@@ -12,7 +13,8 @@ const quantile = (sorted, q) => {
 const signed = (value) => (Number.isFinite(value) ? `${value > 0 ? '+' : ''}${value.toFixed(3)} s` : '--');
 
 export function summarize(passes, allowed, targetLap) {
-  const kept = passes.filter((item) => !allowed || allowed.has(item.lap));
+  const segment = item => lapChoice({ lap_number: item.lap, sample_range: item.sample_range });
+  const kept = passes.filter(item => !allowed || allowed.has(item.lap) || allowed.has(segment(item)));
   if (kept.length < 3) return null;
   const times = kept.map((item) => item.time_s).sort((a, b) => a - b);
   const q1 = quantile(times, 0.25);
@@ -20,7 +22,8 @@ export function summarize(passes, allowed, targetLap) {
   const iqr = q3 - q1;
   const inside = times.filter((time) => time >= q1 - 1.5 * iqr && time <= q3 + 1.5 * iqr);
   const best3 = quantile(times.slice(0, 3), 0.5);
-  const target = kept.find((item) => item.lap === Number(targetLap));
+  const targets = kept.filter(item => item.lap === Number(targetLap) || segment(item) === targetLap);
+  const target = targets.length === 1 ? targets[0] : null;
   return {
     count: times.length, min: times[0], q1, median: quantile(times, 0.5), q3, iqr,
     whiskerLow: inside[0], whiskerHigh: inside[inside.length - 1],

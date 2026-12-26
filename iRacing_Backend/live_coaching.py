@@ -5,7 +5,7 @@ import statistics
 from control_support import supported
 from temerario_controls import CAR as TEMERARIO, PRACTICE_SESSIONS
 from live_corners import CALL_EARLY_S, call_seconds
-from live_pit import COLD_TYRE_S
+from live_pit import COLD_TYRE_S, finite
 from live_drill import VOICE_KINDS as DRILL_VOICE
 from radio_audio import CALLS as FIXED_CALLS
 from live_damage import damage_parts, repair_parts, repair_uncertainty, repair_verdict
@@ -23,6 +23,26 @@ class LiveCoaching:
             return not int(sample.get('session_flags') or 0) & 0x2  # white flag
         distance = self.race_plan.distance_to_planned_stop(target, lap, sample.get('distance_pct'), None)
         return distance is not None and distance <= 2
+
+    def drill_allowed(self, sample=None):
+        """Either source can announce a transition before the other catches up."""
+        for source in (self.radio.metadata, self.radio.latest if sample is None else sample):
+            kind = str((source or {}).get('session_type') or '').strip().lower()
+            if kind == 'race' or 'qual' in kind:
+                return False
+        return True
+
+    def clear_drill_advice(self):
+        """Called under the live lock. Keep all unrelated calls and priorities."""
+        for event in tuple(self.radio.pending):
+            if event['key'].startswith('drill_'):
+                self.radio.pending.remove(event)
+        self._drill_spoken = self.drill.serial
+
+    def stop_drill(self, reason='STOPPED'):
+        result = self.drill.stop(reason)
+        self.clear_drill_advice()
+        return result
 
     def _speak_drill(self, now):
         """The drill's warm-up and finish are said by the coach; its beeps go on the fast path (spotter_status)."""
@@ -197,6 +217,7 @@ class LiveCoaching:
                         if not item.get('setup'):item['initial']=item['current']
                         event['control_recommendation']=dict(item)
                         dispatch.queued(event,item)
+            return context
         except Exception:
             if not self._corner_failure:
                 self._corner_failure = True
@@ -252,20 +273,39 @@ class LiveCoaching:
         self.lap_sectors.ingest(sample, identity)
         self.damage.ingest(sample)
         # What this session's own stops show is kept for the next ones, here and in later sessions.
-        measured = len(self.pit_stop.rates)
+        previous_set = getattr(self.tyres, 'fitted_lap', None)
         wear = self.tyres.ingest(sample)
         if wear:
             self.pit_knowledge.learn(identity, wear_pct_per_lap=wear)
         laps = [item['time'] for item in self.formation_records.records]
-        transit = self.pit_loss.ingest(sample, statistics.median(laps) if len(laps) >= 3 else None)
+        fitted = getattr(self.tyres, 'fitted_lap', None)
+        # Initialising the starting set is not a tyre change. Bind the event
+        # to this particular stop even if an earlier visit was rejected.
+        changed = fitted is not None and fitted > 0 and fitted != previous_set
+        game = identity.get('game') or getattr(self, 'game', None)
+        profile = self.pit_wall.fuel_profile if game == 'iracing' else None
+        transit = self.pit_loss.ingest(sample, statistics.median(laps) if len(laps) >= 3 else None,
+                                       changed, profile, game)
         if transit:
-            changed, self._tyres_fitted = self.tyres.fitted_lap != self._tyres_fitted, self.tyres.fitted_lap
+            changed = self.pit_loss.last_measurement.get('tyres_changed')
             self.pit_knowledge.learn(identity, transit_loss_s=transit - (COLD_TYRE_S if changed else 0.),
                                      transit_context=self.pit_loss.last_measurement)
         # Stopped in the stall with a repair on offer: say what it costs while the driver can still skip it.
-        stop = self.pit_stop.ingest(sample, self.pit_wall.race.get('tank_capacity_l'))
-        if len(self.pit_stop.rates) > measured:
-            self.pit_knowledge.learn(identity, fuel_rate_lps=self.pit_stop.rates[-1])
+        stop = self.pit_stop.ingest(sample, self.pit_wall.race.get('tank_capacity_l'), self.pit_wall)
+        rate = getattr(self.pit_stop, 'new_rate', None)
+        if rate is not None:
+            timing = getattr(self.pit_stop, 'new_timing', None)
+            # Scoring is slower than telemetry. Most pit exits fall between
+            # updates, so use the current session's last scoring data then.
+            info = race if race is not None else self.pit_wall.race
+            duration = finite(info.get('session_duration_s'))
+            if (timing and identity.get('game') == info.get('game') == 'iracing'
+                    and str(info.get('session_type') or '').strip().lower() == 'race'
+                    and duration is not None and 0 < duration <= 86400):
+                timing = dict(timing, race_duration_s=duration)
+                if 'entry_segment' in timing:
+                    timing['entry_profile'] = getattr(self, 'race_profile_key', None)
+            self.pit_knowledge.learn(identity, fuel_rate_lps=rate, fuel_timing=timing)
         if stop:
             # Laps still to drive after this stop decide whether a repair pays back.
             to_go = self.pit_wall.view(sample).get('finish_laps_to_go')

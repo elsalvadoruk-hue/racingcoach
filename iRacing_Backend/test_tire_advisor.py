@@ -1,7 +1,7 @@
 from dataclasses import replace
 import unittest
 from tire_reader.snapshot import TireSnapshot, WheelState, WHEELS
-from tire_reader.advisor import TireAdvisor, PHRASES
+from tire_reader.advisor import GROUP_PHRASES, TireAdvisor, PHRASES
 
 
 def snapshot(t=0., state='high', **patch):
@@ -111,5 +111,148 @@ class WarmupTests(unittest.TestCase):
         self.assertIsNone(self.drive(30.,7,'low'))
         self.assertEqual(self.drive(40.,8,'low'),'pressure_low_FL')
 
+    def lap(self, lap, start, end, state='low', only=None, **patch):
+        """Read the dash across one 100-second lap; return the calls that were spoken."""
+        spoken=[]
+        for i in range(21):
+            self.now=lap*100.+i*4;s=snapshot(self.now)
+            wheels={w:replace(v,pressure_kpa=start+(end-start)*i/20 if only is None or w in only else 170.,pressure_state=state)
+                    for w,v in s.wheels.items()}
+            self.advisor.observe(replace(s,lap=lap,wheels=wheels,**patch).to_dict(),enabled=True)
+            event=self.advisor.current(self.now)
+            if event and self.advisor.ack(event['id'],self.now):spoken.append(event['key'])
+        return spoken
+
+    LOW=[f'pressure_low_{w}' for w in WHEELS]
+
+    def test_low_waits_while_every_lap_still_gains_pressure(self):
+        for lap,start,end in ((0,163,163),(1,163,166),(2,166,172),(3,172,175)):  # a recorded race start
+            self.assertEqual(self.lap(lap,start,end),[],lap)
+        self.assertEqual(self.lap(4,173,173.5),self.LOW)               # no longer rising and still low
+
+    def test_low_never_waits_past_the_fifth_lap(self):
+        for lap in range(5):self.assertEqual(self.lap(lap,150+4*lap,154+4*lap),[],lap)
+        self.assertEqual(self.lap(5,170,174),self.LOW)
+
+    def test_only_the_wheel_that_still_gains_pressure_waits(self):
+        for lap in (0,1):self.lap(lap,160+3*lap,163+3*lap,only=('FL',))
+        self.assertEqual(self.lap(2,166,169,only=('FL',)),self.LOW[1:])
+
+    def test_tires_that_came_up_to_pressure_do_not_wait_again(self):
+        self.lap(0,170,173,'ok');self.lap(1,173,176,'ok')
+        self.assertEqual(self.lap(2,176,170),self.LOW)
+
+    def test_new_tires_are_not_compared_with_the_old_ones(self):
+        for lap in range(4):self.lap(lap,180,180,'ok')
+        self.lap(4,150,150,on_pit_road=True)
+        for lap,start,end in ((5,160,164),(6,164,168),(7,168,172)):self.assertEqual(self.lap(lap,start,end),[],lap)
+        self.assertEqual(self.lap(8,169,169),self.LOW)
+
+    def test_a_dash_covered_at_the_line_is_still_the_same_climb(self):
+        self.lap(0,161,164);self.lap(1,164,167)                        # Paul Ricard, 2026-12-25: RR unread as lap 3 began
+        for i in range(4):
+            self.now=184.+i;s=snapshot(self.now)
+            wheels={w:replace(v,pressure_kpa=167.,pressure_state='low') for w,v in s.wheels.items()}
+            if i==3:wheels['RR']=replace(wheels['RR'],pressure_kpa=None,pressure_state=None)
+            self.advisor.observe(replace(s,lap=2 if i==3 else 1,wheels=wheels).to_dict(),enabled=True)
+        self.assertIsNone(self.advisor.current(self.now))
+
     def test_high_pressure_and_overheating_are_not_held_back(self):
         self.assertEqual(self.drive(0.,0,'high'),'pressure_high_FL')
+
+
+class SeveralTiresTests(unittest.TestCase):
+    """Several wheels in the same state are one call, as long as its recording is there."""
+    def setUp(self):
+        self.now=0.;self.clips=set(GROUP_PHRASES.values())
+        self.advisor=TireAdvisor(clock=lambda:self.now,prepared=self.clips.__contains__)
+
+    def read(self, t, lap=5, **states):
+        """Three readings of the dash; wheels not named are fine."""
+        for i in range(3):
+            self.now=t+i;s=snapshot(self.now,state='ok')
+            wheels={w:replace(v,pressure_state=states.get(w,'ok')) for w,v in s.wheels.items()}
+            self.advisor.observe(replace(s,lap=lap,wheels=wheels).to_dict(),enabled=True)
+        return self.advisor.current(self.now)
+
+    def say(self, t, lap=5, **states):
+        """Every call the dash leads to, spoken as soon as it comes."""
+        said=[]
+        for i in range(6):
+            event=self.read(t+3*i,lap,**states)
+            if event and event['key']!='tires_ok':said.append(event['text'])
+            if event:self.assertTrue(self.advisor.ack(event['id'],self.now))
+        return said
+
+    def test_four_wheels_are_one_call(self):
+        for state in ('low','high'):
+            self.advisor.reset();self.say(0.)
+            self.assertEqual(self.say(20.,**dict.fromkeys(WHEELS,state)),[GROUP_PHRASES[state]])
+
+    def test_one_wheel_is_still_named(self):
+        self.say(0.)
+        self.assertEqual(self.say(20.,RL='low'),[PHRASES['pressure_low_RL']])
+
+    def test_low_and_high_are_not_mixed(self):
+        self.say(0.)
+        self.assertEqual(self.say(20.,FL='low',FR='high',RL='low'),[GROUP_PHRASES['low'],PHRASES['pressure_high_FR']])
+        self.advisor.reset();self.say(100.)
+        self.assertEqual(self.say(120.,FL='low',FR='high'),[PHRASES['pressure_low_FL'],PHRASES['pressure_high_FR']])
+
+    def test_without_the_recording_every_wheel_is_named(self):
+        self.clips.clear();self.say(0.)
+        self.assertEqual(self.say(20.,**dict.fromkeys(WHEELS,'low')),[PHRASES[f'pressure_low_{w}'] for w in WHEELS])
+
+    def test_a_wheel_that_joins_later_is_named_and_the_others_are_not_repeated(self):
+        self.say(0.);self.say(20.,FL='low',FR='low')
+        self.assertEqual(self.say(50.,FL='low',FR='low',RR='low'),[PHRASES['pressure_low_RR']])
+
+    def test_a_waiting_call_stays_while_two_wheels_are_left(self):
+        self.say(0.);first=self.read(20.,FL='low',FR='low',RL='low')
+        self.assertEqual(first['text'],GROUP_PHRASES['low'])
+        self.assertEqual(self.read(24.,FL='low',RL='low')['id'],first['id'])   # not held up by the one that recovered
+        self.assertTrue(self.advisor.ack(first['id'],self.now))
+        self.assertEqual(self.say(30.,FL='low',FR='low',RL='low'),[PHRASES['pressure_low_FR']])   # it was not among them
+
+    def test_a_waiting_call_names_the_only_wheel_left(self):
+        self.say(0.);first=self.read(20.,FL='low',FR='low')
+        last=self.read(24.,FL='low')
+        self.assertEqual((last['key'],last['text']),('pressure_low_FL',PHRASES['pressure_low_FL']))
+        self.assertNotEqual(last['id'],first['id'])                    # the group's clip may be on its way
+        self.assertFalse(self.advisor.ack(first['id'],self.now))
+        self.assertTrue(self.advisor.ack(last['id'],self.now))
+        self.assertIsNone(self.read(28.,FL='low'))
+
+    def test_the_wheel_that_is_left_keeps_its_place(self):
+        self.say(0.);first=self.read(20.,RL='high',RR='high')
+        self.assertEqual(self.read(23.,RL='high',FL='low')['text'],PHRASES['pressure_high_RL'])
+        self.assertEqual(self.advisor.pending['expires_at'],22.+12)
+
+    def test_when_its_own_wheel_recovers_the_most_urgent_call_is_next(self):
+        self.say(0.);self.read(20.,FL='high',FR='high')
+        for i in range(4):                                             # the other front tire is overheating by now
+            self.now=23.+i;s=snapshot(self.now,state='ok')
+            wheels={**s.wheels,'FL':replace(s.wheels['FL'],pressure_state='high' if i<3 else 'ok'),
+                    'FR':replace(s.wheels['FR'],pressure_state='high',temp_state='hot')}
+            self.advisor.observe(replace(s,lap=5,wheels=wheels).to_dict(),enabled=True)
+        self.assertEqual(self.advisor.current(self.now)['key'],'temperature_hot_FR')
+
+    def test_wheels_that_join_a_waiting_call_are_part_of_it(self):
+        self.say(0.);self.read(20.,FL='high',FR='high')
+        self.assertEqual(self.say(23.,**dict.fromkeys(WHEELS,'high')),[GROUP_PHRASES['high']])
+
+    def test_a_wheel_still_warming_up_is_not_counted_as_told(self):
+        said=[]
+        for lap,front_left in enumerate((160,163,166,166)):
+            for i in range(9):
+                self.now=lap*100.+i;s=snapshot(self.now)
+                wheels={w:replace(v,pressure_kpa=front_left if w=='FL' else 165.,pressure_state='low') for w,v in s.wheels.items()}
+                self.advisor.observe(replace(s,lap=lap,wheels=wheels).to_dict(),enabled=True)
+                event=self.advisor.current(self.now)
+                if event and self.advisor.ack(event['id'],self.now):said.append((lap,event['text']))
+        self.assertEqual(said,[(2,GROUP_PHRASES['low']),(3,PHRASES['pressure_low_FL'])])
+
+    def test_it_comes_again_only_after_three_laps(self):
+        self.say(0.);low=dict.fromkeys(WHEELS,'low');self.say(20.,**low)
+        self.assertEqual(self.say(220.,7,**low),[])
+        self.assertEqual(self.say(320.,8,**low),[GROUP_PHRASES['low']])

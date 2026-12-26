@@ -268,7 +268,10 @@ class NativeWindows:
         previous = self.set_style(hwnd, -20, updated)
         if not previous and ctypes.get_last_error():
             raise ctypes.WinError(ctypes.get_last_error())
-        self.user.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+        if not self.user.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if self.get_style(hwnd, -20) & flags != updated & flags:
+            raise OSError("클릭 통과 설정이 창에 적용되지 않았습니다.")
 
     def place_behind(self, widget, foreground, x, y, width, height):
         self.user.SetWindowPos(self.handle(widget), self.handle(foreground),

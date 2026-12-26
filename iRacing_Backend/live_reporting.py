@@ -9,7 +9,8 @@ from live_sectors import place_name
 from radio_audio import shown_text
 from voice_alerts import category
 from radio_policy import prepared_speech_budget, straight_speech_fits, quiet_window
-from race_engineer import rival_closing
+from race_engineer import rival_closing, rival_gap_current
+from race_result import incident_rules
 logger=logging.getLogger('iRacingLive')
 
 
@@ -83,10 +84,9 @@ class LiveReporting:
                 if len(groups) > 1:
                     options.append(('catch', 'race', groups))
             if side == 'behind' and closing and near:
-                groups = [near, [('lose_rate', {'loss': -change})]]
-                if math.ceil(line / -change) <= 30:
-                    groups.append([('caught_in', {'laps': math.ceil(line / -change)})])
-                options.append(('defend', 'race', groups))
+                # One complete prepared clip. The plain gap below is still eligible
+                # if this pack lacks the closing wording or the window is too short.
+                options.append(('defend', 'race', [[('gap_behind_closing', {'gap': gap})]]))
             if near:   # the plain gap takes its turn after the lines that say more
                 options.append((f'gap_{side}', 'race', [near]))
         # Where a stop now would bring us out, near the stop: the car we would rejoin closest to.
@@ -140,10 +140,10 @@ class LiveReporting:
                      'valid_laps': list(self.formation_records.records),
                      'best_lap_s': sample.get('lap_best_s'), 'track_temp_c': sample.get('track_temp_c')}
             if not self.race_history.path and not self.history_lookup and not self.notes_lookup:
-                self.race_history.add(self.identity, entry)
-                self._history_saved = ticket
-            elif self.formation_archive.submit(self.identity, self.clock(), entry):
-                self._history_saved = ticket
+                if self.race_history.add(self.identity, entry):
+                    self._history_saved = ticket
+            else:
+                self.formation_archive.submit(self.identity, self.clock(), entry, ticket=ticket)
         except Exception:
             logger.exception('Could not keep the race result')
 
@@ -188,7 +188,7 @@ class LiveReporting:
                 'track_temp_c': sample.get('track_temp_c'), 'air_temp_c': sample.get('air_temp_c'),
                 'wet': bool(declared) and type(wetness) in (int, float) and wetness >= 3,
                 'dry': type(wetness) in (int, float) and wetness <= 1,
-                'incident_limit': metadata.get('incident_limit'),
+                **incident_rules(metadata),
                 'multiclass': len(classes) > 1,
                 'track_length_m': metadata.get('track_length_m'),
                 'sof': strength_of_field(car.get('irating') for car in joined) if len(classes) <= 1 else None,
@@ -226,9 +226,29 @@ class LiveReporting:
                 self._briefed['formation_failed'] = True
                 logger.exception('Formation lap briefing failed; continuing without it')
 
+    def _recheck_rear_brief(self, sample, now):
+        """Withdraw an obsolete rear call on the next frame, even while delivery is reserved."""
+        event, idx, gap, closing = self._pending_rear_brief
+        if now >= event['expires_at'] or event not in self.radio.pending:
+            self._pending_rear_brief = None
+            return
+        current = False
+        try:
+            view = self.pit_wall.view(sample, include_class_cars=False)
+            car = view.get('behind')
+            current = (view.get('active') and rival_gap_current(car) and car.get('idx') == idx
+                       and car.get('on_pit_road') is False and car.get('track_surface') not in (-1, 0)
+                       and car['gap_estimate_s'] == gap and (not closing or rival_closing(car)))
+        finally:
+            if not current:
+                event['expires_at'] = now
+                self._pending_rear_brief = None
+
     def _brief_straight(self, sample, now):
         """One call of measured status on a long straight when the radio is otherwise empty."""
         try:
+            if getattr(self, '_pending_rear_brief', None):
+                self._recheck_rear_brief(sample, now)
             ahead = sample.get('workload_in_s')
             if (type(ahead) not in (int, float) or not math.isfinite(ahead) or ahead <= 0
                     or now - self._briefed.get('at', -math.inf) < self.BRIEF_EVERY_S
@@ -264,12 +284,21 @@ class LiveReporting:
                 chosen, selected_timing = [], None
                 prefixes, full_parts = [], []
                 for group in groups:
+                    # Other closing variants can add driving advice. Use just gap and direction here.
                     parts = [part if isinstance(part, str) else radio_phrases.build(
-                        part[0], self.radio.spoken_counts.get(part[0], 0), **part[1])['text'] for part in group]
+                        part[0], 0 if name == 'defend' else self.radio.spoken_counts.get(part[0], 0),
+                        **part[1])['text'] for part in group]
                     full_parts = full_parts + parts
                     state = getattr(self.radio, 'brief_audio_state', None)
                     result = (state(role, full_parts) if state else
                               {'timing': getattr(self.radio, 'brief_audio_timing', lambda *_: None)(role, full_parts), 'pending': False})
+                    if (not prefixes and name == 'corner' and not result['pending'] and not result['timing']
+                            and not isinstance(group[0], str) and group[0][0] == 'brief_corner_loss'
+                            and group[0][1]['loss'] > 1):
+                        from radio_audio import CORNER_OVER_ONE
+                        full_parts = parts = group = [CORNER_OVER_ONE]
+                        result = (state(role, parts) if state else
+                                  {'timing': getattr(self.radio, 'brief_audio_timing', lambda *_: None)(role, parts), 'pending': False})
                     prefixes.append((group, parts, result))
                 # Request all prefixes before selecting one. Unknown optional
                 # preparation must not turn a multi-group topic into gap only.
@@ -305,6 +334,9 @@ class LiveReporting:
             if event is None:
                 return
             event.update(brief_audio_timing=timing, speech_required_s=required)
+            if name in ('defend', 'gap_behind'):
+                rear = view['behind']
+                self._pending_rear_brief = (event, rear['idx'], rear['gap_estimate_s'], name == 'defend')
             for part in chosen:
                 if not isinstance(part, str):
                     self.radio.spoken_counts[part[0]] = self.radio.spoken_counts.get(part[0], 0) + 1

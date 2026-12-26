@@ -25,6 +25,9 @@ class MissingAngleTests(unittest.TestCase):
                 abs_setting=4, tc_setting=4, brake_bias=52.))
         self.assertTrue(a.view()['ready'])
         self.assertEqual(a.view()['abs_duty_pct'],100)
+        observation, = [i for i in a.view()['advice'] if i['control'] == 'abs']
+        self.assertEqual(observation['observation'], '제동 시간의 100% 개입')
+        self.assertTrue(observation['screen_only'])
 
     def test_reset_drops_the_previous_cars_steering_sign_learning(self):
         a=ControlAdvisor(); a.agree=[1.,100.]; a.reset()

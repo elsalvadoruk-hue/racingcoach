@@ -43,7 +43,7 @@ def register_routes(app, services: MemoryRoutesServices):
 
     @app.get("/api/memory/status")
     async def get_memory_status() -> dict[str, Any]:
-        return services.memory_runtime_info()
+        return await asyncio.to_thread(services.memory_runtime_info)
 
     @app.get("/api/memory/sessions")
     async def get_memory_sessions(
@@ -55,7 +55,7 @@ def register_routes(app, services: MemoryRoutesServices):
         if services.get_memory_store() is None:
             return {
                 "sessions": [],
-                "memory": services.memory_runtime_info(),
+                "memory": await asyncio.to_thread(services.memory_runtime_info),
             }
         sessions = await asyncio.to_thread(
             services.get_memory_store().recent_sessions,
@@ -66,7 +66,7 @@ def register_routes(app, services: MemoryRoutesServices):
         )
         return {
             "sessions": sessions,
-            "memory": services.memory_runtime_info(),
+            "memory": await asyncio.to_thread(services.memory_runtime_info),
         }
 
     @app.get("/api/memory/sessions/{session_id}")
@@ -76,7 +76,7 @@ def register_routes(app, services: MemoryRoutesServices):
         session = await asyncio.to_thread(services.get_memory_store().get_session, session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="저장된 세션을 찾을 수 없습니다.")
-        return {"session": session, "memory": services.memory_runtime_info()}
+        return {"session": session, "memory": await asyncio.to_thread(services.memory_runtime_info)}
 
     @app.post("/api/experiments/compare")
     async def compare_setup_experiments(payload: ExperimentRequest) -> dict[str, Any]:

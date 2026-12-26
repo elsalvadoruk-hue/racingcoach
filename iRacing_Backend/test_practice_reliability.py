@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from drill_history import DrillHistory
 from live_drill import CornerDrill, measured_inputs
@@ -14,6 +15,23 @@ from test_practice import FOCUS, run
 
 
 class GoalTests(unittest.TestCase):
+    def test_one_comparison_scan_for_the_whole_view_with_a_mixed_attempt_history(self):
+        drill = CornerDrill()
+        drill.start(plan(), warmup=False)
+        drill.saved_pct = .24
+        drill.series = 5
+        drill.attempts = [
+            dict(n=i, origin_m=origin, series=series, time_s=10., goal_ok=ok)
+            for i, (origin, series, ok) in enumerate(
+                [(None, 5, True), (.24*L, 4, True), (.24*L+5.01, 5, True),
+                 (.24*L-5., 5, True), (.24*L, 5, False)] * 12)
+        ]
+        with patch.object(drill, '_comparable', wraps=drill._comparable) as scanned:
+            data = drill.view()
+        self.assertLessEqual(scanned.call_count, 1)
+        self.assertEqual((data['recent_count'], data['recent_ok']), (5, 2))
+        self.assertEqual([a['comparable'] for a in data['attempts']], [False, False, False, True, True]*6)
+
     def test_resaving_same_position_with_different_fuel_starts_new_comparison(self):
         drill = CornerDrill()
         drill.start(plan(), warmup=False)
@@ -93,6 +111,42 @@ class VerificationTests(unittest.TestCase):
         self.store = PracticeStore()
         self.task = self.store.start(run('a.ibt'), FOCUS)
         self.faster = run('b.ibt', full_throttle=.298, times=(9.8, 9.9, 10.0))
+
+    def test_save_failure_does_not_replace_close_or_grade_a_task_in_memory(self):
+        before = deepcopy(self.store.data)
+        with patch.object(self.store, '_save', side_effect=OSError('full')):
+            for operation in (lambda: self.store.start(self.faster, FOCUS),
+                              lambda: self.store.close(self.task['id'], 'DONE'),
+                              lambda: self.store.record(self.faster)):
+                with self.subTest(operation=operation):
+                    with self.assertRaises(OSError):
+                        operation()
+                    self.assertEqual(self.store.data, before)
+                    self.assertIs(self.store.data['tasks'][0], self.task)
+        self.assertEqual(self.store.record(self.faster)['check']['status'], 'ACHIEVED')
+
+    def test_verifying_both_active_and_finished_task_requires_one_write(self):
+        self.store.close(self.task['id'], 'DONE')
+        active = self.store.start(run('a.ibt'), FOCUS)
+        self.faster['file']['modified_at'] = time.time() + 1
+        with patch.object(self.store, '_save', wraps=self.store._save) as save:
+            view = self.store.record(self.faster)
+            self.assertEqual(view['followups'][0]['task_id'], self.task['id'])
+            self.assertEqual(view['active']['id'], active['id'])
+            self.assertEqual(save.call_count, 1)
+        self.assertEqual(active['checks'][0]['file'], self.faster['file']['name'])
+
+    def test_damaged_task_file_is_never_overwritten_by_the_next_action(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'tasks.json'
+            for damaged in (b'{"tasks":[', b'{"tasks": {}}', b'{"tasks": [30]}', b'\xff'):
+                with self.subTest(damaged=damaged):
+                    path.write_bytes(damaged)
+                    store = PracticeStore(path)
+                    with self.assertRaises(OSError):
+                        store.start(run('a.ibt'), FOCUS)
+                    self.assertEqual(path.read_bytes(), damaged)
+                    self.assertEqual(store.data, {'tasks': []})
 
     def test_conditions_or_setup_difference_blocks_confirmation(self):
         for field, value in [('fuel_l', 10), ('track_temp_c', 40), ('tire_compound', 1)]:
@@ -178,6 +232,42 @@ class RetentionTests(unittest.TestCase):
             self.assertAlmostEqual(kept['attempts'][1]['origin_m'], .24 * L)
             self.assertIsNone(loaded.error)
             self.assertEqual(loaded.view('another')['runs'], [])
+
+    def test_last_twelve_sessions_and_thirty_rows_but_every_attempt_persisted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'drills.jsonl'
+            history = DrillHistory(path)
+            try:
+                for i in range(15):
+                    history.record({'kind': 'start', 'at': i, 'id': str(i), 'plan': {'task_id': 't'}})
+                    for j in range(48):
+                        history.record({'kind': 'attempt', 'id': str(i), 'attempt': {'n': j, 'extra': [1]}})
+                    history.record({'kind': 'end', 'id': str(i), 'at': i+1, 'outcome': 'STOPPED'})
+                history.record({'kind': 'start', 'at': 20., 'id': 'other', 'plan': {'task_id': 'other'}})
+            finally:
+                history.close()
+            self.assertEqual(sum(1 for x in path.read_text(encoding='utf-8').splitlines() if x.strip()), 15*50+1)
+            for data in (history, DrillHistory(path)):
+                self.assertLessEqual(len(data.runs), 13)
+                self.assertTrue(all(len(r['attempts']) <= 30 for r in data.runs.values()))
+                view = data.view('t')['runs']
+                self.assertEqual([v['id'] for v in view], list(map(str, range(3, 15))))
+                self.assertEqual(view[0]['attempt_count'], 48)
+                self.assertEqual([row['n'] for row in view[-1]['attempts']], list(range(18, 48)))
+                view[-1]['attempts'][-1]['extra'][0] = 2
+                self.assertEqual(data.view('t')['runs'][-1]['attempts'][-1]['extra'], [1])
+                self.assertEqual(len(data.view('other')['runs']), 1)
+
+    def test_incomplete_utf8_does_not_hide_earlier_or_later_sessions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'drills.jsonl'
+            path.write_bytes(b'{"id":"1","kind":"start","at":1,"plan":{"task_id":"t"}}\n'
+                             b'{"kind":"attempt","id":"1","attempt":{"n":1}}\n'
+                             b'{"label":"\xed\x95\n'
+                             b'{"id":"2","kind":"start","at":2,"plan":{"task_id":"t"}}\n')
+            loaded = DrillHistory(path)
+            self.assertIsNotNone(loaded.error)
+            self.assertEqual([r['attempt_count'] for r in loaded.view('t')['runs']], [1, 0])
 
     def test_a_partial_last_line_does_not_destroy_earlier_attempts(self):
         with tempfile.TemporaryDirectory() as folder:

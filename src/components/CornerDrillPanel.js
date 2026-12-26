@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { practiceCommand } from '../lib/practiceCommand';
 import { Button } from './ui/button';
 import { playBeep } from '../drillBeeps';
 import PracticeDrillHistory from './PracticeDrillHistory';
@@ -50,35 +51,86 @@ export function DrillGuide() {
   );
 }
 
-export default function CornerDrillPanel({ apiBase, filename, task, corners = [] }) {
+export default function CornerDrillPanel({ apiBase, filename, task }) {
+  const scope = JSON.stringify([apiBase, filename, task?.id]);
+  return <DrillSession key={scope} apiBase={apiBase} filename={filename} task={task} />;
+}
+
+function DrillSession({ apiBase, filename, task }) {
   const labels = (task?.corners || []).map((corner) => corner.label);
-  const [label, setLabel] = useState(labels[0] || '');
+  const [selected, setLabel] = useState('');
+  const label = labels.includes(selected) ? selected : labels[0] || '';
   const [drill, setDrill] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => { setLabel(labels[0] || ''); }, [task?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
+  const [stale, setStale] = useState(false);
+  const poll = useRef(null);
+  const command = useRef(null);
   const mine = drill?.active && drill.plan?.task_id === task?.id;
+
   useEffect(() => {
-    let live = true;
-    const read = () => {
-      if (typeof fetch !== 'function') return;
-      Promise.resolve().then(() => fetch(`${apiBase}/api/drill`)).then((response) => response.json())
-        .then((data) => { if (live) setDrill(data); }).catch(() => {});
+    let disposed = false;
+    const read = async () => {
+      if (disposed || typeof fetch !== 'function' || command.current || poll.current) return;
+      const request = new AbortController();
+      poll.current = request;
+      const deadline = setTimeout(() => {
+        if (poll.current !== request) return;
+        poll.current = null;
+        request.abort();
+        setStale(true);
+      }, 3500);
+      request.signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
+      try {
+        const response = await fetch(`${apiBase}/api/drill`, { signal: request.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (poll.current !== request) return;
+        if (typeof data?.active !== 'boolean') throw new Error();
+        setStale(false);
+        setDrill(previous => !previous?.active && !data.active ? previous : data);
+      } catch {
+        if (poll.current === request) setStale(true);
+      } finally {
+        clearTimeout(deadline);
+        if (poll.current === request) poll.current = null;
+      }
     };
-    read();
+    Promise.resolve().then(read);
     const timer = setInterval(read, 1000);
-    return () => { live = false; clearInterval(timer); };
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      poll.current?.abort();
+      poll.current = null;
+      command.current?.abort();
+      command.current = null;
+    };
   }, [apiBase]);
 
   const call = async (method, path, body) => {
-    setBusy(true); setError('');
+    if (command.current) return;
+    const token = new AbortController();
+    command.current = token;
+    poll.current?.abort();
+    poll.current = null;
+    setBusy(true);
+    setError('');
     try {
-      const response = await fetch(`${apiBase}${path}`, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || '요청을 처리하지 못했습니다.');
+      const data = await practiceCommand(token, `${apiBase}${path}`, method, body);
+      if (command.current !== token) return;
+      setStale(false);
       setDrill(data);
-    } catch (failure) { setError(failure.message); } finally { setBusy(false); }
+    } catch (failure) {
+      if (command.current !== token) return;
+      if (token.signal.aborted) setStale(true);
+      else setError(failure.message);
+    } finally {
+      if (command.current === token) {
+        command.current = null;
+        setBusy(false);
+      }
+    }
   };
   const start = () => call('POST', `/api/practice/${task.id}/drill`, { filename, corner_label: label });
   const stop = () => call('DELETE', '/api/drill');
@@ -168,6 +220,7 @@ export default function CornerDrillPanel({ apiBase, filename, task, corners = []
           <Button variant="outline" type="button" disabled={busy} onClick={stop} className="w-fit border px-3 py-2 text-sm">구간 연습 끝내기</Button>
         </>
       )}
+      {stale && <p role="status" className="text-sm text-warning">연습 상태를 다시 확인하고 있습니다. 화면의 마지막 기록이 실제 진행과 다를 수 있습니다.</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
       <PracticeDrillHistory apiBase={apiBase} taskId={task?.id} revision={mine ? drill.serial : 0} />
       <DrillGuide />

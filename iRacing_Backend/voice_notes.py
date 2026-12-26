@@ -134,12 +134,48 @@ class VoiceNoteStore:
         return [self.decode(row) for row in rows]
 
     def formation_notes(self, identity=None):
-        """User-authored text only; no sample trails or assistant replies."""
+        """Keep only the user text and identity needed to match a formation briefing."""
         if not self.available:
             return []
+        notes = []
         with self.connect() as db:
-            rows = db.execute(f"SELECT {self.COLUMNS} FROM voice_notes WHERE source IN ('TEXT','VOICE') ORDER BY updated_at DESC LIMIT 200").fetchall()
-        return [self.decode(row) for row in rows]
+            rows = db.execute("SELECT id,created_at,updated_at,text,source,context_json FROM voice_notes "
+                              "WHERE source IN ('TEXT','VOICE') ORDER BY updated_at DESC LIMIT 200")
+            for row in rows:
+                try:
+                    context = json.loads(row['context_json'])
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(context, dict) and isinstance(context.get('identity'), dict):
+                    notes.append(dict(id=row['id'], created_at=row['created_at'], updated_at=row['updated_at'],
+                                      text=row['text'], source=row['source'],
+                                      context=dict(identity=context['identity'], game=context.get('game'))))
+        return notes
+
+    def reminder_notes(self):
+        """Same 100-note window as list(100), projected for repeated-feeling reminders."""
+        if not self.available:
+            return []
+        notes = []
+        with self.connect() as db:
+            # Limit first. Filtering before the limit would revive older remarks.
+            # Skip the large telemetry contexts of automatic reports entirely.
+            rows = db.execute("SELECT text,source,feeling_json,context_json FROM voice_notes "
+                              "WHERE rowid IN (SELECT rowid FROM voice_notes ORDER BY created_at DESC LIMIT 100) "
+                              "AND source!='AUTO_REPORT' AND feeling_json!='[]' ORDER BY created_at DESC")
+            for row in rows:
+                try:
+                    tags = json.loads(row['feeling_json'])
+                    context = json.loads(row['context_json'])
+                except (ValueError, RecursionError):
+                    continue
+                snapshot = context.get('snapshot') if isinstance(context, dict) else None
+                if not isinstance(snapshot, dict) or not isinstance(tags, list) or not tags:
+                    continue
+                brief = {k: snapshot.get(k) for k in ('run_id', 'lap_number', 'distance_pct')}
+                notes.append(dict(text=row['text'], source=row['source'], feelings=tags,
+                                  context={'snapshot': brief}))
+        return notes
 
     def recents(self, note_ids):
         """Sample trails for the few notes that can actually match a file."""

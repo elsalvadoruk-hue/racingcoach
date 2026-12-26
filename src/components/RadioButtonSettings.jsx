@@ -122,6 +122,7 @@ function Editor({ apiBase, audio }) {
   const [edits, setEdits] = useState({});
   const draft = edits[selected] || config?.rows.find(r => r.id === selected);
   const dirty = Boolean(edits[selected]);
+  const rows = config?.rows;
   const [topics, setTopics] = useState(null);
   const [topicError, setTopicError] = useState('');
   const [names, setNames] = useState({});
@@ -143,7 +144,9 @@ function Editor({ apiBase, audio }) {
     mounted.current = true;
     const controller = new AbortController();
     buttonRequest(apiBase, '', undefined, controller.signal).then(data => {
-      setConfig(data); setNames(old => ({ ...old, ...data.names })); setSelected(data.rows[0]?.id);
+      if (controller.signal.aborted) return;
+      setConfig(data); setNames(old => ({ ...old, ...data.names }));
+      setSelected(data.rows[0]?.id);
     }).catch(e => { if (!controller.signal.aborted) setNotice(e.message); });
     return () => { mounted.current = false; controller.abort(); };
   }, [apiBase]);
@@ -214,7 +217,10 @@ function Editor({ apiBase, audio }) {
         && r.keys.some(k => k.code === binding.code));
       const row = candidates.find(r => r.scope === selectedGame) || candidates.find(r => r.scope === 'both');
       setCapture(null);
-      if (row) { select(row); listen(row); } else setNotice(`${binding.label}에 연결된 무전이 없습니다.`);
+      if (row) {
+        select(row);
+        listen(row);
+      } else setNotice(`${binding.label}에 연결된 무전이 없습니다.`);
       return;
     }
     const keys = capture === 'add' ? draft.keys.filter(k => k.code !== binding.code) : [];
@@ -289,15 +295,16 @@ function Editor({ apiBase, audio }) {
       <Button size="sm" variant="ghost" className="ml-auto" disabled={!config?.rows.length || busy} onClick={() => setCapture('test')}>저장한 키 테스트</Button>
     </div>
     {capture && <div role="status" className="flex flex-wrap items-center gap-2 rounded-md border p-2">
-      <strong>{inputChoices.length ? '함께 감지된 입력 중 하나를 선택하세요.' : (capture === 'test' ? '테스트할 키' : '연결할 키 또는 휠 버튼') + '를 눌러 주세요.'}</strong>
+      <strong>{inputChoices.length ? '함께 감지된 입력 중 하나를 선택하세요.' : capture === 'test'
+        ? '테스트할 키를 눌러 주세요.' : '연결할 키 또는 휠 버튼을 눌러 주세요.'}</strong>
       {inputChoices.map(binding => <Button key={binding.code} size="sm" onClick={() => captured.current(binding)}>{binding.label}</Button>)}
       <Button className="ml-auto" size="sm" variant="outline" onClick={() => setCapture(null)}>입력 취소</Button>
     </div>}
     <div className="radio-button-columns">
       <section aria-label="저장한 버튼" className="radio-button-list">
-        <h3>내 버튼 {config?.rows.length ?? ''}</h3>
+        <h3>내 버튼 {rows?.length ?? ''}</h3>
         <Button size="sm" variant="outline" onClick={addEmpty}><Plus data-icon="inline-start" />버튼 추가</Button>
-        <div className="radio-button-rows">{config?.rows.map(saved => {
+        <div className="radio-button-rows">{rows?.map(saved => {
           const r = edits[saved.id] || saved;
           return <div key={r.id} className="flex items-center gap-1">
             <Button variant={selected === r.id ? 'secondary' : 'ghost'} aria-pressed={selected === r.id} className="radio-button-row min-w-0 flex-1" onClick={() => select(r)}>
@@ -310,7 +317,8 @@ function Editor({ apiBase, audio }) {
       </section>
       <section aria-label="버튼 편집" className="radio-button-edit">
         {draft ? <>
-          <div className="flex items-end gap-2"><Field><FieldLabel htmlFor="radio-button-name">버튼 이름</FieldLabel><Input id="radio-button-name" maxLength={80} value={draft.name} onChange={e => update({ name: e.target.value })} /></Field>
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:flex sm:items-end">
+            <Field className="col-span-2"><FieldLabel htmlFor="radio-button-name">버튼 이름</FieldLabel><Input id="radio-button-name" maxLength={80} value={draft.name} onChange={e => update({ name: e.target.value })} /></Field>
             <NativeSelect aria-label="적용 게임" value={draft.scope} onChange={e => update({ scope: e.target.value })}>{Object.entries(games).map(([id, label]) =>
               <option key={id} value={id} disabled={id === 'iracing' && draft.items.includes('energy_remaining')}>{label}</option>)}</NativeSelect>
             <Switch aria-label="버튼 사용" checked={draft.enabled} onCheckedChange={enabled => update({ enabled })} /></div>
@@ -347,8 +355,9 @@ function Editor({ apiBase, audio }) {
         const copy = {...draft, id: crypto.randomUUID(), name: (draft.name + ' 복사').slice(0, 80), keys: []};
         persist([...config.rows, copy], copy);
       }}><Copy data-icon="inline-start" />복제</Button>
-      {clash && <span className="text-sm">‘{clash.name}’에서 사용 중</span>}
-      <Button className="ml-auto" disabled={busy || !dirty || !draft?.name.trim()} onClick={() => commit(draft, Boolean(clash))}>{clash ? '키 옮기고 저장' : '저장'}</Button>
+      {clash && <span className="text-sm">‘{clash.name}’에서 사용 중 · 키를 옮길 수 있습니다.</span>}
+      <Button className="ml-auto" disabled={busy || !dirty || !draft?.name.trim()}
+        onClick={() => commit(draft, Boolean(clash))}>{clash ? '키 옮기고 저장' : '저장'}</Button>
     </div>
   </fieldset>;
 }
@@ -359,7 +368,7 @@ export default function RadioButtonSettings({ apiBase, audio }) {
   return <><Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button size="sm" variant="outline"><Gamepad2 data-icon="inline-start" />무전 버튼 설정</Button></DialogTrigger>
     <DialogContent className="radio-button-dialog">
-      <DialogHeader><DialogTitle>무전 버튼 설정</DialogTitle><DialogDescription>버튼에 질문을 담으세요. 주행 중 누르면 그때의 기록으로 답합니다.</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>무전 버튼 설정</DialogTitle><DialogDescription>키보드나 휠 버튼에 질문을 연결하세요.</DialogDescription></DialogHeader>
       {open && <Editor apiBase={apiBase} audio={audio} />}
     </DialogContent>
   </Dialog>

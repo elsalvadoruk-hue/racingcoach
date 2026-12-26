@@ -386,6 +386,13 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('13점', result['note']['reply'])
         self.assertIn('4점', result['note']['reply'])
 
+    async def test_incident_answer_uses_the_next_limit(self):
+        for points, left in ((13, '4점'), (20, '5점')):
+            self.live.radio = SimpleNamespace(metadata={'incident_limit':25, 'incident_penalty':17})
+            self.context['snapshot']['incidents'] = points
+            result = await self.service.ask(LocalQuestion(owner='test-owner', capture_id=f'capture-{points}', text='인시던트 몇 점이야'))
+            self.assertIn(f'한도까지 {left}', result['note']['reply'])
+
     async def test_microphone_test_without_game_saves_diagnostics(self):
         app, router = FastAPI(), APIRouter()
         service = register(router, self.coach, self.buttons)

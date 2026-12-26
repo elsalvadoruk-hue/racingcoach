@@ -716,9 +716,13 @@ def validate_csv(raw: bytes) -> dict[str, Any]:
 
 
 def load_catalog(path: Path) -> dict[str, Any]:
-    payload = load_json(path)
-    if not payload:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         payload = {}
+    if not isinstance(payload, dict) or any(key in payload and not isinstance(payload[key], dict)
+                                            for key in ("laps", "context_scans")):
+        raise ValueError("Garage61 목록 형식이 잘못되었습니다.")
     if not isinstance(payload.get("laps"), dict):
         payload["laps"] = {}
     if not isinstance(payload.get("context_scans"), dict):

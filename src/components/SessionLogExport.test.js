@@ -57,11 +57,18 @@ test('sending opens a window for the note, sends only on its button, and can be 
   await userEvent.click(screen.getByRole('button', { name: '보내기' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('로그를 보내지 못했습니다.');
   expect(screen.getByLabelText('함께 보낼 메모')).toHaveValue('12랩쯤 연료 안내가 달랐음');
+  await userEvent.click(screen.getByRole('button', { name: '취소' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  await userEvent.click(screen.getByRole('button', { name: /주행 로그 보내기/ }));
+  expect(screen.getByLabelText('함께 보낼 메모')).toHaveValue('12랩쯤 연료 안내가 달랐음');
+  expect(sendCalls()).toBe(1);
   await userEvent.click(screen.getByRole('button', { name: '보내기' }));
   expect(await screen.findByRole('status')).toHaveTextContent('주행의 로그를 보냈습니다.');
   expect(fetchMock).toHaveBeenLastCalledWith(`http://api/api/session-logs/${session.run_id}/send`, expect.objectContaining({
     method: 'POST', body: JSON.stringify({ questions: false, note: '12랩쯤 연료 안내가 달랐음' }) }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  await userEvent.click(screen.getByRole('button', { name: /주행 로그 보내기/ }));
+  expect(screen.getByLabelText('함께 보낼 메모')).toHaveValue('');
 });
 
 test('offers no send button when no receiving address is set up', async () => {
@@ -70,4 +77,16 @@ test('offers no send button when no receiving address is set up', async () => {
   expect(await screen.findByRole('button', { name: /주행 로그 파일 받기/ })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /주행 로그 보내기/ })).toBeNull();
   expect(screen.queryByLabelText('함께 보낼 메모')).toBeNull();
+});
+
+test('manual sharing explains the recipient and the exact scope before consent', async () => {
+  jest.spyOn(global, 'fetch').mockImplementation(url => Promise.resolve(url.endsWith('/auto')
+    ? { ok: true, json: async () => ({ enabled: false, available: true, sent: 0, recent: [] }) }
+    : { ok: true, json: async () => ({ sessions: [session], send_available: true }) }));
+  render(<SessionLogExport apiBase="http://api" />);
+  await screen.findByRole('button', { name: /주행 로그 보내기/ });
+  expect(screen.getByText(/앱을 만든 사람의 Google Drive에 전달됩니다/)).toBeVisible();
+  expect(screen.getByText(/드라이버 이름은 .*Driver 번호/)).toBeVisible();
+  expect(screen.getByText(/들어가지 않는 것/)).toHaveTextContent(/음성.*IBT.*Google 키.*Garage61 토큰.*폴더 경로/);
+  expect(screen.queryByText(/개인 엔지니어/)).not.toBeInTheDocument();
 });

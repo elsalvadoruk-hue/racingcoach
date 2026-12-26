@@ -76,6 +76,12 @@ class ShareVoiceAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'연결되지 않은'):
             copy_public_voice_assets(self.source,self.out,self.folders)
 
+    def test_private_storage_cannot_be_approved_by_a_voice_manifest(self):
+        self.files['data/radio_audio/personal-engineer/notes.jsonl'] = '0' * 64
+        self.save_manifest()
+        with self.assertRaisesRegex(ValueError, '개인 파일'):
+            copy_public_voice_assets(self.source, self.out, self.folders)
+
     def test_public_project_references_do_not_hide_private_markers(self):
         from app_update import REPO
         owner, repository = REPO.split('/', 1)

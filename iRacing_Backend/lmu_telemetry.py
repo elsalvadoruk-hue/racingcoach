@@ -368,7 +368,7 @@ class LmuTelemetryReader:
             if axis is not None:
                 first, last = (int(np.searchsorted(axis, stamp)) for stamp in (start, end))
                 sample = distance[first:last]
-                if start < axis[0] - 1e-6 or end > axis[-1] + (axis[1] - axis[0]) + 1e-6:
+                if len(axis) < 2 or start < axis[0] - 1e-6 or end > axis[-1] + (axis[1] - axis[0]) + 1e-6:
                     status = "INCOMPLETE"
                 elif len(sample) < 2 or not np.all(np.isfinite(sample)):
                     status = "INCOMPLETE"
@@ -385,7 +385,7 @@ class LmuTelemetryReader:
         with self._connection() as connection:
             return self._summary(connection, self._tables(connection))
 
-    def _summary(self, connection, tables) -> LmuTelemetrySummary:
+    def _summary(self, connection, tables, *, axes=None) -> LmuTelemetrySummary:
         specs = self._specs(connection, tables)
         metadata = self._metadata(connection, tables)
         counts = {name: int(connection.execute(
@@ -400,6 +400,8 @@ class LmuTelemetryReader:
         if dist_spec and gps_spec and dist_spec.unit == "m" and gps_spec.unit == "s":
             distance = self._channel(connection, tables, dist_spec.name)
             gps = self._channel(connection, tables, gps_spec.name)
+            if axes is not None:
+                axes.update(gps=gps, distance=distance)
             clock_proof = self.verified_clock_prefix(gps, gps_spec.frequency_hz)
             if len(gps) and math.isfinite(gps[0]) and len(distance) >= 2:
                 axis = gps[0] + np.arange(len(distance)) / dist_spec.frequency_hz

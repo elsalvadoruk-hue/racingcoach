@@ -68,6 +68,10 @@ class PipelineDiagnosticsTests(unittest.TestCase):
                              'driving_observations.py', 'race_engineer.py'}.issubset(accessed))
             self.assertTrue({'lmu_python_reader.py', 'lmu_irsdk.py', 'lmu_sdk_layout.py',
                              'voice_notes.py', 'live_reporting.py'}.issubset(accessed))
+            self.assertTrue({'fuel_projection.py', 'field_timing.py', 'formation_archive.py', 'live_pit.py',
+                             'tire_overlay_control.py', 'pressure_advice.py', 'recent_observations.py',
+                             'history.py', 'weather_panel.py',
+                             'timing_log.py', 'voice_alerts.py'}.issubset(accessed))
             self.assertTrue({'live_delay_probe.py', 'live_formation.py', 'radio_button_input.py', 'wheel_input.py', 'radio_buttons.py', 'asgi_watchdog.py',
                              'application_runtime.py', 'speech_shortcuts.py', 'speech_timing.py',
                              'speech_window_cache.py', 'local_speech.py', 'local_question_dialogue.py',
@@ -276,6 +280,55 @@ class SessionTreeTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result, allow_nan=False))
         d.observe('next', 'iracing', 3., 102., 3., .01, gc_window=w)
         self.assertFalse(any(d.full_gc_summary().values()))
+
+    def test_gc_start_classifies_only_fixed_work_and_keeps_original_totals(self):
+        from types import FunctionType
+        from live_pipeline_diagnostics import GCWindow
+        w, d = GCWindow(), PipelineDiagnostics()
+        d.observe('run', 'iracing', 1., 100., 1., .04, gc_window=w)
+
+        def at_start(window):
+            window('start', {'generation': 2})
+
+        tasks = {'tire_reader.pressure_advice': 'tire_advice',
+                 'tire_reader.history': 'tire_history', 'tire_overlay_control': 'tire_overlay',
+                 'formation_archive': 'formation_history', 'session_health': 'session_health',
+                 'traffic_log': 'traffic_log', 'timing_log': 'timing_log',
+                 'fastapi.routing': 'asgi', 'voice_coach': 'radio',
+                 'unknown_module': 'other_thread', 'private-driver-name': 'other_thread'}
+
+        def worker():
+            for module in tasks:
+                FunctionType(at_start.__code__, {'__name__': module})(w)
+                w('stop', {'generation': 2})
+        t = threading.Thread(target=worker, name='private-thread-name')
+        t.start()
+        t.join(2)
+        self.assertEqual([e[-1] for e in w.events], list(tasks.values()))
+        d.observe('run', 'iracing', 2., 101., 2., .01, gc_window=w)
+        result = d.full_gc_summary()
+        self.assertEqual(result['other_thread'], len(tasks))
+        self.assertEqual(sum(result['other_thread_tasks'].values()), len(tasks)-2)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertNotIn('private', str(w.events))
+
+    def test_gc_module_probe_is_bounded_optional_and_skips_generations_zero_and_one(self):
+        from live_pipeline_diagnostics import GCWindow
+        w = GCWindow()
+        w.reader = -1
+        with patch('live_pipeline_diagnostics._module_at', return_value='private') as check:
+            for generation in (0, 1):
+                w('start', {'generation': generation})
+                w('stop', {'generation': generation})
+            check.assert_not_called()
+            w('start', {'generation': 2})
+            w('stop', {'generation': 2})
+            self.assertLessEqual(check.call_count, 24)
+        with patch('live_pipeline_diagnostics._module_at', side_effect=RuntimeError('unavailable')):
+            w('start', {'generation': 2})
+            w('stop', {'generation': 2})
+        self.assertEqual([e[-1] for e in w.events], [None, None, 'other_thread', 'other_thread'])
+        self.assertEqual(w.full[3], 2)
 
     def test_completed_totals_and_site_are_separate_from_radio_snapshots(self):
         from live_pipeline_diagnostics import GCWindow, ReadWait

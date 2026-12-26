@@ -56,7 +56,8 @@ class VoicePieceTests(unittest.TestCase):
             make_release_assets.make_voice("1.4.0", files, self.read, self.base / "out", None)
 
     def test_new_voice_paths_must_match_the_app_download_folders(self):
-        for path in ('iRacing_Backend/spotter_audio/blue.mp3', 'data/unknown/blue.mp3'):
+        for path in ('iRacing_Backend/spotter_audio/blue.mp3', 'data/unknown/blue.mp3',
+                     'data/radio_audio/model.onnx', 'data/short_radio/engineer-models/profile.json'):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, '음성 경로'):
                 make_release_assets.make_voice('2.6.4', {path: 'x'}, self.read, self.base / 'out', None)
         self.assertFalse((self.base / 'out').exists())
@@ -187,6 +188,42 @@ class AppAssetTests(unittest.TestCase):
 
 
 class RuntimeAssetTests(unittest.TestCase):
+    def test_app_and_setup_exclude_retired_files_and_reject_replaced_stock_audio(self):
+        import audit_git
+        from test_make_patch import write
+        root = self.root
+        stock = next(iter(audit_git.BUNDLED_RADIO))
+        normal = {'iRacing_Backend/backend_api.py': 'APP_VERSION = "3.0.0"\n',
+                  'iRacing_Backend/race_engineer.py': '# race radio\n',
+                  'iRacing_Backend/test_engineer_variation.py': 'laps = []\n',
+                  'iRacing_Backend/test_control_recommendations.py': 'from test_engineer_variation import laps\n',
+                  'src/components/RadioButtonSettings.jsx': '// radio controls\n',
+                  'scripts/drive_audit/races.py': '# race audit\n',
+                  'package.json': '{"version":"3.0.0"}', stock: (audit_git.ROOT / stock).read_bytes()}
+        stale = ['iRacing_Backend/engineer_service.py', 'iRacing_Backend/requirements_engineer.txt',
+                 'iRacing_Backend/test_corner_mark_button.py', 'scripts/drive_audit/engineer.py',
+                 'src/lib/radioOnset.js', 'src/lib/radioUsage.js', 'src/lib/radioOnset.test.js', 'src/lib/radioUsage.test.js',
+                 'src/components/RadioButtonSettings.mark.test.jsx', 'manual/개인-엔지니어.md', 'manual/개인-무전-확장-기획.md',
+                 'scripts/engineer_previews.py', 'public/engineer-demo/A-short.mp3',
+                 'data/personal-engineer.json', 'public/engineer-models/profile.json']
+        write(root, {**normal, **dict.fromkeys(stale, b'private'), 'build/index.html': 'screen',
+                     'build/engineer-demo/LICENSE.txt': 'old', 'build/engineer-demo/extra.wav': b'private',
+                     'build/personal-engineer/history.jsonl': 'private', 'build/model.onnx': b'private'})
+        runtime = self.archive(), {'extracted_bytes': len(self.names)}
+        with patch('launch_app.build_is_current', return_value=True), \
+                patch.object(make_release_assets, 'git_files', return_value=[*normal, *stale]), \
+                patch.object(make_release_assets, 'runtime_archive', return_value=runtime), \
+                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='')):
+            setup = make_release_assets.make_setup(root, root / 'out')
+            for path in (setup, root / 'out/racingcoach-app-3.0.0.zip'):
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual({n for n in archive.namelist() if '/runtime/' not in n},
+                                     {'racingcoach-3.0.0/' + name for name in (*normal, 'build/index.html')})
+            (root / stock).write_bytes(b'private')
+            with self.assertRaisesRegex(ValueError, '내장 안내'):
+                make_release_assets.make_app(root, root / 'bad')
+            self.assertFalse((root / 'bad').exists())
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

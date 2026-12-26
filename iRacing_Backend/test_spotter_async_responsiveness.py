@@ -26,6 +26,33 @@ class FakeSocket:
 
 
 class SpotterAsyncResponsivenessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fast_stream_does_not_wait_for_heartbeat_to_publish_a_new_or_withdrawn_cue(self):
+        sequence = []
+        changes = iter([(1, None), (1, None), (2, 2), (2, 2), (2, None), (2, None)])
+        ticks = []
+
+        def snapshot(**kwargs):
+            view = original()
+            if 'should_publish' not in kwargs:
+                return view
+            try:
+                serial, cue = next(changes)
+            except StopIteration:
+                raise WebSocketDisconnect()
+            view['drill'] = {'active': True, 'serial': serial, 'cue_serial': cue}
+            ticks.append(serial)
+            return view if kwargs['should_publish'](view) else None
+
+        class Collect(FakeSocket):
+            async def send_json(self, value):
+                if value['type'] == 'spotter':
+                    sequence.append((len(ticks), value['drill']['cue_serial']))
+
+        app, stream, original = self.app(snapshot)
+        with patch('voice_coach.time', SimpleNamespace(monotonic=lambda: 1.0)):
+            await stream(Collect())
+        self.assertEqual(sequence, [(1, None), (3, 2), (5, None)])
+
     async def test_stream_and_health_survive_busy_background_and_http_workers(self):
         app, stream, _ = self.app()
         # Use a private event loop's only default worker, as a long file read would.

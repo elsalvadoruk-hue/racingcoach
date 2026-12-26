@@ -6,6 +6,7 @@ from overlay_cards import SessionCards
 from overlay_studio import number, selected_modules, select_modules
 
 READ_S = 6.
+MIN_READ_S = 3.
 REPLACE_S = 8.
 STRAIGHT_S = 2.
 PREVIEW_S = 2.
@@ -85,8 +86,14 @@ class CoachingPresentation:
         selected = selected_modules(config, session)
         if not selected:
             return {'state': 'empty', 'layout': {'ids': [], 'waiting': 'empty'}, 'items': {}}
-        if any(at-row['at'] > EXPIRE_S for row in self.pending):
-            self.pending = deque((row for row in self.pending if at-row['at'] <= EXPIRE_S), maxlen=32)
+        lap = number(sample.get('lap_number'))
+        progress = lap + pct if lap is not None and pct is not None else None
+        def current(row):
+            if progress is not None and row.get('progress') is not None:
+                return 0 <= progress - row['progress'] < 1
+            return at - row['at'] <= EXPIRE_S
+        if any(not current(row) for row in self.pending):
+            self.pending = deque((row for row in self.pending if current(row)), maxlen=32)
         passed = view.get('corner_pass') or {}
         end = number(passed.get('exit_at'))
         if config.get('timing') == 'pass' and passed.get('clean') is True and end is not None and 0 <= at-end <= 30:
@@ -97,6 +104,7 @@ class CoachingPresentation:
                 delta = number(feedback.get('delta_s')) if feedback.get('corner_id') == passed.get('id') else None
                 candidate = self.capture(dashboard, config, session, 'after', end, event, delta, passed.get('call') or passed.get('id'))
                 if candidate:
+                    candidate['progress'] = progress
                     self.pending.append(candidate)
         lap_event = (view.get('session_events') or {}).get('lap') or {}
         lap_at = number(lap_event.get('at')) if isinstance(lap_event, dict) else None
@@ -113,14 +121,15 @@ class CoachingPresentation:
             self.straight_at = None
             # An interrupted message rejoins the corner group. Newer corners can
             # then take priority on the next straight instead of queuing stale cards.
-            if self.active and at-self.active['started'] < READ_S and self.active['event']:
+            if self.active and at-self.active['started'] < self.active.get('read_s', READ_S) and self.active['event']:
                 self.pending.append(self.active)
             self.active = None
             return {'state': 'busy', 'layout': {'ids': [], 'waiting': 'straight'}, 'items': {}}
         if self.straight_at is None:
             self.straight_at = at
         settled = session == 'formation' or at-self.straight_at >= STRAIGHT_S-1e-6
-        enough = clearance is None or clearance >= READ_S+PREVIEW_S
+        read_s = READ_S if clearance is None or not self.pending else min(READ_S, clearance-PREVIEW_S)
+        enough = clearance is None or clearance >= PREVIEW_S + (MIN_READ_S if self.pending else READ_S)
         can_replace = self.last_started is None or at-self.last_started >= REPLACE_S
         if settled and enough and can_replace:
             candidate = None
@@ -136,9 +145,9 @@ class CoachingPresentation:
                 phase = 'formation' if session == 'formation' else 'before'
                 candidate = self.capture(dashboard, config, session, phase, at, None)
             if candidate:
-                self.active = {**candidate, 'started': at}
+                self.active = {**candidate, 'started': at, 'read_s': read_s}
                 self.last_started = at
-        if self.active and at-self.active['at'] <= EXPIRE_S:
+        if self.active and current(self.active):
             return {'state': 'holding', **self.active}
         return {'state': 'waiting', 'layout': {'ids': [], 'waiting': 'straight'}, 'items': {}}
 

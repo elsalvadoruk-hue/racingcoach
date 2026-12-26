@@ -43,6 +43,63 @@ beforeEach(() => {
 });
 afterEach(() => { Object.assign(global, original); jest.useRealTimers(); });
 
+test('a synchronous socket open failure stays silent and retries no faster than the normal interval', async () => {
+  global.WebSocket.mockImplementationOnce(() => { throw new Error('local stream starting'); })
+    .mockImplementationOnce(() => { throw new Error('still starting'); });
+  const view = renderHook(() => useSpotter('http://test', audio, { recordDelivery: record }), { wrapper });
+  await act(async () => view.result.current.toggle());
+  expect(global.WebSocket).toHaveBeenCalledTimes(1);
+  await advance(999);
+  expect(global.WebSocket).toHaveBeenCalledTimes(1);
+  await advance(1);
+  await advance(999);
+  expect(global.WebSocket).toHaveBeenCalledTimes(2);
+  await advance(1);
+  expect(global.WebSocket).toHaveBeenCalledTimes(3);
+  expect(audio.play).not.toHaveBeenCalled();
+  send(frame(true, { type: 'ready', occupied: true, raw_state: 2, state: 2, current_key: 'left' }));
+  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
+  view.unmount();
+  await advance(3100);
+  expect(global.WebSocket).toHaveBeenCalledTimes(3);
+});
+
+test('a synchronous socket close failure cannot prevent a silent recovery or revive the old socket', async () => {
+  const view = await setup();
+  const old = sockets[0];
+  old.close.mockImplementation(() => { throw new Error('lost socket'); });
+  act(() => old.onerror());
+  expect(audio.play).not.toHaveBeenCalled();
+  await advance(1000);
+  expect(sockets).toHaveLength(2);
+  const ready = frame(true, { type: 'ready', occupied: true, raw_state: 2, state: 2, current_key: 'left' });
+  send(ready, old);
+  expect(audio.play).not.toHaveBeenCalled();
+  send(ready);
+  expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left']);
+  view.unmount();
+});
+
+test.each(['null', 'json', 'non-list', 'bad event', 'compact data'])(
+  'a malformed %s frame withdraws old evidence and fresh explicit directions recover', async kind => {
+    const view = await setup();
+    const old = sockets[0];
+    send(frame(true, { type: 'ready', occupied: true, raw_state: 2, state: 2, current_key: 'left' }));
+    const first = audio.play.mock.calls[0][2].valid;
+    expect(first()).toBe(true);
+    if (kind === 'null') send(null, old);
+    if (kind === 'json') act(() => old.onmessage({ data: '{' }));
+    if (kind === 'non-list') send(frame(true, { events: {} }), old);
+    if (kind === 'bad event') send(frame(true, { events: [null] }), old);
+    if (kind === 'compact data') send(frame(true, { type: 'ready', compact: true, radio: { traffic: { rows: [null] } } }), old);
+    expect(first()).toBe(false);
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    await advance(1000);
+    send(frame(true, { type: 'ready', occupied: true, raw_state: 2, state: 2, current_key: 'left' }));
+    expect(audio.play.mock.calls.map(call => call[0])).toEqual(['left', 'left']);
+    view.unmount();
+  });
+
 test.each(['iracing','lmu'])('%s real source loss stays silent, expires old directions and resumes fresh calls', async game => {
   activeGame=game;
   health.mockResolvedValue({ok:true,status:200,json:async()=>live({connected:false,state:'WAITING',link_state:'DISCONNECTED',game:null,run_id:null})});
@@ -582,6 +639,47 @@ test.each(['iracing', 'lmu'])('%s side recovery pays sample age and waits for ex
   expect(options.valid()).toBe(false);
   send(leftFrame());
   expect(audio.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+test.each(['iracing', 'lmu'])('%s cannot loop a delivered recovery on aging heartbeats but a new event or real outage rearms it', async game => {
+  activeGame = game;
+  const view = await setup();
+  const oldSample = () => ({ run_id: 'run', connected: true, source_age_s: .55, events: [] });
+  send(leftFrame({ type: 'ready', radio: oldSample() }));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  const recovered = audio.play.mock.calls[0][2];
+  audio.cancelPriority.mockClear();
+  await advance(50);
+  expect(recovered.valid()).toBe(false);
+  expect(audio.cancelPriority).toHaveBeenCalledWith(3);
+  for (let i = 0; i < 4; i += 1) {
+    send(leftFrame({ radio: oldSample() }));
+    await advance(60);
+  }
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  send(leftFrame({ serial: 3, events: [{ ...leftEvent, serial: 3 }] }));
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  await advance(700);
+  send(leftFrame({ serial: 3 }));
+  expect(audio.play).toHaveBeenCalledTimes(3);
+  expect(recovered.valid()).toBe(false);
+  view.unmount();
+});
+
+test('when a recovery never started it can still be replaced by an explicitly confirmed fresh direction', async () => {
+  const view = await setup();
+  audio.play.mockResolvedValueOnce(false);
+  send(leftFrame({ type: 'ready', radio: { run_id: 'run', connected: true, source_age_s: .3, events: [] } }));
+  const failed = audio.play.mock.calls[0][2];
+  await advance(300);
+  send(leftFrame({ current_key: undefined }));
+  expect(failed.valid()).toBe(false);
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  send(leftFrame());
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  expect(audio.play.mock.calls[1][2].valid()).toBe(true);
   view.unmount();
 });
 

@@ -17,7 +17,7 @@ RECORDING_START = 1792490400.     # 2026-10-20T10:00:00Z, the synthetic recordin
 
 def frame(et, completed, invalid=False, last=0., key='session-a'):
     return {'session_key': key, 'total_laps': completed, 'telemetry_et': et, 'lap_invalidated': invalid,
-            'last_lap_time': last, 'track_name': 'Test Ring', 'car_name': 'Test GT3 #7', 'session_type_code': 1}
+            'last_lap_time': last, 'count_lap_flag': 2, 'track_name': 'Test Ring', 'car_name': 'Test GT3 #7', 'session_type_code': 1}
 
 
 class LapVerdictTests(unittest.TestCase):
@@ -34,10 +34,21 @@ class LapVerdictTests(unittest.TestCase):
     def test_each_finished_lap_is_kept_with_its_published_time(self):
         self.drive([frame(10., 0), frame(20., 0, invalid=True), frame(41., 0)])        # lap 1 voided mid-lap
         self.drive([frame(41.5, 1, invalid=True),                                        # the old flag lingers at the line
-                    frame(42., 1, last=31.416), frame(60., 1), frame(72.4, 1)])
+                    frame(42., 1, last=31.416), *[frame(t, 1, last=31.416) for t in range(43,73)]])
         self.drive([frame(73., 2), frame(73.5, 2, last=31.4)])
         verdicts = verdicts_for('Test Ring', 'Test GT3 #7', '2026-10-20T10_00_00Z', self.now[0], self.path)
         self.assertEqual(verdicts, {1: (True, 31.416), 2: (False, 31.4)})
+
+    def test_a_flag_that_drops_inside_a_counted_lap_does_not_lose_it(self):
+        # Seen in five of eight laps LMU timed: the flag reads 1 for a second or two and comes back.
+        for last_flag, kept in ((2, {1: (False, 31.)}), (1, {})):
+            self.setUp()
+            lap = [frame(10.+t, 0) for t in range(31)]
+            for item in lap[14:16]:
+                item['count_lap_flag'] = 1
+            lap[-1]['count_lap_flag'] = last_flag
+            self.drive([*lap, frame(41., 1), frame(42., 1, last=31.)])
+            self.assertEqual(verdicts_for('Test Ring', 'Test GT3 #7', '2026-10-20T10_00_00Z', self.now[0], self.path), kept)
 
     def test_a_recorded_lap_takes_the_verdict_only_with_the_same_time(self):
         verdicts = {1: (True, 31.416), 2: (False, 31.4)}
@@ -71,10 +82,11 @@ class RecordingTests(unittest.TestCase):
         lap_time = round(LAP_S, 3)
         # Every lap the same time, so the published time never changes: it is read after the wait.
         for completed, invalid in ((2, False), (3, True)):
-            watch.observe(frame(completed * 40., completed - 1, last=lap_time))
-            watch.observe(frame(completed * 40. + 5, completed - 1, invalid=invalid, last=lap_time))
-            watch.observe(frame(completed * 40. + 30, completed, last=lap_time))
-        watch.observe(frame(3 * 40. + 40, 3, last=lap_time))
+            start = 80. + (completed-2)*lap_time
+            for second in range(int(lap_time)+1):
+                watch.observe(frame(start+second, completed-1, invalid=invalid and second>=5, last=lap_time))
+        watch.observe(frame(80.+2*lap_time, 3, last=lap_time))
+        watch.observe(frame(90.+2*lap_time, 3, last=lap_time))
         with patch.dict(os.environ, {'IRACING_LMU_LAP_VERDICTS_PATH': str(store),
                                      'IRACING_LMU_STEERING_PATH': str(folder / 'steering.json')}):
             laps = {lap.lap_number: (lap.status, lap.invalid_reason) for lap in LmuIbtReader(path).parse().laps}

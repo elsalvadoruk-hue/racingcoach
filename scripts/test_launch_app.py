@@ -554,6 +554,67 @@ class SourceBuildProducerTests(unittest.TestCase):
         runtime.assert_not_called()
 
 
+class BuildBackupTests(unittest.TestCase):
+    def test_independent_directory_allocation_is_not_a_file_difference(self):
+        # NTFS may allocate a different amount of space to a copied index.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folder = root / 'build' / 'static' / 'media'
+            folder.mkdir(parents=True)
+            (folder / 'asset.svg').write_bytes(b'<svg/>')
+            capture = launch_app._tree_state
+
+            def read_tree(path):
+                state = capture(path)
+                if path == root / 'build':
+                    state['static/media']['bytes'] = 65536
+                elif path.name == 'output':
+                    state['static/media']['bytes'] = 81920
+                return state
+
+            with patch.object(launch_app, '_tree_state', side_effect=read_tree):
+                backup = launch_app.backup_active_build(root, root / 'backups')
+                self.assertEqual(backup['active'], read_tree(root / 'build'))
+                self.assertEqual(backup['outputs'], read_tree(Path(backup['output'])))
+            self.assertNotEqual(backup['outputs']['static/media']['bytes'], backup['active']['static/media']['bytes'])
+            self.assertEqual(launch_app._content_state(backup['outputs']), launch_app._content_state(backup['active']))
+
+    def test_copy_verification_preserves_file_size_hash_mtime_and_directory_structure(self):
+        state = {'sub': dict(kind='directory', bytes=4096, mtime_ns=1),
+                 'sub/data': dict(kind='file', bytes=32, sha256='a', mtime_ns=1)}
+        expected = launch_app._content_state(state)
+        for target, change in (('sub', dict(kind='file', sha256='a')), ('sub', dict(mtime_ns=2)),
+                               ('sub/data', dict(bytes=64)), ('sub/data', dict(sha256='b')),
+                               ('sub/data', dict(mtime_ns=2))):
+            with self.subTest(target=target, change=change):
+                different = {**state, target: {**state[target], **change}}
+                self.assertNotEqual(launch_app._content_state(different), expected)
+        self.assertNotEqual(launch_app._content_state({'other': state['sub'], 'sub/data': state['sub/data']}), expected)
+        self.assertNotEqual(launch_app._content_state({'sub': state['sub']}), expected)
+
+    def test_a_corrupted_copy_with_restored_size_and_time_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            active = root / 'build' / 'index.html'
+            active.parent.mkdir()
+            active.write_bytes(b'good')
+            copy = shutil.copytree
+
+            def corrupt(src, dst, *args, **kwargs):
+                copy(src, dst, *args, **kwargs)
+                path = dst / 'index.html'
+                stamp = path.stat()
+                path.write_bytes(b'oops')
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                return dst
+
+            with patch.object(launch_app.shutil, 'copytree', side_effect=corrupt):
+                with self.assertRaisesRegex(ValueError, 'backup verification failed'):
+                    launch_app.backup_active_build(root, root / 'backups')
+            self.assertEqual(active.read_bytes(), b'good')
+            self.assertFalse(list((root / 'backups').iterdir()))
+
+
 class ProducerCleanupTests(unittest.TestCase):
     def test_explicit_stage_cli_never_promotes_or_starts_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -694,31 +755,43 @@ class UpdateLaunchTests(unittest.TestCase):
 
     def test_applied_update_installs_changed_packages_and_builds_a_source_only_screen(self):
         result = {"version": "1.5.0", "files": 3, "has_build": False, "requirements_changed": True}
-        with patch.object(launch_app.app_update, "read_pending", return_value={"version": "1.5.0"}), \
+        # A folder without .git, like an installed copy. A developer checkout never builds here.
+        with tempfile.TemporaryDirectory() as folder, patch.object(launch_app, "ROOT", Path(folder)), \
+             patch.object(launch_app.app_update, "read_pending", return_value=result), \
              patch.object(launch_app.app_update, "apply_staged", return_value=result), \
+             patch.object(launch_app.app_update, "check_staged", return_value=True), \
              patch.object(launch_app, "install_packages") as packages, \
              patch.object(launch_app, "build_is_current", return_value=False), \
              patch("install_ui.install", return_value=0) as build:
             launch_app.apply_update()
             packages.assert_called_once_with()
-            build.assert_called_once_with()
+            build.assert_called_once_with(source_root=launch_app.ROOT / ".update/app")
 
     def test_prebuilt_update_without_package_changes_only_copies(self):
         result = {"version": "1.5.0", "files": 3, "has_build": True, "requirements_changed": False}
-        with patch.object(launch_app.app_update, "read_pending", return_value={"version": "1.5.0"}), \
+        with patch.object(launch_app.app_update, "read_pending", return_value=result), \
              patch.object(launch_app.app_update, "apply_staged", return_value=result), \
+             patch.object(launch_app.app_update, "finish_staged"), \
+             patch.object(launch_app, "packages_needed", return_value=Path("nowhere")), \
              patch.object(launch_app, "install_packages") as packages, \
              patch("install_ui.install") as build:
             launch_app.apply_update()
             packages.assert_not_called()
             build.assert_not_called()
 
-    def test_a_failed_copy_still_starts_the_current_version(self):
-        with patch.object(launch_app.app_update, "read_pending", return_value={"version": "1.5.0"}), \
-             patch.object(launch_app.app_update, "apply_staged", side_effect=PermissionError("locked")), \
-             patch.object(launch_app, "install_packages") as packages:
-            launch_app.apply_update()
-            packages.assert_not_called()
+    def test_a_failed_copy_blocks_only_a_mixed_version(self):
+        for mixed in (True, False):
+            with tempfile.TemporaryDirectory() as folder, patch.object(launch_app, "ROOT", Path(folder)), \
+                 patch.object(launch_app.app_update, "read_pending", return_value={"version": "1.5.0", "has_build": True}), \
+                 patch.object(launch_app.app_update, "apply_staged", side_effect=PermissionError("locked")), \
+                 patch.object(launch_app, "install_packages") as packages:
+                (Path(folder) / ".update").mkdir()
+                if mixed:
+                    (Path(folder) / ".update/applying").write_text("{}", encoding="utf-8")
+                    self.assertRaises(RuntimeError, launch_app.apply_update)
+                else:
+                    launch_app.apply_update()
+                packages.assert_not_called()
 
 
 if __name__ == "__main__":

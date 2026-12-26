@@ -53,12 +53,15 @@ def compact(result, metadata, handling=None):
         for item in corner.get('passes') or []:
             # Conditions belong to the lap; keep them once instead of once per corner.
             if item.get('conditions') is not None:
-                conditions.setdefault(item.get('lap'), item['conditions'])
+                conditions.setdefault((item.get('lap'), tuple(item.get('sample_range') or ())), item['conditions'])
             passes.append({'corner_id': corner.get('id'), 'lap': item.get('lap'), 'time_s': item.get('time_s'),
+                           **({'sample_range': item['sample_range']} if item.get('sample_range') else {}),
                            'metrics': item.get('metrics')})
     observations = []
     for row in (handling or {}).get('observations') or []:
         entry = {key: row.get(key) for key in OBSERVATION_KEYS}
+        if row.get('sample_range'):
+            entry['sample_range'] = row['sample_range']
         entry['events'] = [{'kind': event.get('kind'), 'seconds': event.get('seconds'), 'with': event.get('with'),
                             'z_median': event.get('z_median')} for event in row.get('events') or []]
         observations.append(entry)
@@ -69,7 +72,8 @@ def compact(result, metadata, handling=None):
         'laps': [{key: lap.get(key) for key in LAP_KEYS} for lap in result.get('laps') or []],
         'corners': [{key: corner.get(key) for key in CORNER_KEYS} for corner in performance.get('corners') or []],
         'corner_passes': passes,
-        'lap_conditions': [{'lap': lap, **values} for lap, values in sorted(conditions.items(), key=lambda kv: kv[0] or 0)],
+        'lap_conditions': [{'lap': lap, **({'sample_range': list(span)} if span else {}), **values}
+                           for (lap, span), values in sorted(conditions.items(), key=lambda kv: kv[0][0] or 0)],
         'handling': None if handling is None else {
             key: handling.get(key) for key in ('method', 'coverage', 'unknown_reasons', 'steer_lag_s', 'fast_steer_rate_rad_s',
                                                'coverage_rule', 'noise_rules', 'reference_rules', 'evidence', 'source')},

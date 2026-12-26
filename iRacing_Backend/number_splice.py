@@ -175,14 +175,20 @@ LAP_VERSION = 1
 LAP_CUT = {'gap': .2, 'word_gap': .34, 'ratio': .7}   # a short pause left 0.27-0.8 s; inside a piece at most 0.33 s
 AFTER_STOP_S = .15             # after a start that ends a sentence of its own ("랩타임.")
 LAP_NUMBER = r'(?:(\d+)분 )?(\d+)초 (\d)'
+LONG_LAP_MINUTES = (10, 11, 12)
+
+
+class UnverifiedPiece(ValueError):
+    """An individual fixed take failed validation. No audio was stored."""
 
 
 class Piece:
     """One cut piece: what it says, the sentence it is cut from and which part of that it is."""
 
-    def __init__(self, key, carrier, index, says=None, kind=None, cutting=None, keep_first=0):
+    def __init__(self, key, carrier, index, says=None, kind=None, cutting=None, keep_first=0, strict=False):
         self.key, self.carrier, self.index = key, carrier, index
         self.says, self.kind, self.cutting, self.keep_first = says, kind, cutting or {}, keep_first
+        self.strict = strict
 
     @property
     def count(self):
@@ -201,6 +207,12 @@ def _sof_plan(text):
     return pieces, [AFTER_PREFIX_S] + [INSIDE_NUMBER_S] * (len(pieces) - 2)
 
 
+def _lap_head(head, *, strict=False):
+    # "랩타임. 7분": keep the voice's own pause.
+    return Piece(('lap', LAP_VERSION, 'head', head), f'{head} [pause short] 37초 2입니다.', 0,
+                 says=head, kind='lap_head', cutting=LAP_CUT, keep_first=head.count('. '), strict=strict)
+
+
 def _lap_plan(text):
     found = _lap_match(text)
     if not found:
@@ -216,12 +228,45 @@ def _lap_plan(text):
         source = f'{LAP_BASE} [pause short] {rest}'
     pieces, gaps = [], []
     if head:
-        inside = head.count('. ')            # "랩타임. 7분": the voice's own pause there is not cut
-        pieces.append(Piece(('lap', LAP_VERSION, 'head', head), f'{head} [pause short] 37초 2입니다.', 0,
-                            says=head, kind='lap_head', cutting=LAP_CUT, keep_first=inside))
+        pieces.append(_lap_head(head))
         gaps.append(AFTER_STOP_S if head.endswith('.') else 0.)
     pieces.append(Piece(('lap', LAP_VERSION, 'rest', rest), source, 1, says=rest, kind='lap_rest', cutting=LAP_CUT))
     return pieces, gaps
+
+
+def _long_rest(second, tenth):
+    # Spell out the single digit with its unit to avoid the stretched digit
+    # after a pause. Keep this carrier separate from all old lap recordings.
+    rest = f'{second}초 {tenth}입니다.'
+    source = f'{LAP_BASE} 1분 [pause short] {sino(second)}초 {sino(tenth)}입니다.'
+    return Piece(('lap', LAP_VERSION, 'long_rest', rest), source, 1,
+                 says=rest, kind='lap_rest', cutting=LAP_CUT, strict=True)
+
+
+def long_lap_pieces(scope):
+    """Only the additional spotter pieces requested for explicit offline preparation."""
+    if scope not in ('observed', 'minutes', 'full'):
+        raise ValueError('Unknown long lap preparation scope')
+    minutes = LONG_LAP_MINUTES[:2] if scope == 'observed' else LONG_LAP_MINUTES
+    pieces = [_lap_head(f'{minute}분', strict=True) for minute in minutes]
+    if scope == 'full':
+        pieces.extend(_long_rest(*divmod(i, 10)) for i in range(100))
+    return pieces
+
+
+def long_lap_plan(compact):
+    """Read-only fallback for compact completed laps. Share entire seconds and the PB introduction."""
+    found = _lap_match(compact)
+    if not found:
+        return None
+    prefix, minute, second, tenth, ending = found
+    if minute not in LONG_LAP_MINUTES or second >= 60 or ending != '입니다.':
+        return None
+    pieces = [_lap_head(prefix)] if prefix else []
+    gaps = [AFTER_STOP_S] if prefix else []
+    pieces.append(_lap_head(f'{minute}분', strict=True))
+    pieces.append(_long_rest(second, tenth) if second < 10 else _lap_plan(compact)[0][-1])
+    return pieces, gaps + [0.]
 
 
 _PATTERNS = {}
@@ -291,6 +336,15 @@ def heard_as(heard, says):
         text = re.sub(r'[\s.,!?-]', '', text).translate(DIGITS)
         return re.sub(r'\D', '', text), sorted(re.sub(r'\d', '', text))
     return parts(heard) == parts(says)
+
+
+def _long_lap_heard(heard, says):
+    """Require the unit in the right place, including the recognizer's decimal spelling."""
+    cleaned = re.sub(r'\s+', '', heard).rstrip('.')
+    if says.endswith('분'):
+        return cleaned in (says, sino(int(says[:-1])) + '분')
+    second, tenth = says[0], says[3]
+    return cleaned.translate(DIGITS) in (f'{second}초{tenth}입니다', f'{second}.{tenth}초입니다')
 
 
 def syllables(text):
@@ -371,7 +425,7 @@ class Pieces:
             except OSError:
                 pass
 
-    def hear(self, samples):
+    def hear(self, samples, *, strict=False):
         """What speech recognition hears in a piece, or None when it cannot be asked."""
         recognize = getattr(self.speech, 'recognize', None)
         if recognize is None:
@@ -381,7 +435,11 @@ class Pieces:
         padded = np.concatenate([np.zeros(3200), low, np.zeros(3200)])
         try:
             return recognize(base64.b64encode(write_wav(padded, 16000)).decode('ascii'))
-        except Exception:
+        except Exception as exc:
+            # A missing transcript is a rejected take. Service, quota and
+            # transport errors must not start another batch of billed calls.
+            if strict and not isinstance(exc, ValueError):
+                raise
             return None
 
     def make(self, role, piece, voice=None):
@@ -405,15 +463,23 @@ class Pieces:
             onset = onset_pitch(found)
             pace = len(found) / RATE / syllables(piece.says)
             near = (abs(np.log(onset / usual[0])), abs(np.log(pace / usual[1]))) if usual and onset else (0., 0.)
-            heard = self.hear(found)
+            heard = self.hear(found, strict=piece.strict)
             _selected_voice(role, voice)
-            right = heard is None or heard_as(heard, piece.says)
+            if piece.strict:
+                if heard is None:
+                    raise UnverifiedPiece('장거리 랩타임 숫자 음성을 인식하지 못했습니다.')
+                right = _long_lap_heard(heard, piece.says)
+            else:
+                right = heard is None or heard_as(heard, piece.says)
             if right and near[0] <= PITCH_SPREAD and near[1] <= RATE_SPREAD:
-                if onset:
+                if onset and not piece.strict:
                     self.remember(role, piece.kind, (onset, pace), voice=voice)
                 return found
-            fallback.append((not right, sum(near), found))
+            if not piece.strict:
+                fallback.append((not right, sum(near), found))
         if not fallback:
+            if piece.strict:
+                raise UnverifiedPiece('숫자 발음 또는 음성 조각 경계를 확인하지 못했습니다.')
             return None
         # None fit: the nearest of those heard right, else (the recognizer's habit, "방금 랩" as "방금 내") any.
         return min(fallback, key=lambda item: (item[0], item[1]))[2]

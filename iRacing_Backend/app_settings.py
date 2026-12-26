@@ -13,9 +13,11 @@ variables the rest of the app already reads. Variables that are already set win,
 so tests and one-off scripts can still point somewhere else.
 """
 import json
+import logging
 import os
 from pathlib import Path
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = Path(__file__).resolve().parent
@@ -44,14 +46,42 @@ def data_dir():
     return ROOT / 'data'
 
 
+def timing_log_dir():
+    database = os.getenv('IRACING_TUNER_DB_PATH', '').strip() or os.getenv('IRACING_MEMORY_DB_PATH', '').strip()
+    folder = Path(database).expanduser().parent if database else data_dir()
+    return Path(os.getenv('IRACING_TIMING_LOG_DIR') or folder / 'timing-logs')
+
+
 def settings_path():
     return data_dir() / SETTINGS_NAME
 
 
-def load():
+def set_aside(path):
+    """Keep a damaged file under another name, so that learning can start again. False when it is still in the way."""
+    path = Path(path)
+    for n in range(100):
+        target = path.with_name(f'{path.stem}.damaged-{int(time.time())}{f"-{n}" if n else ""}{path.suffix}')
+        if target.exists():
+            continue
+        try:
+            path.rename(target)
+        except OSError:
+            break
+        logging.getLogger('iRacingSetupTuner').warning('Damaged file kept as %s', target.name)
+        return True
+    return False
+
+
+def load(*, for_update=False):
     try:
         saved = json.loads(settings_path().read_text(encoding='utf-8'))
+        if not isinstance(saved, dict):
+            raise ValueError("설정 파일 형식이 잘못되었습니다.")
+    except FileNotFoundError:
+        saved = {}
     except (OSError, ValueError):
+        if for_update:
+            raise
         saved = {}
     result = dict(DEFAULTS)
     if isinstance(saved, dict):
@@ -71,7 +101,7 @@ def load():
 def save(values):
     """Store the settings the screen sent; unknown names are dropped. Returns what was stored."""
     with _SAVE_LOCK:
-        current = load()
+        current = load(for_update=True)
         for name in DEFAULTS:
             if name in values and values[name] is not None:
                 current[name] = values[name]

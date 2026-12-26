@@ -16,6 +16,45 @@ else:
     from overlay_studio_view import coaching, draw_coaching, content, sample_graph
 
 
+def _control_line(item):
+    """Keep the action and its numbers together. Only the context may be elided."""
+    control = item.get('control')
+    label = {'abs': 'ABS', 'tc': 'TC', 'brake_bias': 'BB'}.get(control, item.get('name', ''))
+    unit = '%' if control == 'brake_bias' else item.get('unit', '')
+    def value(n):
+        return f'{n:g}{unit}' if type(n) in (int, float) and isfinite(n) else ''
+
+    current = value(item.get('current', item.get('initial')))
+    target = value(item.get('target'))
+    corner = item.get('timing') == 'corner'
+    call = item.get('call') or ''
+    action = item.get('action')
+    if action == 'observe' or item.get('level') == 'A' or item.get('screen_only') and not item.get('setup'):
+        point = item.get('observation', '')
+        if corner:
+            point = item.get('text') or call
+        state = f'현재 {current}' if current else '현재값 미확인'
+        return f'{label} {state} · 변경 권장 없음', point, False
+    if not target:
+        state = f' 현재 {current}' if current else ''
+        return f"{label}{state} · {item.get('direction') or '설정 확인'}", '목표값 미확인', False
+
+    numbers = f'{current} → {target}' if current else f'목표 {target}'
+    if action == 'stop':
+        return f'{label} 시험 중단 · {numbers} 복귀', '여유 있을 때', True
+    if corner:
+        if item.get('level') == 'B':
+            back = value(item.get('return_if_worse'))
+            note = f' · 악화 시 {back} 복귀' if back else ''
+            return f'{label} 시험 {numbers}{note}', call, True
+        kind = '복귀' if item.get('restore') else '추천'
+        return f'{label} {kind} {numbers}', call, True
+    when = '추천'
+    if item.get('timing') == 'pit':
+        when = '예약 완료' if item.get('state') == 'reserved' else '다음 피트'
+    return f'{label} {when} {numbers}', '', True
+
+
 class OverlayRendering:
     def px(self, value):
         return round(value * self.scale)
@@ -362,32 +401,24 @@ class OverlayRendering:
         for name in ('reference','detail'):
             if name in self.live_labels:self.canvas.itemconfigure(self.live_labels[name],text='')
         self.rect(6,131,378,18,'#123039',radius=3,tags=('footer-notice',))
-        bright=age<4 and sin(age*2*pi/1.3)>=0
-        color='#00f0ff' if bright else '#b7faff'
+        main, context, actionable = _control_line(item)
+        bright = actionable and age < 4 and sin(age*2*pi/1.3) >= 0
+        color = ('#00f0ff' if bright else '#b7faff') if actionable else '#d0dde3'
         self.canvas.create_rectangle(self.x(6),self.y(131),self.x(384),self.y(149),
-                                     outline=color if age<4 else '#2d5969',width=1,tags=('footer-notice',))
-        if item.get('timing') == 'corner':
-            text = item['text']
-            size = 12
-            while size > 9 and self.font(size, True).measure(text) > self.x(366):
-                size -= 1
-            self.text(195,146,self.fit_text(text,366,size,True),size=size,color=color,bold=True,
-                      anchor='s',tags=('footer-notice',))
-            return
-        when=('예약 완료' if item.get('state')=='reserved' else '다음 피트') if item.get('timing')=='pit' else '주행 중'
-        self.text(12,145,when,size=9,color='#96d5df',anchor='sw',tags=('footer-notice',))
-        self.text(73,145,item['name'],size=10,bold=True,anchor='sw',tags=('footer-notice',))
-        unit=item.get('unit','')
-        current=item.get('current');target=item.get('target')
-        current=f'{current:g}{unit}' if type(current) in (int,float) else '—'
-        target=f'{target:g}{unit}' if type(target) in (int,float) else item.get('direction','확인')
-        # Reserve the right side by measured text width, including direction-only advice.
-        target_size=12 if type(item.get('target')) in (int,float) else 10
-        target_width=self.font(target_size,True).measure(target)/max(self.scale_x,.1)
-        arrow_x=366-target_width
-        self.text(arrow_x-18,145,current,size=10,color='muted',anchor='se',tags=('footer-notice',))
-        self.text(arrow_x,145,'→',size=10,color='muted',anchor='se',tags=('footer-notice',))
-        self.text(376,146,target,size=target_size,color=color,bold=True,anchor='se',tags=('footer-notice',))
+                                     outline=color if actionable and age<4 else '#2d5969',width=1,tags=('footer-notice',))
+        reserve = 72 if context and actionable else 0
+        size = 12
+        while size > 8 and self.font(size, True).measure(main) > self.x(364 - reserve):
+            size -= 1
+        available = 354 - self.font(size, True).measure(main) / self.scale_x
+        extra = self.fit_text(context, available, 10, True) if context and available >= 36 else ''
+        if extra != context and item.get('action') == 'observe' and item.get('timing') == 'corner':
+            phase = '탈출' if item.get('control') == 'tc' else '제동'
+            extra = self.fit_text(f"{phase} 중 반대 조향 · {item.get('call') or ''}", available, 10, True) if available >= 36 else ''
+        self.text(13 if extra else 195,140,main,size=size,color=color,bold=True,
+                  anchor='w' if extra else 'center',tags=('footer-notice',))
+        if extra:
+            self.text(377,140,extra,size=10,color='#b3ced8',bold=True,anchor='e',tags=('footer-notice',))
 
     def draw_race_result(self,now=None):
         now=monotonic() if now is None else now

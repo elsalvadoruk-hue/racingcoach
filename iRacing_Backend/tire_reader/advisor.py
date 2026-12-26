@@ -16,6 +16,9 @@ STATE_MAX_GAP_S = 6  # between consecutive readings (3 readings may span up to 1
 # that wheel has once come up to ok/high, or this many laps have passed since the start
 # or the pit exit (a tire still low by then really is low).
 WARMUP_LAPS = 2
+# Every recorded race start kept gaining 2 to 7 kPa a lap until about the fifth. 'Low' goes on
+# waiting while a lap begins with this much more pressure than the one before, never past this lap.
+RISING_KPA, RISING_LAPS = 1.5, 5
 SHORT_PHRASES = {f'pressure_{state}_{wheel}': f'{label} 타이어 압력 {word}.'
            for wheel, label in LABELS.items() for state, word in (('high', '높음'), ('low', '낮음'))}
 SHORT_PHRASES.update({f'temperature_hot_{wheel}': f'{label} 타이어 과열.' for wheel, label in LABELS.items()})
@@ -37,14 +40,17 @@ PHRASES.update(temperature_cold='타이어가 식었습니다.', tires_ok='타�
 ADVICE_PHRASES = dict(advice_garage='출발 냉간 압력 추천이 준비됐습니다. 화면을 확인해 주세요.',
     advice_next_pit='다음 피트 냉간 압력 추천이 준비됐습니다.',
     track_temp_change='노면 온도가 크게 바뀔 예정입니다. 다음 피트 압력을 확인해 주세요.')
+# Said in place of one wheel's call when others are in the same state; it never changes which call comes
+# first. Without its clip every wheel is named by itself.
+GROUP_PHRASES = dict(low='여러 타이어의 압력이 낮습니다.', high='여러 타이어의 압력이 높습니다.')
 ADVICE_SHORT_PHRASES = dict(advice_garage='출발 압력 추천 준비.', advice_next_pit='다음 피트 압력 추천 준비.',
     track_temp_change='노면 온도 변화 예정. 피트 압력 확인.')
 
 
 class TireAdvisor:
     """No universal targets, inferred pressure, or wear-to-grip predictions."""
-    def __init__(self, *, clock=time.monotonic):
-        self.clock = clock
+    def __init__(self, *, clock=time.monotonic, prepared=lambda text: False):
+        self.clock, self.prepared = clock, prepared
         self.performance = TirePerformance()
         # Advice calls live outside reset(): the garage is not an active cockpit.
         self.advice_event, self.advice_sent = None, set()
@@ -82,6 +88,7 @@ class TireAdvisor:
         self.was_warm = False
         self.ok_sent = False
         self.warm_start_lap, self.warmed, self.on_pit_road = None, set(), False
+        self.lap_pressure, self.last_kpa = {}, {}
         from .coaching import TireCoaching
         self.coaching = TireCoaching()
         self.performance.reset()
@@ -145,6 +152,10 @@ class TireAdvisor:
                     # A newly read number with unknown color/range is evidence
                     # that the old classification is no longer confirmed.
                     history.append((state, now))
+            if value.pressure_kpa is not None:
+                self.last_kpa[wheel] = value.pressure_kpa
+                if snapshot.lap is not None:
+                    self.lap_pressure.setdefault((wheel, snapshot.lap), value.pressure_kpa)  # as the lap began
         self.warmed.update(w for w in WHEELS if self.state('pressure', w, now) in ('ok', 'high'))
         self.current(now)  # Drop expired or no longer applicable calls first.
         if self.pending:
@@ -170,17 +181,31 @@ class TireAdvisor:
             candidates.append(self.coaching.candidate)
         for key in candidates:
             family = 'thermal_coaching' if key in ('trend_front','trend_rear','input_front','input_rear') else key
-            previous = self.sent.get(family)
-            if key not in POST_PIT and previous and (now - previous[0] < 180 or snapshot.lap is None or
-                             previous[1] is None or snapshot.lap - previous[1] < 3):
+            if key not in POST_PIT and self._recent(family, now):
                 continue
             self.pending = dict(id=uuid.uuid4().hex, key=key, text=POST_PIT.get(key) or PHRASES[key],
                 family=family, created_at=now, expires_at=now + 12, game=snapshot.game, engineer='coach', priority=0)
+            if key.startswith('pressure_') and len(self._unsaid(key, now)) > 1:
+                several = GROUP_PHRASES[key.split('_')[1]]
+                if self.prepared(several):
+                    self.pending.update(several=True, text=several)
             if key in POST_PIT:
                 self.pending.update(token=self.post_pit, post_pit=True, expires_at=now+2)
             if key == 'tires_ok' and learned_ok:
                 self.pending.update(basis='learned_performance',token=self.performance.token)
             break
+
+    def _recent(self, family, now):
+        previous, lap = self.sent.get(family), self.latest.lap
+        return bool(previous) and (now - previous[0] < 180 or lap is None or previous[1] is None or lap - previous[1] < 3)
+
+    def _true(self, key, now):
+        field, state, wheel = key.split('_')
+        return self.state(field, wheel, now) == state and not (state == 'low' and self.warming(wheel, now))
+
+    def _unsaid(self, key, now):
+        """This call for every wheel it is true for now and was not made for lately."""
+        return [k for k in (key[:-2] + w for w in WHEELS) if self._true(k, now) and not self._recent(k, now)]
 
     def state(self, field, wheel, now):
         history = [(state, t) for state, t in self.history.get((field, wheel), ()) if t <= now]
@@ -238,10 +263,7 @@ class TireAdvisor:
         if key == 'tires_ok':
             learned = event.get('basis') == 'learned_performance'
             return (not learned or event.get('token') == self.performance.token) and self._tires_ok(now, learned)
-        field, state, wheel = key.split('_')
-        if state == 'low' and self.warming(wheel, now):
-            return False
-        return self.state(field, wheel, now) == state
+        return self._true(key, now)
 
     def _track_replacement(self, s):
         if s.on_pit_road is True:
@@ -276,7 +298,7 @@ class TireAdvisor:
             return None
         row = performance.previous or {}
         flags = row.get('session_flags')
-        if row.get('session_state')!=4 or flags is None or int(flags) & 0xFC119 or row.get('car_left_right') not in (0,1):
+        if row.get('session_state')!=4 or flags is None or int(flags) & 0xBC119 or row.get('car_left_right') not in (0,1):
             return None
         view = performance.view
         if view.get('status') == 'ready':
@@ -305,12 +327,20 @@ class TireAdvisor:
         if wheel in self.warmed:
             return False
         lap = self.latest.lap if self.latest else None
-        return lap is None or self.warm_start_lap is None or lap - self.warm_start_lap < WARMUP_LAPS
+        if lap is None or self.warm_start_lap is None or lap - self.warm_start_lap < WARMUP_LAPS:
+            return True
+        # Just after the line a covered dash may not have shown this lap's first number yet.
+        first, before = self.lap_pressure.get((wheel, lap), self.last_kpa.get(wheel)), self.lap_pressure.get((wheel, lap - 1))
+        return (lap - self.warm_start_lap < RISING_LAPS and first is not None and before is not None
+                and first - before >= RISING_KPA)
 
     def current(self, now):
         event = self.pending
         if event and (now >= event['expires_at'] or not self.applicable(event, now)):
             self.pending = event = None
+        if event and event.get('several') and len(self._unsaid(event['key'], now)) == 1:
+            # Only its own wheel is left: named after all, in the same place.
+            self.pending = event = {**event, 'id': uuid.uuid4().hex, 'text': PHRASES[event['key']], 'several': False}
         if event:
             return {**event, 'quiet': self.quiet(now), 'remaining_s': event['expires_at'] - now}
         advice = self.advice_event
@@ -327,7 +357,8 @@ class TireAdvisor:
             self.advice_sent.add((event['key'], event['token']))
             self.advice_event = None
             return True
-        self.sent[event.get('family',event['key'])] = now, self.latest.lap
+        said = self._unsaid(event['key'], now) if event.get('several') else [event.get('family', event['key'])]
+        self.sent.update(dict.fromkeys(said, (now, self.latest.lap)))
         self.coaching.ack(event['key'])
         self.ok_sent |= event['key'] == 'tires_ok'
         if event['key'] in POST_PIT:

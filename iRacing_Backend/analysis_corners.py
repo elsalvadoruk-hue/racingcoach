@@ -405,8 +405,10 @@ class CornerAnalysis:
             pickup = max(release, pickup)
         straight_end = entry_bound(next_corner) if next_corner is not None else None
         lap_end = min(float(target_grid['distance_pct'][-1]), float(reference_grid['distance_pct'][-1]))
-        if straight_end is None or (exit_pct is not None and straight_end <= exit_pct):
+        if next_corner is None:
             straight_end = lap_end
+        elif straight_end is not None and straight_end <= exit_pct:
+            straight_end = None
 
         phase_support = {}
 
@@ -483,7 +485,7 @@ class CornerAnalysis:
         key = (AUXILIARY_VERSION, registered[1], int(entry), int(apex), int(exit_idx))
         cached = self._metric_cache.get(key)
         if cached is None:
-            cached = self._metric_cache[key] = self._compute_corner_metrics(grid, entry, apex, exit_idx)
+            cached = self._metric_cache.setdefault(key, self._compute_corner_metrics(grid, entry, apex, exit_idx))
         return dict(cached)
 
     @staticmethod

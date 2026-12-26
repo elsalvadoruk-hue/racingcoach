@@ -19,6 +19,8 @@ import threading
 import time
 from pathlib import Path
 
+from app_settings import set_aside
+
 # (name, role, sentences in order). A sentence is its phrase key, and the fact it needs (None: needs nothing).
 TOPICS = [
     ('race', 'race', [('form_hello', None), ('form_length_min', 'race_min'), ('form_length_laps', 'race_laps'),
@@ -38,12 +40,14 @@ TOPICS = [
     ('start', 'spotter', [('form_rolling', None), ('form_hold_station', None), ('form_first_corner', None)]),
     ('tyres', 'coach', [('form_cold_tyres', None), ('form_cold_brakes', None)]),
     ('weather', 'race', [('form_track_temp', 'track_temp_c'), ('form_air_temp', 'air_temp_c'), ('form_wet', 'wet'), ('form_dry', 'dry')]),
-    ('rules', 'race', [('form_incident_limit', 'incident_limit'), ('form_multiclass', 'multiclass')]),
+    ('rules', 'race', [('form_incident_limit', 'incident_limit'), ('form_incident_penalty', 'incident_penalty'),
+                       ('form_incident_dq', 'incident_dq'), ('form_multiclass', 'multiclass')]),
     ('radio', 'race', [('form_ask', None), ('form_calls', None)]),
 ]
 CLOSING = ('closing', 'race', [('form_ready', None), ('form_good_luck', None)])
 VALUE_NAMES = {'race_min': 'min', 'race_laps': 'laps', 'class_position': 'pos', 'class_cars': 'count', 'fuel_l': 'liters',
                'pit_speed_kph': 'kph', 'pit_transit_s': 'sec', 'track_temp_c': 'temp', 'air_temp_c': 'temp', 'incident_limit': 'points',
+               'incident_penalty': 'points', 'incident_dq': 'points',
                'hist_nth': 'nth', 'hist_lap': 'lap', 'hist_pos': 'pos', 'hist_temp_lower': 'temp', 'hist_temp_higher': 'temp',
                'hist_loss_turn': 'turn', 'hist_loss_turn2': 'turn', 'sof': 'rating', 'class_sof': 'rating',
                'rating_rank': 'pos', 'rating_target': 'pos'}
@@ -131,14 +135,33 @@ class RaceHistory:
     def _load(self):
         if self.data is None:
             try:
-                found = json.loads(self.path.read_text(encoding='utf-8')) if self.path else {}
-                self.data = found if found.get('version') == self.VERSION else {}
-            except (OSError, ValueError):
+                found = json.loads(self.path.read_text(encoding='utf-8')) if self.path else {'version': self.VERSION}
+                if not isinstance(found, dict) or found.get('version') != self.VERSION or not self._usable(found):
+                    raise ValueError('Unrecognized race history')
+                self.data = found
+            except FileNotFoundError:
                 self.data = {}
+            except (ValueError, RecursionError):
+                if not set_aside(self.path):
+                    return {'races': {}, 'records': {}}
+                self.data = {}
+            except OSError:
+                # No cache on failure: retry on the next read, never replace unread history.
+                return {'races': {}, 'records': {}}
             self.data.setdefault('version', self.VERSION)
             self.data.setdefault('races', {})
             self.data.setdefault('records', {})
         return self.data
+
+    @staticmethod
+    def _usable(found):
+        """Every level that add() and last() use. One wrong value would stop each later race as well."""
+        races, records = found.get('races', {}), found.get('records', {})
+        return (isinstance(races, dict) and all(isinstance(rows, list) and all(isinstance(r, dict) for r in rows)
+                                                for rows in races.values())
+                and isinstance(records, dict) and all(
+                    isinstance(r, dict) and isinstance(r.get('seen'), list) and isinstance(r.get('recent'), list)
+                    and 'best_s' in r and (r['best_s'] is None or finite(r['best_s']) is not None) for r in records.values()))
 
     @staticmethod
     def key(identity):
@@ -155,12 +178,18 @@ class RaceHistory:
                                                       'overall_start', 'overall_finish', 'qualifying', 'valid_laps', 'position_source') if key in result})
         entry['at'] = finite(result.get('at')) or time.time()
         with self.lock:
-            races = self._load()['races'].setdefault(key, [])
+            from copy import deepcopy
+            data = self._load()
+            if self.data is None:
+                return False
+            if self.path:
+                data = deepcopy(data)
+            races = data['races'].setdefault(key, [])
             if entry.get('id'):
                 races[:] = [r for r in races if r.get('id') != entry['id']]
             races.append(entry)
             del races[:-self.KEEP]
-            records = self.data['records'].setdefault(key, {'best_s': None, 'recent': [], 'seen': []})
+            records = data['records'].setdefault(key, {'best_s': None, 'recent': [], 'seen': []})
             for lap in result.get('valid_laps') or []:
                 lap_id = str(result.get('id')) + ':' + str(lap.get('lap'))
                 seconds = finite(lap.get('time'))
@@ -173,10 +202,11 @@ class RaceHistory:
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
                     temporary = self.path.with_suffix('.tmp')
-                    temporary.write_text(json.dumps(self.data, ensure_ascii=False), encoding='utf-8')
+                    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
                     temporary.replace(self.path)
                 except OSError:
-                    pass
+                    return False
+                self.data = data
         return True
 
     def last(self, identity):

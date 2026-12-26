@@ -1,4 +1,5 @@
 """Append-only drill results; disk writes run outside the SDK reader thread."""
+from collections import deque
 from copy import deepcopy
 import json
 import logging
@@ -7,11 +8,16 @@ from queue import Queue
 import threading
 
 
+RECENT_RUNS = 12
+RECENT_ATTEMPTS = 30
+
+
 class DrillHistory:
     def __init__(self, path=None):
         self.path = Path(path) if path else None
         self.lock = threading.RLock()
         self.runs = {}
+        self.by_task = {}
         self.error = None
         self.queue = Queue()
         self.worker = None
@@ -22,12 +28,14 @@ class DrillHistory:
 
     def _load(self):
         if self.path and self.path.exists():
-            with self.path.open(encoding='utf-8') as handle:
+            # Decode each line separately. A torn multibyte character must
+            # not make the entire file unreadable on the next startup.
+            with self.path.open('rb') as handle:
                 for line in handle:
                     if not line.strip():
                         continue
                     try:
-                        self._apply(json.loads(line))
+                        self._apply(json.loads(line.decode('utf-8')))
                     except (ValueError, KeyError, TypeError, AttributeError):
                         # An interrupted final write must not discard earlier attempts.
                         self.error = '연습 기록 일부를 읽지 못했습니다. 이전 기록은 보존됩니다.'
@@ -40,10 +48,21 @@ class DrillHistory:
         if event['kind'] == 'start':
             if not isinstance(event.get('plan'), dict) or not isinstance(event.get('at'), (int, float)):
                 raise ValueError('Invalid drill header')
-            self.runs[key] = {**event, 'attempts': [], 'outcome': 'IN_PROGRESS'}
+            task = event['plan'].get('task_id')
+            if key in self.runs:
+                raise ValueError('Duplicate drill header')
+            # Keep exactly the portion used by view(). The complete journal
+            # remains append-only, including late attempts for an older run.
+            recent = self.by_task.setdefault(task, deque())
+            if len(recent) >= RECENT_RUNS:
+                del self.runs[recent.popleft()]
+            recent.append(key)
+            self.runs[key] = {**event, 'attempts': deque(maxlen=RECENT_ATTEMPTS),
+                              'attempt_count': 0, 'outcome': 'IN_PROGRESS'}
         elif key in self.runs:
             if event['kind'] == 'attempt':
                 self.runs[key]['attempts'].append(event['attempt'])
+                self.runs[key]['attempt_count'] += 1
             elif event['kind'] == 'end':
                 self.runs[key].update(outcome=event['outcome'], ended_at=event['at'])
 
@@ -68,7 +87,7 @@ class DrillHistory:
                     # Leading newline recovers from an interrupted previous line.
                     handle.write('\n' + json.dumps(event, ensure_ascii=False, allow_nan=False))
                     handle.write('\n')
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 self.error = '연습 기록을 저장하지 못했습니다. 데이터 폴더를 확인해 주세요.'
                 logging.getLogger('iRacingLive').exception('Could not save drill result')
             finally:
@@ -87,7 +106,9 @@ class DrillHistory:
 
     def view(self, task_id):
         with self.lock:
-            runs = [run for run in self.runs.values() if run['plan'].get('task_id') == task_id]
-            return {'runs': [{**deepcopy({k: v for k, v in run.items() if k != 'attempts'}), 'attempt_count': len(run['attempts']),
-                              'attempts': deepcopy(run['attempts'][-30:])} for run in runs[-12:]],
-                    'error': self.error}
+            # record() already owns its input. Freeze the mutable containers
+            # here, and copy nested plan/attempt fields after releasing the lock.
+            runs = [self.runs[k] for k in self.by_task.get(task_id, ())]
+            rows = [{**run, 'attempts': list(run['attempts'])} for run in runs]
+            error = self.error
+        return {'runs': deepcopy(rows), 'error': error}

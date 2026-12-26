@@ -344,7 +344,7 @@ class OverlaySample(OverlayRendering, OverlayCommands):
             canvas.configure(cursor="arrow")
 
     def set_fixed(self, fixed):
-        if fixed == self.settings_fixed.get():
+        if fixed == self.settings_fixed.get() and not getattr(self, 'click_error', None):
             return
         if fixed:
             if self.preferences is None:
@@ -355,6 +355,8 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         self.locked.set(fixed)
         self.toggle_lock()
         self.refresh_fixed_controls()
+        if self.click_error:
+            return
         self.status.set("저장됨 · 위치·크기·불투명도 고정 · 클릭 통과"
                         if fixed else "편집 중 · 조절한 뒤 저장·고정을 누르세요.")
 
@@ -377,7 +379,7 @@ class OverlaySample(OverlayRendering, OverlayCommands):
         self.locked.set(saved["fixed"])
         self.toggle_lock()
         self.refresh_fixed_controls()
-        if saved["fixed"]:
+        if saved["fixed"] and not self.click_error:
             self.status.set("저장한 배치 복원됨 · 위치·크기·불투명도 고정")
         if self.preferences.load_error:
             self.status.set(self.preferences.load_error)
@@ -574,9 +576,19 @@ class OverlaySample(OverlayRendering, OverlayCommands):
             self.native.click_through(self.background, through, no_activate=True)
             self.native.click_through(self.root, through, no_activate=self.managed)
         except OSError as error:
-            self.locked.set(False)
-            self.status.set(f"클릭 통과를 바꾸지 못했습니다: {error}")
+            self.click_error = f"클릭 통과를 바꾸지 못했습니다: {error}"
+            previous = getattr(self, 'click_applied', False)
+            for widget, no_activate in ((self.background, True), (self.root, self.managed)):
+                try:
+                    self.native.click_through(widget, previous, no_activate=no_activate)
+                except OSError:
+                    previous = False
+            self.click_applied = previous
+            self.locked.set(previous)
+            self.status.set(self.click_error)
         else:
+            self.click_error = None
+            self.click_applied = through
             self.status.set("클릭 통과 켜짐 · 이 조작창에서 해제하세요."
                             if self.locked.get() else "제목: 이동 · 오른쪽: 가로 · 아래쪽: 세로 조절")
         self.sync_background()

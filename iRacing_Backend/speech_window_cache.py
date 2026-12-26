@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 
+from radio_policy import LearnedLap
+
 
 FORMAT = 'racingcoach-speech-windows'
 VERSION = 1
@@ -120,7 +122,7 @@ def _lap(lap, *, encoded=False):
                 return None
             pairs.append((row[0], row[1:]))
     else:
-        if not isinstance(lap, dict) or not 188 <= len(lap) <= 200:
+        if not isinstance(lap, (dict, LearnedLap)) or not 188 <= len(lap) <= 200:
             return None
         pairs = list(lap.items())
     cleaned = {}
@@ -285,7 +287,7 @@ class SpeechWindowCache:
                 entry = self._entries.get(self._token[1]) if self._ready.is_set() else None
             if entry is not None and self._valid_entry(entry) is not None:
                 slots = 3 - len(fresh)
-                restored_laps = [dict(lap) for lap in entry['clean_laps'][-slots:]]
+                restored_laps = [LearnedLap(lap, learner.BINS) for lap in entry['clean_laps'][-slots:]]
                 learner.laps = deque([*restored_laps, *fresh], maxlen=3)
                 self._restored_refs = restored_laps
                 restored = True

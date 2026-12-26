@@ -143,6 +143,81 @@ class QuestionRecordingServiceTests(unittest.IsolatedAsyncioTestCase):
             execute.assert_not_called()
         synth.synthesize.assert_not_called()
 
+    def fuel_context(self):
+        self.context['snapshot'].update(lap_number=4, on_pit_road=False, on_track=True, is_replay=False,
+            fuel_l=3.7, fuel_revision=12, fuel_approach_revision=3, track_surface=3,
+            pit_sv_flags=16, pit_sv_fuel=3., session_state=4, session_flags=0)
+        self.context['pit_wall'].update(fuel_finish_shortfall_l=2, fuel_next_stop_l=3.25,
+            fuel_sample_time=100., fuel_quantity_status='CURRENT', fuel_revision=12, fuel_recommended_l=4,
+            finish_crossing_lap=9, fuel_reserve_l=1.25, tank_capacity_l=100, fuel_next_stop_full=False)
+
+    async def test_direct_fuel_reply_checks_the_original_plan_even_if_the_number_returns(self):
+        self.fuel_context()
+        app, router = FastAPI(), APIRouter()
+        service = local_speech.register(router, self.coach, self.buttons)
+        service._runtime = self.runtime
+        app.include_router(router)
+        with TestClient(app) as client:
+            for i, text in enumerate(('추가 급유량 알려줘', '완주까지 연료 충분해', '피트 전략 보고')):
+                self.fuel_context()
+                capture = f'fuel-question-{i}'
+                r = await self.ask(text, capture)
+                self.assertIn('4리터', r['spoken_text'])
+                request = {'owner':'test-owner', 'capture_id':capture}
+                def check():
+                    return client.post('/local-speech/readback-check', json=request).json()['valid']
+                self.assertTrue(check())
+                self.context['pit_wall']['finish_crossing_lap'] += 1
+                self.assertFalse(check())
+                self.context['pit_wall']['finish_crossing_lap'] -= 1
+                self.context['pit_wall']['fuel_revision'] += 2
+                self.context['snapshot']['fuel_revision'] += 2
+                self.assertFalse(check())
+
+    async def test_pit_entry_during_question_render_withdraws_the_amount(self):
+        self.fuel_context()
+        def read(*args):
+            self.context['snapshot']['on_pit_road'] = True
+            self.context['pit_wall']['fuel_quantity_status'] = 'IN_PIT'
+            return 'clip'
+        self.buttons.read_clip = read
+        reply = await self.ask('추가 급유량 알려줘', 'pit-entry')
+        self.assertEqual(reply['note']['context']['local_question']['result'], 'stale')
+        self.assertFalse(reply['audio_parts'])
+        self.assertNotIn('4리터', reply['note']['reply'])
+
+    async def test_requested_estimate_during_a_stable_yellow_is_not_a_spontaneous_call(self):
+        from race_engineer import fuel_answer_current
+        for i, flag in enumerate((8, 0x100, 0x4000, 0x8000, 0xc000, 0x108)):
+            for j, text in enumerate(('추가 급유량 알려줘', '완주까지 연료 충분해')):
+                with self.subTest(flag=flag, question=text):
+                    self.fuel_context()
+                    self.context['snapshot']['session_flags'] = flag
+                    reply = await self.ask(text, f'yellow-{i}-{j}')
+                    self.assertIn('4리터', reply['spoken_text'])
+                    self.assertTrue(reply['audio_parts'])
+                    guard = reply['note']['context']['local_question']['playback_check']['fuel_guard']
+                    self.assertTrue(fuel_answer_current(guard, self.context))
+                    self.context['snapshot']['session_flags'] = 0
+                    self.assertFalse(fuel_answer_current(guard, self.context))
+
+    async def test_pit_entry_during_finish_only_and_saving_replies_cancels_them(self):
+        for i, question in enumerate(('완주까지 연료 충분해', '연료 아끼면 끝까지 가능해')):
+            with self.subTest(question=question):
+                self.fuel_context()
+                self.context['fuel_avg_l_per_lap'] = 2.5
+                self.context['pit_wall'].update(fuel_finish_shortfall_l=0., fuel_recommended_l=0,
+                    fuel_next_stop_l=0., fuel_laps=5., remaining_laps=3.5, finish_laps_to_go=4,
+                    fuel_target_l_per_lap=2.3)
+                def read(*args):
+                    self.context['snapshot']['on_pit_road'] = True
+                    self.context['pit_wall']['fuel_quantity_status'] = 'IN_PIT'
+                    return 'clip'
+                self.buttons.read_clip = read
+                reply = await self.ask(question, f'entry-{i}')
+                self.assertEqual(reply['note']['context']['local_question']['result'], 'stale')
+                self.assertFalse(reply['audio_parts'])
+
     async def test_explain_then_short_then_repeat_keeps_short_basis_and_revalidates_it(self):
         self.context['pit_wall'].update(fuel_finish_shortfall_l=2, fuel_next_stop_l=3.25,
                                         fuel_reserve_l=1.25, tank_capacity_l=100, fuel_next_stop_full=False)

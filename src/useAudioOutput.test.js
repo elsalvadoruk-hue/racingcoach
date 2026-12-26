@@ -4,6 +4,7 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-li
 import useAudioOutput, { OUTPUT_GRACE_MS, AUDIO_START_TIMEOUT_MS, AUDIO_STALL_TIMEOUT_MS } from './useAudioOutput';
 import { RESUMABLE } from './voiceAudio';
 import LiveCoach from './components/LiveCoach';
+import useSlipSafety from './useSlipSafety';
 import * as radioEffect from './radioEffect';
 import { createRadioAttempt } from './lib/radioDiagnostics';
 import * as decodeProbe from './audioDecodeProbe';
@@ -16,6 +17,52 @@ const originalFetch = global.fetch;
 const originalMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
 const originalSink = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'setSinkId');
 let media, players;
+
+test('slip readiness observes radio playback and cancellation without a heartbeat delay', async () => {
+  jest.useFakeTimers();
+  const idle = [];
+  global.fetch = jest.fn(async (url, options) => {
+    if (url.endsWith('/observe')) idle.push(JSON.parse(options.body).audio_idle);
+    return { ok: true, json: async () => url.endsWith('/claim') ? { token: '1'.repeat(32) } : { accepted: true } };
+  });
+  const { result, unmount } = renderHook(() => {
+    const output = useAudioOutput();
+    useSlipSafety({ apiBase: 'http://test', enabled: true, game: 'iracing', runId: 'one', connected: true,
+      cloudPhase: 'idle', localPhase: 'idle', dialoguePending: false, localPreparing: false, standby: false,
+      audioBusy: output.audioBusy, isPriorityBlocked: output.isPriorityBlocked, spotterPreparing: false,
+      isPlaying: output.isPlaying });
+    return output;
+  });
+  await waitFor(() => expect(idle.at(-1)).toBe(true));
+  const before = Date.now();
+  await act(async () => result.current.play('radio', 'audio/wav', { priority: 0 }));
+  expect(idle.at(-1)).toBe(false);
+  expect(result.current.isPlaying).toBe(true);
+  expect(result.current.canStartLap()).toBe(false);
+  await act(async () => result.current.stopNormal());
+  expect(idle.at(-1)).toBe(true);
+  expect(Date.now()).toBe(before);
+  unmount(); jest.useRealTimers();
+});
+
+test.each(['before', 'native'])('a late number after the box call is withdrawn %s', async when => {
+  const { result } = renderHook(useAudioOutput);
+  const onStatus = jest.fn();
+  let allowed = true;
+  await act(async () => result.current.play(['box', 'amount'], 'audio/mpeg',
+    { onStatus, canStartPart: index => index === 0 || allowed }));
+  await act(async () => {
+    players[0].onplaying();
+    allowed = when === 'native';
+    players[0].onended();
+  });
+  if (when === 'native') {
+    allowed = false;
+    act(() => players[1].onplaying());
+  } else expect(players).toHaveLength(1);
+  expect(onStatus).toHaveBeenLastCalledWith('interrupted', 'condition_changed');
+  expect(result.current.audioBusy()).toBe(false);
+});
 
 test('manual recovery rebuilds the route without changing output and confirms only advancing media', async () => {
   jest.useFakeTimers();

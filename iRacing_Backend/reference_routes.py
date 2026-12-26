@@ -11,6 +11,7 @@ from garage61_auth import TOKEN_MISSING_MESSAGE
 from analysis_models import Garage61CollectRequest
 from pydantic import BaseModel
 import app_settings
+from settings_routes import save_settings
 
 logger = logging.getLogger("iRacingSetupTuner")
 
@@ -56,7 +57,7 @@ def register_routes(app, services: ReferenceRoutesServices):
         job = await asyncio.to_thread(services.get_garage61_collector().active_job)
         if job and job.get('busy'):
             raise HTTPException(status_code=409, detail='수집이 끝난 뒤 가져올 데이터를 변경하세요.')
-        settings = await asyncio.to_thread(app_settings.save, {'garage61_selection_mode': payload.selection_mode})
+        settings = await asyncio.to_thread(save_settings, {'garage61_selection_mode': payload.selection_mode})
         return await preference_view(settings)
 
     @app.get("/api/external-references")

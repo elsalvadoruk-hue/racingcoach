@@ -207,7 +207,7 @@ class ExitTests(unittest.TestCase):
         for i in range(70):
             s=frame(i)
             self.now=s['session_time']
-            own=dict(idx=0,lap_completed=0,distance_pct=s['distance_pct'],track_surface=3,on_pit_road=False)
+            own=dict(idx=0,lap_completed=0,distance_pct=s['distance_pct'],track_surface=3,on_pit_road=False,class_est_lap_s=100.)
             live.ingest(CAR_INFO,s,dict(META,player_idx=0,cars=[own],sample_time=self.now))
         self.assertFalse(live._corner_failure)
         view=live.context()['controls']

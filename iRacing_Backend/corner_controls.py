@@ -329,7 +329,8 @@ class CornerControls:
         mechanical = self._mechanical(s)
         eligible = [r for r in rows if r['mechanical'] == mechanical and r.get('unchanged')
                     and set(r['controls'])==set(FIELDS)]
-        comparable = [r for r in eligible if matches(current, r['condition'])]
+        # Match current fuel to the latest lap. paired() checks fuel within each independent trial.
+        comparable = [r for r in eligible if matches(current, r['condition'], fuel_limit=float('inf'))]
         # Bias has a separate physical comparison. Failure there must not fall
         # through to a faster elapsed time or a larger, unrelated BB change.
         for control in ('tc','abs'):
@@ -351,11 +352,17 @@ class CornerControls:
                 cache = self.cached.setdefault(key, {})
                 if cache_key not in cache:
                     pairs = paired(old, other, control=control)
+                    if len(pairs) < 4:
+                        # Nearest-fuel matching from the later setting can strand the first lap.
+                        reverse = paired(other, old, control=control)
+                        if len(reverse) > len(pairs):
+                            pairs = [(a,b) for b,a in reverse]
                     outcome = evaluate(pairs) if repeated_setting_order(pairs) else None
                     if len(cache) >= 32:
                         cache.clear()
-                    cache[cache_key] = bool(outcome and not outcome['preferred_low'] and self._benefit(pairs, control))
-                if cache[cache_key]:
+                    cache[cache_key] = (max(pairs[-1], key=lambda r:r['ordinal'])['condition']
+                                        if outcome and not outcome['preferred_low'] and self._benefit(pairs, control) else None)
+                if cache[cache_key] and matches(current, cache[cache_key], fuel_limit=6):
                     return control, target, None
         if not practice or len(rows)<2 or s.get('setup_fixed') is True:
             return
@@ -510,6 +517,7 @@ class CornerControls:
             return
         parts = None
         returning = self.changed_from.get(control)
+        restore = False
         if target_ticks is not None:
             head = f'다음 {name}.' if name and not name.startswith('다음 ') else (name or '다음 코너')+'.'
             parts = [head,bias_phrase(target_ticks)]
@@ -568,6 +576,8 @@ class CornerControls:
         if ledger is not None:
             ledger.observation_shown_at[control]=now
         self.card['level']=level
+        if restore:
+            self.card['restore'] = True
         log.trace(control,opportunity,'displayed',s,level,initial=self.card['initial'],target=target)
         if parts:
             self.card['bias_parts']=parts

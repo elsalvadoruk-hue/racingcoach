@@ -7,12 +7,12 @@ from slip_angle import number
 VERSION = 'slip_observational_band_v1'
 
 
-def comparable(target, candidate):
+def comparable(target, candidate, *, fuel_limit=6.):
     if target.get('scope') != candidate.get('scope') or not target.get('scope'):
         return False
     if target.get('lap') == candidate.get('lap') or candidate.get('eligible') is not True:
         return False
-    for key, tolerance in (('fuel', 6.), ('temp', 3.), ('compound', 0.), ('wet', 0.), ('entry_speed', 3.)):
+    for key, tolerance in (('fuel', fuel_limit), ('temp', 3.), ('compound', 0.), ('wet', 0.), ('entry_speed', 3.)):
         a, b = number(target.get(key)), number(candidate.get(key))
         if a is None or b is None or abs(a-b) > tolerance:
             return False
@@ -40,6 +40,27 @@ def personal_band(target, passes):
     rows = sorted(unique.values(), key=lambda row: row['ordinal'])[-120:]
     result['sample_count'] = len(rows)
     if len(rows) < 8:
+        # An uninterrupted burn can support an angle distribution, never a speed/time comparison.
+        observations = []
+        last = target
+        for row in sorted((r for r in passes if r.get('id') and number(r.get('ordinal')) is not None
+                           and number(target.get('ordinal')) is not None and r['ordinal'] < target['ordinal']),
+                          key=lambda r:r['ordinal'], reverse=True):
+            if (not comparable(target, row, fuel_limit=float('inf')) or number(row.get('peak_deg')) is None
+                    or number(last.get('lap')) is None or row.get('lap') != last['lap']-1
+                    or not 0 <= row['fuel']-last['fuel'] <= 8 or row['id']==target.get('id')):
+                break
+            observations.append(row)
+            last = row
+            if len(observations) == 120:
+                break
+        if (len(observations) >= 8 and last['fuel']-target['fuel'] > 6
+                and len({r['id'] for r in observations}) == len(observations)):
+            low, high = map(float, np.percentile([r['peak_deg'] for r in observations], [25, 75]))
+            result.update(sample_count=len(observations), low_deg=low, high_deg=high, tolerance_deg=.5,
+                          status='above' if target['peak_deg']>high+.5 else 'below' if target['peak_deg']<low-.5 else 'within',
+                          reason_codes=['FUEL_CHANGED','OBSERVATION_ONLY','TRAFFIC_UNKNOWN'],
+                          support_ids=[r['id'] for r in observations])
         return result
     # Missing stability information keeps the band observational; never zero-fill it.
     stability = all(all(number(row.get(key)) is not None for key in ('corrections', 'relifts', 'settling_s')) for row in rows)

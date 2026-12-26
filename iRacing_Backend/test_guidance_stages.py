@@ -219,6 +219,12 @@ class FormationTextTests(unittest.TestCase):
         self.assertFalse(model['cards']['10']['supported'])
         self.assertFalse(model['cards']['22']['supported'])
 
+    def test_one_damaged_saved_lap_does_not_take_the_whole_card(self):
+        good = dict(conditions_known=True, fuel_range=[0., 2.], temp_range=[24., 26.], wet=1, compound=None, time=91.)
+        bad = [dict(good, time=80., **{k: v}) for k in ('fuel_range', 'temp_range') for v in ([None, 27], 'ab', 5, ['x', 1], [1.])]
+        card = self.model(archive=dict(records=dict(best_s=90., recent=[*bad, good])))['cards']['24']
+        self.assertIn('유효 랩 1개', str(card))
+
     def test_lmu_never_gets_irating_or_invented_grid(self):
         self.identity['game'] = 'lmu'
         model = self.model(energy={'energy_pct': 0})

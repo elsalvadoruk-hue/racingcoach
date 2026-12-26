@@ -2,6 +2,7 @@
 import math
 import hashlib
 import gc
+import sys
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
@@ -18,12 +19,63 @@ LMU_READ_MIN_MS = 100.
 PENDING_RUNS = 64
 worker_task = local()
 
+# Only these fixed labels can reach a diagnostic. No filename, thread name,
+# request path, function arguments or frame contents are retained.
+_WORK_MODULES = {
+    'tire_advice': ('tire_reader.pressure_advice', 'tire_reader.recent_observations', 'tire_reader.weather_panel',
+                    'tire_reader.stint_wear', 'tire_reader.pressure_floor'),
+    'tire_history': ('tire_reader.history', 'tire_reader.performance'),
+    'tire_overlay': ('tire_overlay_control', 'tire_reader.advisor', 'tire_reader.coaching', 'tire_reader.snapshot',
+                     'tire_reader.installed', 'tire_reader.targets', 'tire_reader.log_export', 'tire_reader.sdk',
+                     'tire_reader.lmu_source', 'tire_reader.screen_reader', 'tire_reader.managed_overlay'),
+    'formation_history': ('formation_archive', 'live_formation', 'formation_text'),
+    'session_health': ('session_health',),
+    'traffic_log': ('traffic_log',),
+    'timing_log': ('timing_log',),
+    'live_view': ('live_views', 'live_reporting', 'live_telemetry', 'overlay_cards'),
+    'strategy': ('field_timing', 'fuel_projection', 'fuel_defence', 'race_engineer', 'race_plan', 'live_pit', 'live_damage',
+                 'pit_voice_commands', 'local_question_answers', 'local_speech'),
+    'radio': ('voice_alerts', 'voice_coach', 'voice_context', 'voice_notes', 'race_radio', 'radio_policy',
+              'race_call_audio', 'radio_audio', 'spotter'),
+}
+_MODULE_TASKS = {module: task for task, modules in _WORK_MODULES.items() for module in modules}
+_MODULE_TASKS.update(dict.fromkeys((
+    'fastapi.routing', 'fastapi.encoders', 'fastapi.applications', 'starlette.routing',
+    'starlette.responses', 'starlette.middleware.base', 'starlette.websockets',
+    'uvicorn.protocols.http.h11_impl', 'uvicorn.protocols.websockets.websockets_impl',
+    'anyio._backends._asyncio'), 'asgi'))
+
+
+def _legacy_module_at(depth):
+    return sys._getframe(depth + 1).f_globals.get('__name__')
+
+
+_module_at = getattr(sys, '_getframemodulename', _legacy_module_at)
+
+
+def _collection_task():
+    """Nearest recognized code at gen-2 start. This cannot attribute heap ownership."""
+    try:
+        # Skip this helper and GCWindow.__call__. Inspection can be refused by
+        # the interpreter. Keep the event even if its origin is unavailable.
+        for depth in range(2, 26):
+            module = _module_at(depth)
+            if module is None:
+                break
+            if type(module) is str and len(module) <= 96:
+                task = _MODULE_TASKS.get(module)
+                if task is not None:
+                    return task
+    except Exception:
+        pass
+    return 'other_thread'
+
 
 @lru_cache(maxsize=1)
 def source_fingerprint():
     digest = hashlib.sha256()
     try:
-        for name in ('live_pipeline_diagnostics.py','live_delay_probe.py','live_telemetry.py','game_sdk.py','traffic_log.py','session_health.py',
+        files = ('live_pipeline_diagnostics.py','live_delay_probe.py','live_telemetry.py','game_sdk.py','traffic_log.py','session_health.py',
                      'driving_learning.py','driving_service.py','slip_shadow.py','live_views.py','overlay_control.py','overlay_reference.py',
                      'slip_vehicle_geometry.py','slip_live_passes.py','slip_practical.py','slip_angle.py',
                      'slip_practical_coaching.py',
@@ -36,9 +88,12 @@ def source_fingerprint():
                      'live_formation.py','radio_button_input.py','wheel_input.py','radio_buttons.py','speech_shortcuts.py','speech_timing.py','speech_window_cache.py',
                      'application_runtime.py','asgi_watchdog.py','local_speech.py','local_question_dialogue.py',
                      'radio_audio.py','spotter.py','number_splice.py','local_speech_worker.py',
-                     'speech_input.py','speech_capture_diagnostics.py'):
+                     'speech_input.py','speech_capture_diagnostics.py')
+        modules = (module for group in _WORK_MODULES.values() for module in group)
+        files += tuple(module.replace('.', '/') + '.py' for module in modules)
+        for name in dict.fromkeys(files):
             digest.update(name.encode('ascii')+b'\0')
-            digest.update(Path(__file__).with_name(name).read_bytes().replace(b'\r\n',b'\n'))
+            digest.update((Path(__file__).parent / name).read_bytes().replace(b'\r\n',b'\n'))
     except OSError:
         return None
     return digest.hexdigest()
@@ -58,7 +113,7 @@ def milliseconds(value):
 class GCWindow:
     """Process-wide cyclic GC only. Never take a live lock from a GC callback."""
     SITES = ('DriverInfo', 'SessionInfo', 'reader_other', 'other_thread')
-    TASKS = ('driving_learning', 'slip_learning', 'overlay')
+    TASKS = ('driving_learning', 'slip_learning', 'overlay', *_WORK_MODULES, 'asgi')
     LABELS = SITES + TASKS
 
     def __init__(self):
@@ -97,6 +152,8 @@ class GCWindow:
                         task = getattr(worker_task, 'name', None)
                         if type(task) is str and task in self.TASKS:
                             site = task
+                        else:
+                            site = _collection_task()
                 self.started = (now, generation, site)
             elif phase == 'stop':
                 start, self.started = self.started, None

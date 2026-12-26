@@ -23,7 +23,7 @@ function ManualBlock({ block, onNavigate }) {
 }
 
 export default function UserManual({ onNavigate, hasAnalysis, sections: allSections, heading = '기능별 사용법',
-  intro = '2.0.3 데스크톱 화면 기준입니다. 처음이면 1장, 비교 조작은 2~3장, 셋업 실험은 4~6장, 기록은 7장, 주행 중 음성은 8~12장, 폴더와 키 설정은 18장을 보세요.',
+  intro = '2.9.1 데스크톱 화면 기준입니다. 처음이면 1장, 비교 조작은 2~3장, 셋업 실험은 4~6장, 기록은 7장, 주행 중 음성은 8~12장, 레이스 피트월은 9장, 폴더와 키 설정은 18장을 보세요.',
   emptyHint = '주행 분석이 없어도 매뉴얼을 읽을 수 있습니다. 기능을 사용하려면 IBT 파일을 선택하세요.' }) {
   const [search, setSearch] = useState('');
   const [activeChapter, setActiveChapter] = useState(allSections[0]?.id);

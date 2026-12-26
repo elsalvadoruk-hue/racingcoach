@@ -150,6 +150,7 @@ class TireRunBindingTests(unittest.TestCase):
                     native_session_ref=native_session_ref('iracing','3','4',0))
         live=SimpleNamespace(lock=threading.Lock(),run_id='correct-run',identity=identity,
                              samples=[dict(wall_time=100.,session_time=20.)],clock=lambda:100.)
+        self.enterContext(patch('tire_reader.log_export.monotonic',lambda:20.))
         self.assertEqual(linked_run(live,s),'correct-run')
         for changed in [dict(t=40.),dict(car='ferrari296gt3'),dict(track='iracing-track-8-test'),dict(native_session_ref='wrong')]:
             self.assertEqual(linked_run(live,replace(s,**changed)),'')
@@ -169,6 +170,7 @@ class TireRunBindingTests(unittest.TestCase):
             native_session_ref=native_session_ref('lmu',ref[:16],ref[16:32],None))
         live=SimpleNamespace(lock=threading.Lock(),run_id='lmu-run',samples=[dict(wall_time=100.,session_time=20.)],clock=lambda:100.,
             identity=dict(game='lmu',session_id=ref[:16],subsession_id=ref[16:32],session_num=55,car_path=s.car,track_path=s.track))
+        self.enterContext(patch('tire_reader.log_export.monotonic',lambda:20.))
         self.assertEqual(linked_run(live,s),'lmu-run')
 
     def test_prepared_audio_response_carries_the_linked_run_for_delivery_logs(self):

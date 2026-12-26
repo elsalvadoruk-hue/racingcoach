@@ -2,6 +2,7 @@
 import math
 
 from instant_answers import number
+from fuel_projection import no_stop_laps
 from race_engineer import rival_closing
 import local_question_audio as question_audio
 
@@ -64,7 +65,7 @@ def fuel_saving(context):
     pit = context.get('pit_wall') or {}
     if not pit.get('active'):
         return {}
-    target, remaining = number(pit.get('fuel_target_l_per_lap')), number(pit.get('remaining_laps'))
+    target, remaining = number(pit.get('fuel_target_l_per_lap')), number(no_stop_laps(pit))
     consumption = number(context.get('fuel_avg_l_per_lap'))
     fuel = number((context.get('snapshot') or {}).get('fuel_l'))
     # Reuse the pit calculator's finish endpoint, without adding a spare lap or
@@ -123,8 +124,17 @@ def evidence(topic, context):
         return {'basis': 'own_clean_segment_best_at_each_lap', 'lap': review.get('lap')}
     if topic in ('fuel_finish', 'fuel_add'):
         pit = context.get('pit_wall') or {}
-        return {key: number(pit.get(key)) for key in (
+        facts = {key: number(pit.get(key)) for key in (
             'fuel_finish_shortfall_l', 'fuel_next_stop_l', 'fuel_reserve_l', 'fuel_l_per_lap', 'remaining_laps')}
+        if pit.get('finish_may_extend'):
+            facts['finish_may_extend'] = True
+            if pit.get('fuel_extension_risk'):
+                facts['fuel_extension_risk'] = pit['fuel_extension_risk']
+        if pit.get('fuel_no_stop_longer'):
+            facts['fuel_no_stop_laps'] = number(no_stop_laps(pit))
+            if topic == 'fuel_finish':
+                facts['remaining_laps'] = facts['fuel_no_stop_laps']
+        return facts
     if topic == 'race_focus':
         focus = context.get('question_focus') or {}
         return {'basis': focus.get('basis'), 'reason': focus.get('reason'), 'key': focus.get('key'),

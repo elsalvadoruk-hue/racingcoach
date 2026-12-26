@@ -6,9 +6,9 @@ from pathlib import Path
 import re
 import sys
 
-from . import candidate, delivery, expectations, road, sources
+from . import candidate, delivery, expectations, races, road, sources
 
-SCHEMA = 2
+SCHEMA = 3
 
 
 def digest(obj):
@@ -60,6 +60,7 @@ def evaluate(entry):
         result['expected'] += road.analyze(game,timing,traffic,events,tires)
         result['simulation'] = candidate.analyze(game,timing,traffic,events,health)
         link(result)
+        result.update(races.analyze(entry,result['session'],timing))
         json.dumps(result,allow_nan=False)
         return result
     except Exception as exc:
@@ -136,6 +137,8 @@ def compare(old, current):
         if ('error' in prev or 'error' in r or not prev.get('evidence') or prev['evidence'] != r.get('evidence')):
             add('incomparable')
             continue
+        for change in races.compare(prev,r):
+            add(**change)
         slots = defaultdict(list)
         for kind,lap,t in opportunities(r):
             slots[kind,lap].append(t)
@@ -183,9 +186,11 @@ def compare(old, current):
 
 
 def exit_code(report):
-    if report['errors'] or not report['runs'] or any('error' in r for r in report['runs']):
+    if report['errors'] or not report['runs'] or any('error' in r or races.broken(r) for r in report['runs']):
         return 2
-    if any(x['change'] != 'new_run' for x in report['changes']):
+    if any(x['change'] not in ('new_run','replay_incomparable') for x in report['changes']):
+        return 1
+    if any(races.failures(r) for r in report['runs']):
         return 1
     return 0
 

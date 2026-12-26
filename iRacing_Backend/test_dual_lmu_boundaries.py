@@ -46,15 +46,15 @@ class RadioBoundaryTests(unittest.TestCase):
             radio = RaceRadio()
             radio.pit_box_enabled = True
 
-            # 30 Hz telemetry, 5 Hz scoring. A stalled 940 m anchor loses alignment after 2 s.
+            # 30 Hz telemetry, 5 Hz scoring. A stalled 790 m anchor loses alignment after 2 s.
             def tick(i, anchor, in_pits=True, origin=0):
                 now = 10 + i / 30
-                frame = dict(vehicle_id=128, session_key='pit', realtime=True, speed_mps=20.,
+                frame = dict(vehicle_id=128, session_key='pit', realtime=True, speed_mps=80.,
                              telemetry_et=now, session_phase=None)
                 if anchor is not None:
                     frame.update(scoring_et=10 + anchor / 30, session_phase=5, session_type_code=10,
                                  control_code=0, in_pits=in_pits, track_length_m=4000.,
-                                 pit_box_lap_distance_m=1000., lap_distance_m=940 + 20 * (anchor - origin) / 30)
+                                 pit_box_lap_distance_m=1000., lap_distance_m=790 + 80 * (anchor - origin) / 30)
                     frame['scoring_cars'] = [frame.copy()]
                 sdk._translate(sdk._hold_scoring(frame), None)
                 sample = dict(session_time=now, on_track=sdk['IsOnTrack'], is_replay=sdk['IsReplayPlaying'],
@@ -67,7 +67,7 @@ class RadioBoundaryTests(unittest.TestCase):
             for i in range(-60, 61):
                 anchor = i // 6 * 6
                 calls = tick(i, min(anchor, 0) if stall else anchor, i != -60)
-            pending = calls['pit_box_20']
+            pending = calls['pit_box_50']
             visible = {}
             for i in range(61, 76):
                 calls = tick(i, None if stall else i // 6 * 6)

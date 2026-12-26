@@ -90,6 +90,153 @@ test.each(['game', 'run', 'owner', 'host', 'unmount', 'current'])(
     if (change !== 'unmount') view.unmount();
   });
 
+test.each([2, null])('live status withdraws a box call during audio including each part, litres %s', async litres => {
+  const frame = { connected:true, run_id:'a', session_time:600, lap_number:6, session_state:4,
+    on_track:true, on_pit_road:false, is_replay:false, session_flags:0, track_surface:3,
+    fuel_l:1.65, pit_sv_fuel:0, pit_sv_flags:16, distance_pct:.6 };
+  const guard = { at:600, lap:6, fuel:1.65, setting:0, litres, call:'BOX', endpoint:6 };
+  const wall = { game:'iracing', race_plan:{run_id:'a'}, fuel_sample_time:600, fuel_quantity_status:'CURRENT',
+    fuel_recommended_l:2, finish_crossing_lap:6, fuel_finish_shortfall_l:2.55, fuel_call:'BOX' };
+  let host, latest = wall;
+  Object.assign(mockSpotter, { activeVoiceSelectionReady:true, selectionSync:{generation:1}, activeVoiceSettings:{voice:'mock'} });
+  global.fetch = jest.fn(async url => ({ok:true, json:async () => {
+    if (url.endsWith('/status')) return { connected:true, speech:{}, snapshot:frame, pit_wall:latest };
+    if (url.endsWith('/reports')) return {pit_wall:wall, report:{ priority:3, audio_base64:'box', fuel_guard:guard,
+      note:{id:'box', reply:'이번 랩에 피트로 들어오세요.', context:{snapshot:frame, report_key:'fuel_critical'}} }};
+    if (url.endsWith('/fuel-current')) return {current:true, run_id:'a', note_id:'box'};
+    return {};
+  }}));
+  const view = render(<GameContext.Provider value={{selectedGame:'iracing', activeGame:'iracing'}}>
+    <LiveCoach apiBase="http://inert" monitor visible={false}>{value => { host = value; return null; }}</LiveCoach>
+  </GameContext.Provider>);
+  try {
+    await flush();
+    await act(async () => host.toggleWall());
+    await flush();
+    expect(mockOutput.play).toHaveBeenCalledTimes(1);
+    const options = mockOutput.play.mock.calls[0][2];
+    expect(options.valid()).toBe(true);
+    expect(options.canStartPart()).toBe(true);
+    expect(options.whilePlaying()).toBe(true);
+    latest = {...wall, fuel_sample_time:601, fuel_finish_shortfall_l:0, fuel_call:null};
+    await act(async () => jest.advanceTimersByTime(1200));
+    await flush();
+    expect(options.valid()).toBe(false);
+    expect(options.canStartPart()).toBe(false);
+    expect(options.whilePlaying()).toBe(false);
+    expect(host.replay).toBeNull();
+    act(() => options.onStatus('interrupted', 'expired'));
+    await flush();
+    expect(global.fetch.mock.calls.some(([url]) => url.endsWith('/ack'))).toBe(false);
+  } finally {
+    view.unmount();
+    delete mockSpotter.activeVoiceSelectionReady;
+    delete mockSpotter.selectionSync;
+    delete mockSpotter.activeVoiceSettings;
+  }
+});
+
+test('only the answer switch ends a playing answer, and an ended answer is not resumed', async () => {
+  const { view, host } = await answeredPage();
+  const options = mockOutput.play.mock.calls[0][2];
+  mockOutput.stopNormal.mockClear();
+  act(() => host().setWallSpeak(false));
+  expect(host()).toMatchObject({ speak: true, wallSpeak: false });
+  expect(options.whilePlaying()).toBe(true); expect(options.valid()).toBe(true);
+  act(() => host().setSpeak(false));
+  expect(options.whilePlaying()).toBe(false); expect(options.valid()).toBe(false);
+  expect(mockOutput.stopNormal).not.toHaveBeenCalled(); // Another role's sentence is not cut.
+  act(() => options.onStatus('interrupted', 'preempted'));
+  await act(async () => jest.advanceTimersByTime(1000));
+  expect(mockOutput.play).toHaveBeenCalledTimes(1);
+  act(() => host().replay()); // An explicit replay still works while the switch is off.
+  const again = mockOutput.play.mock.calls[1][2];
+  expect(again.whilePlaying()).toBe(true);
+  act(() => host().setWallSpeak(true)); act(() => host().setWallSpeak(false));
+  expect(again.whilePlaying()).toBe(true);
+  act(() => host().setSpeak(true)); act(() => host().setSpeak(false));
+  expect(again.whilePlaying()).toBe(false);
+  view.unmount();
+});
+
+test('an answer requested before the switch went off stays text when it arrives after it is on again', async () => {
+  const prior = global.fetch; let release;
+  global.fetch = jest.fn(async (...args) => { if (args[0].endsWith('/utterances')) await new Promise(done => { release = done; }); return prior(...args); });
+  let host;
+  const view = render(<GameContext.Provider value={{ selectedGame:'iracing', activeGame:'iracing' }}><LiveCoach apiBase="http://answer-fixture" visible={false}>{value => { host = value; return null; }}</LiveCoach></GameContext.Provider>);
+  await act(async () => host.prepare()); await act(async () => host.start());
+  act(() => { host.finish(); }); await flush();
+  act(() => host.setSpeak(false)); act(() => host.setSpeak(true));
+  await act(async () => release()); await flush();
+  expect(host.notes.some(n => n.id === 'synthetic-question')).toBe(true);
+  expect(mockOutput.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test.each(['recorder', 'position'])('a question sent before the switch went off stays text while its %s is still pending', async pending => {
+  const prior = global.fetch; let release;
+  const held = value => new Promise(done => { release = () => done(value); });
+  if (pending === 'recorder') mockRecorder.finish.mockImplementation(() => held('fixture-no-mic'));
+  else global.fetch = jest.fn(async (...args) => { if (args[0].includes('/captures')) await held(); return prior(...args); });
+  let host;
+  const view = render(<GameContext.Provider value={{ selectedGame:'iracing', activeGame:'iracing' }}><LiveCoach apiBase="http://answer-fixture" visible={false}>{value => { host = value; return null; }}</LiveCoach></GameContext.Provider>);
+  await act(async () => host.prepare()); act(() => { host.start(); }); await flush(); act(() => { host.finish(); });
+  await flush();
+  act(() => host.setSpeak(false)); act(() => host.setSpeak(true));
+  await act(async () => release()); await flush();
+  expect(host.notes.some(n => n.id === 'synthetic-question')).toBe(true);
+  expect(mockOutput.play).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+test('the pit wall switch leaves a replayed fuel answer alone and the answer switch stops it before it starts', async () => {
+  const frame = { connected:true, run_id:'old-run', session_time:100, lap_number:4, session_state:4,
+    on_track:true, on_pit_road:false, is_replay:false, fuel_revision:2, fuel_approach_revision:1,
+    session_flags:0, track_surface:3, fuel_l:2.2, pit_sv_fuel:7, pit_sv_flags:16 };
+  const guard = { at:100, lap:4, revision:2, approach_revision:1, fuel:2.2, setting:7, litres:5 };
+  const prior = global.fetch;
+  global.fetch = jest.fn(async (...args) => args[0].endsWith('/utterances') ? { ok:true, json:async () =>
+    ({ note:{ id:'issued', context:{snapshot:frame}, reply:'추가 5리터입니다.' }, audio_base64:'fuel', fuel_guard:guard }) } : prior(...args));
+  mockSpotter.enabled = true; mockSpotter.view = { radio:frame };
+  const { view, host } = await answeredPage();
+  await act(async () => host().replay());
+  const options = mockOutput.play.mock.calls[1][2];
+  expect(options.valid()).toBe(true); expect(options.whilePlaying()).toBe(true);
+  act(() => host().setWallSpeak(false));
+  expect(options.valid()).toBe(true); expect(options.whilePlaying()).toBe(true);
+  expect(typeof host().replay).toBe('function');
+  act(() => { host().setSpeak(false); host().setSpeak(true); });
+  expect(options.valid()).toBe(false); expect(options.whilePlaying()).toBe(false);
+  view.unmount();
+});
+
+test('a fuel answer cannot resume or continue in the pit lane on the same run', async () => {
+  const frame = { connected:true, run_id:'old-run', session_time:100, lap_number:4, session_state:4,
+    on_track:true, on_pit_road:false, is_replay:false, fuel_revision:2, fuel_approach_revision:1,
+    session_flags:0, track_surface:3, fuel_l:2.2, pit_sv_fuel:7, pit_sv_flags:16 };
+  const guard = { at:100, lap:4, revision:2, approach_revision:1, fuel:2.2, setting:7, litres:5 };
+  const prior = global.fetch;
+  global.fetch = jest.fn(async (...args) => args[0].endsWith('/utterances') ? { ok:true, json:async () =>
+    ({ note:{ id:'issued', context:{snapshot:frame}, reply:'추가 5리터입니다.' }, audio_base64:'fuel', fuel_guard:guard }) } : prior(...args));
+  mockSpotter.enabled = true;
+  mockSpotter.view = { radio:frame };
+  const { view, page, host } = await answeredPage();
+  const options = mockOutput.play.mock.calls[0][2];
+  expect(options.valid()).toBe(true);
+  const replay = host().replay;
+  expect(typeof replay).toBe('function');
+  act(() => options.onStatus('interrupted', 'preempted'));
+  mockSpotter.view = { radio:{ ...frame, on_pit_road:true, fuel_revision:3, fuel_approach_revision:2 } };
+  view.rerender(page('iracing'));
+  expect(options.valid()).toBe(false);
+  expect(options.whilePlaying()).toBe(false);
+  expect(host().replay).toBeNull();
+  await act(async () => replay());
+  await act(async () => jest.advanceTimersByTime(300));
+  expect(mockOutput.play).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
 test('same-context answer resumes at most MAX_RESUMES and records actual completion separately', async () => {
   const { view } = await answeredPage();
   for (let i = 0; i <= MAX_RESUMES; i += 1) {

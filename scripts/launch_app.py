@@ -332,8 +332,14 @@ def _tree_state(folder: Path) -> dict:
 
 
 def _content_state(state: dict) -> dict:
-    return {name: {key: value[key] for key in ('kind', 'bytes', 'mtime_ns', 'sha256') if key in value}
-            for name, value in state.items()}
+    # A directory's index allocation can change across copies (e.g. NTFS).
+    # Only cross-copy comparisons use this projection. Both trees still have
+    # their complete individual pins rechecked before promotion.
+    result = {}
+    for name, value in state.items():
+        fields = ('kind', 'mtime_ns') if value['kind'] == 'directory' else ('kind', 'bytes', 'mtime_ns', 'sha256')
+        result[name] = {key: value[key] for key in fields}
+    return result
 
 
 def _workspace(root: Path, workspace: Path, create: bool = True) -> Path:
@@ -656,35 +662,81 @@ def commands(need_api: bool, need_ui: bool) -> dict[str, list[str]]:
 
 
 def install_packages() -> None:
-    """What 설치.bat installs, for an update whose package lists changed."""
+    """What 설치.bat installs, for an update whose package lists changed. A failure is tried again at the next start.
+
+    Raises when the server's own packages do not meet the new lists. The voice service can wait."""
     print("필요한 패키지가 바뀌어 설치합니다…", flush=True)
     backend = ROOT / "iRacing_Backend"
     result = subprocess.run([sys.executable, "-m", "pip", "install", "--prefer-binary",
                              "-r", str(backend / "requirements_core.txt"), "-r", str(backend / "requirements_voice.txt")],
                             cwd=ROOT, env={**os.environ, "PYYAML_FORCE_LIBYAML": "0"}, check=False)
+    needed = packages_needed()
     if result.returncode:
-        print("패키지를 설치하지 못했습니다. 설치.bat을 한 번 실행하세요.", flush=True)
+        needed.parent.mkdir(exist_ok=True)
+        needed.touch()
+        # Without an index pip succeeds only when everything listed is installed already.
+        met = subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--quiet",
+                              "-r", str(backend / "requirements_core.txt")], cwd=ROOT, check=False)
+        if met.returncode:
+            raise RuntimeError("새 버전에 필요한 패키지를 설치하지 못해 실행을 중단합니다."
+                               "\n인터넷 연결을 확인하고 다시 실행하거나 설치.bat을 실행하세요.")
+        print("음성 서비스 패키지를 설치하지 못했습니다. 다음 실행에서 다시 시도합니다.", flush=True)
+    else:
+        needed.unlink(missing_ok=True)
+
+
+def packages_needed() -> Path:
+    return app_update.work_dir(ROOT) / 'packages-needed'
 
 
 def apply_update() -> None:
     """Copy a downloaded update over the program while none of it runs; a failure leaves it for the next start."""
-    if not app_update.read_pending(ROOT):
+    pending = app_update.read_pending(ROOT)
+    applying = app_update.work_dir(ROOT) / 'applying'
+    if not pending:
+        if applying.exists():
+            raise RuntimeError("중단된 업데이트 자료를 읽지 못했습니다. 다시 실행해도 같으면 새 폴더에 같은 버전을 다시 설치하세요.")
+        if packages_needed().exists():
+            install_packages()
         return
-    print("내려받은 업데이트를 적용합니다…", flush=True)
+    log = lambda text: print(text, flush=True)
     try:
-        result = app_update.apply_staged(ROOT, log=lambda text: print(text, flush=True))
+        if not pending.get("has_build") and not (ROOT / ".git").exists():
+            import install_ui
+            if not app_update.check_staged(ROOT, pending, log, every=True):
+                return
+            # Build in staging so a missing toolchain cannot leave a new API behind an old screen.
+            tree = app_update.work_dir(ROOT) / "app"
+            try:
+                # Only this launcher builds here. A window closed during the build leaves its lock behind.
+                (tree / BUILD_LOCK).unlink(missing_ok=True)
+            except OSError:
+                pass  # still held by a running build, which refuses this one below
+            if install_ui.install(source_root=tree):
+                if not app_update.revert(ROOT):
+                    raise RuntimeError("중단된 업데이트의 화면을 다시 준비하지 못해 실행을 중단합니다.")
+                print("새 화면을 준비하지 못해 업데이트를 보류합니다.", flush=True)
+                return
+        print("내려받은 업데이트를 적용합니다…", flush=True)
+        result = app_update.apply_staged(ROOT, log=log, pending=pending)
     except OSError as error:
-        print(f"업데이트를 적용하지 못했습니다. 이번에는 지금 버전으로 실행합니다. {error}", flush=True)
+        if applying.exists():
+            raise RuntimeError(f"업데이트가 끝나지 않아 실행을 중단합니다. 파일 잠금을 해제하고 다시 실행하세요. {error}") from error
+        print(f"업데이트를 적용하지 못해 지금 버전으로 실행합니다. 다음 실행에서 다시 시도합니다. {error}", flush=True)
         return
     if not result:
         return
     print(f"{result['version']} 적용 완료 · 바뀐 파일 {result['files']:,}개", flush=True)
-    if result["requirements_changed"]:
+    if result["requirements_changed"] or packages_needed().exists():
         install_packages()
-    if not result["has_build"] and not build_is_current():
-        import install_ui                     # the tag's source came without a built screen
-        if install_ui.install():
-            print("화면을 새로 만들지 못했습니다. 기존 화면으로 실행합니다. 설치.bat을 실행하면 다시 만듭니다.", flush=True)
+    if not result.get("has_build") and (ROOT / "node_modules" / "react-scripts").is_dir():
+        # A source installation keeps its own dependencies and build record. The staged ones do not count here.
+        import install_ui
+        install_ui.install(source_root=ROOT)
+    try:
+        app_update.finish_staged(ROOT)
+    except OSError as error:
+        print(f"업데이트는 적용했지만 임시 파일을 정리하지 못했습니다. 다음 실행에서 다시 정리합니다. {error}", flush=True)
 
 
 def stop_process(process: subprocess.Popen) -> None:
@@ -729,6 +781,8 @@ def run(startup_timeout: float, open_browser: bool) -> int:
                                "\n해당 프로그램을 확인하거나 잠시 후 다시 실행하세요.")
     if not api_running and not ui_running:
         apply_update()
+    if (app_update.work_dir(ROOT) / 'applying').exists():
+        raise RuntimeError("업데이트 복구가 필요합니다. 실행 중인 프로그램을 종료하고 다시 실행하세요.")
     if not ui_running:
         print("화면 파일 확인 중…", flush=True)
     launch_commands = commands(not api_running, not ui_running)

@@ -108,6 +108,9 @@ class Delivery(unittest.TestCase):
         self.assertEqual(kinds(rows)["radio_failed"], "review")
         self.assertNotIn("radio_safety_expired", kinds(rows))
 
+    def test_a_repeat_left_out_is_not_a_muted_radio(self):
+        self.assertNotIn("radio_muted", kinds(audit(event("muted", "blue", reason="already_heard"))))
+
     def test_expired_priority_and_partial_audio(self):
         for key in ("red", "caution", "hazard_slow_ahead", "clear_all", "yellow"):
             result = kinds(audit(event("expired", key, waiting={"last_reason": "queue_priority"})))

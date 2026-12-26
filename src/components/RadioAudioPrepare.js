@@ -12,7 +12,12 @@ export default function RadioAudioPrepare({ apiBase, selectionGeneration }) {
   const owner = useRef(null);
   const call = useCallback(async (path = '', method = 'GET') => {
     const current = owner.current;
-    if (!current || current.request || document.visibilityState === 'hidden') return;
+    if (!current || document.visibilityState === 'hidden') return;
+    if (current.request) {
+      if (method !== 'POST' || current.method !== 'GET') return;
+      current.request.abort();
+    }
+    current.method = method;
     const controller = new AbortController();
     current.request = controller;
     try {

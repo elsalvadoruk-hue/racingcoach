@@ -109,10 +109,10 @@ def _clean(raw, *, exit_only=False, retain_incomplete=False):
     return row
 
 
-def _group(row):
+def _group(row, *, exit_only=False):
     return tuple(row[key] for key in _GROUP) + tuple(row['practical'][key] for key in
                                                    ('run_hash', 'producer_generation', 'stint_id', 'phase_method')) + (
-                                                       row['practical'].get('measurement_basis'),)
+                                                       None if exit_only else row['practical'].get('measurement_basis'),)
 
 
 def _unavailable(reason):
@@ -198,7 +198,7 @@ def _build(row, previous_rows, *, epoch, exit_at, run_id, kind,
         return _unavailable('CURRENT_OBSERVATION_INVALID')
     if not isinstance(previous_rows, (list, tuple)) or len(previous_rows) > MAX_ROWS:
         return _unavailable('HISTORY_LIMIT_OR_FORMAT')
-    group = _group(current)
+    group = _group(current, exit_only=exit_only)
     unique, conflicts = {}, set()
     corner, phase, window = current['corner'], current['phase'], current['window']
     for raw in previous_rows:
@@ -210,7 +210,7 @@ def _build(row, previous_rows, *, epoch, exit_at, run_id, kind,
                 or raw['window'] != window):
             continue
         candidate = _clean(raw)
-        if candidate is None or _group(candidate) != group:
+        if candidate is None or _group(candidate, exit_only=exit_only) != group:
             continue
         if candidate['id'] == current['id']:
             if exit_only:

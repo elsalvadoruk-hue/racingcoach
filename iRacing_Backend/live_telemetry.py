@@ -14,6 +14,7 @@ from time import perf_counter
 from collections import deque
 from contextlib import contextmanager, nullcontext
 import ctypes
+import gc
 import logging
 import math
 import random
@@ -23,7 +24,7 @@ import sys
 import threading
 import time
 import uuid
-from race_engineer import RaceEngineer, read_race, parse_measure, confirmed_position
+from race_engineer import RaceEngineer, read_race, parse_measure, confirmed_position, wheel_order
 from spotter import AlongsideSpeed, Spotter
 from race_radio import RaceRadio
 from qualifying_traffic import is_open_qualifying
@@ -49,7 +50,7 @@ from overlay_cards import OverlayLapEvents
 from radio_audio import CALLS as FIXED_CALLS
 from live_sectors import LapSectors, RivalSectors, place_name
 from live_damage import DamageWatch, PitStopWatch, damage_parts, repair_parts
-from live_pit import COLD_TYRE_S, PitKnowledge, PitLossWatch, TyreWatch, stall_estimate, tyre_advice
+from live_pit import COLD_TYRE_S, PitKnowledge, PitLossWatch, TyreWatch, clear_entry_flags, stall_estimate, tyre_advice
 from timing_log import TimingLog
 from traffic_log import TrafficLog, traffic_snapshot
 from oval_spotter import track_context, read_pacing
@@ -70,11 +71,35 @@ def number(value):
     return None
 
 
+def _fuel_flags_changed(before, after):
+    # Losing the channel is different from a confirmed clear track.
+    return before != after and (before is None or after is None or bool((int(before) ^ int(after)) & 0xC119))
+
+
+def _repair_revised(old, sample):
+    """An active repair can count down one 60 Hz tick on a held iRacing clock."""
+    for key in ('pit_repair_left_s', 'pit_optional_repair_left_s'):
+        if old.get(key) == sample.get(key):
+            continue
+        a, b = number(old.get(key)), number(sample.get(key))
+        tick = number(old.get('session_tick'))
+        # The original positive timer has already excluded fuel-only delay.
+        # Never admit a start, end, missing value or a changed service here.
+        if not (a is not None and b is not None and 0 < b < a and a-b <= .017
+                and tick is not None and tick.is_integer() and number(sample.get('session_tick')) == tick+1
+                and old.get('track_surface') == sample.get('track_surface') == 1
+                and old.get('pit_service_status') == sample.get('pit_service_status') == 1
+                and sample.get('on_pit_road') is True):
+            return True
+    return False
+
+
 def session_identity(weekend, driver_info):
     drivers = driver_info.get('Drivers') or []
     driver = next((d for d in drivers if d.get('CarIdx') == driver_info.get('DriverCarIdx')), {})
     return {
         'session_id': str(weekend.get('SessionID') or ''),
+        **({'lmu_shared_session': weekend['LmuSharedSession']} if weekend.get('LmuSharedSession') else {}),
         'series_id': str(weekend.get('SeriesID') or ''),
         'subsession_id': str(weekend.get('SubSessionID') or ''),
         'track_id': str(weekend.get('TrackID') or ''),
@@ -155,6 +180,7 @@ _OVERLAY_HISTORY_FIELDS = (
 
 class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
     SAMPLE_RATE_HZ, BUFFER_SECONDS = 30, 180
+    _settle_due, _settled_at = False, -math.inf  # see _settle_heap
 
     def __init__(self, sdk_factory=None, clock=time.time, result_observer=None, *, retain_full_history=False):
         self.clock = clock
@@ -206,7 +232,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.race_plan = RacePlan()
         self.plan_options = {}
         self.radio.pit_trial_due = self._pit_trial_due
-        self.radio.plan_valid = lambda item, now: self.race_plan.valid(*item, now, self.radio.latest)
+        self.radio.plan_valid = lambda item, now: self.race_plan.pending_valid(self, item, now)
         self.pit_wall.traffic = self.radio.traffic
         self.pit_wall.shared_traffic = True
         self.corners = LiveCornerCoach()
@@ -256,12 +282,11 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
         self.traffic_log = TrafficLog()
         self.tyres = TyreWatch()
         self.pit_loss = PitLossWatch()
-        self.drill = CornerDrill()          # today's practice corner with Active Reset (live_drill)
+        self.drill = CornerDrill(clock)          # today's practice corner with Active Reset (live_drill)
         self.practice = LivePractice()
         self.overlay_laps = OverlayLapEvents()
         self._drill_spoken = 0
         self.pit_rule = None                  # 'CONCURRENT' or 'SEQUENTIAL', as the driver set it for this series
-        self._tyres_fitted = None
         self.race_options = {'reserve_laps': .5, 'pit_loss_s': None, 'fuel_save_mode': 'finish'}
         self._logged_failure = -math.inf
         self._link = None                     # last logged link state, so drops leave a trace
@@ -431,13 +456,14 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if self.run_id is not None:
                     self.drill.stop('SESSION_CHANGED')
                     self.practice.reset('SESSION_CHANGED')
+                self._settle_due = True
                 self.samples.clear()
                 self._overlay_points = None
                 self._full_sample_count = 0
                 self.lap_fuel = None
                 self.fuel_history.clear()
                 self.fuel_feedback.clear()
-                self._fuel_measured_at = self._fuel_condition = None
+                self._fuel_measured_at = self._fuel_previous_at = self._fuel_condition = None
                 self.energy.reset()
                 self.speech_windows.reset()
                 self.pit_wall.reset()
@@ -463,7 +489,6 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self.pit_stop.reset()
                 self.tyres.reset()
                 self.pit_loss.reset()
-                self._tyres_fitted = None
                 self._stint = {}
                 self._briefed = {}
                 self._brief_attempts = {}
@@ -487,6 +512,12 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     observation.update(supported=False, body_beta_deg=None, reason_codes=['SOURCE_RESET'])
                 sample['slip_observation'] = observation
             if self.samples and self.samples[-1]['session_time'] == session_time:
+                self._check_fuel_revision(self.samples[-1], sample, race)
+                # A newer tick can withdraw side clearance on a paused session clock.
+                before, after = number(self.samples[-1].get('session_tick')), number(raw_session_tick)
+                if (self.spotter.run_id == self.run_id and before is not None and after is not None
+                        and after > before and sample.get('car_left_right') in (2, 3, 4, 5, 6)):
+                    self.spotter.revoke_clear(sample['car_left_right'], now)
                 # LMU scoring can revoke an earlier lap without a new telemetry
                 # tick. Preserve lifecycle evidence without replaying fuel,
                 # audio, question, timing or other telemetry consumers.
@@ -509,20 +540,32 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                       'lap_workload_in_s': self.speech_windows.lap_budget(sample),
                       'lap_preparation_ready': self.speech_windows.lap_ready(sample, preparation=True), 'speech_hold_s': self.speech_hold_s}
             if race is not None:
+                old_owner = self.pit_wall.fuel_owner
                 self.pit_wall.ingest(race, self.run_id, session_time)
+                if old_owner is not None and self.pit_wall.fuel_owner != old_owner:
+                    self._forget_tank()
                 try:
                     self.timing_log.record(race, self.run_id, session_time, identity=identity, wall_time=now)
                 except Exception:
                     if not self._briefed.get('timing_log_failed'):
                         self._briefed['timing_log_failed'] = True
                         logger.exception('Race timing log failed; recording stopped for this run')
+            if self.samples:
+                self._check_fuel_transition(self.samples[-1], sample)
             self._track_fuel(sample)
+            sample['fuel_revision'] = self.pit_wall.fuel_revision
+            sample['fuel_approach_revision'] = self.pit_wall.fuel_approach_revision
             self.energy.ingest(sample)
             sample['fuel_l_per_lap'] = max(self.fuel_history) if self.fuel_history else None
             sample['fuel_consumption_samples'] = list(self.fuel_history)
             if self.pit_wall.race.get('game') == 'iracing':
+                self.pit_wall.observe_leader_white(sample, self.samples[-1] if self.samples else None)
                 sample['position_confirmed'] = confirmed_position(self.pit_wall.race, sample, self.pit_wall.race_at)
             if sample.get('session_state') == 5:
+                if (self.last_clock is not None and self.samples and sample.get('on_track') is True
+                        and sample.get('is_replay') is False and self.pit_wall.run_id == self.run_id
+                        and 0 < session_time - self.samples[-1]['session_time'] <= .5):
+                    self.pit_wall.confirm_white_crossing(sample, sample.get('session_flags'), self.samples[-1])
                 endpoint = self.pit_wall.final_progress
                 completed, pct = number(sample.get('lap_completed')), number(sample.get('distance_pct'))
                 if endpoint is not None and completed is not None and pct is not None and 0 <= pct <= 1:
@@ -551,11 +594,14 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             formation_context = self.formation_context.ingest(self.radio.metadata, self.run_id)
             if formation_context.get('official_grid') and not self.radio.metadata.get('official_grid'):
                 self.radio.metadata['official_grid'] = formation_context['official_grid']
-            if race is not None and (self.race_history.path or self.history_lookup or self.notes_lookup):
+            # Only the pre-grid display and formation briefing read this cache.
+            # Result writes have their own submission in _keep_result.
+            if (race is not None and sample.get('session_state') in (1, 2, 3)
+                    and (self.race_history.path or self.history_lookup or self.notes_lookup)):
                 self.formation_archive.submit(self.identity, now)
             self.race_result.ingest(sample, self.radio.metadata, self.run_id, now)
-            self._coach_corners(identity, sample, now)
-            self._observe_slip(identity, sample, now)
+            traffic = self._coach_corners(identity, sample, now)
+            self._observe_slip(identity, sample, now, traffic=traffic)
             self.race_plan.ingest(self, sample, race, now)
             try:
                 expected = (self.drill.plan or {}).get('identity')
@@ -563,12 +609,13 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                           'track': str(identity.get('track_id') or identity.get('track_name') or ''),
                           'config': str(identity.get('track_config') or '')}
                 if expected and expected != actual:
-                    self.drill.stop('IDENTITY_CHANGED')
-                self.drill.ingest(sample, self.radio.metadata.get('track_length_m'))
-                kind = str(self.radio.metadata.get('session_type') or sample.get('session_type') or '').lower()
-                if kind == 'race' or 'qual' in kind:
+                    self.stop_drill('IDENTITY_CHANGED')
+                if not self.drill_allowed(sample):
+                    if self.drill.plan:
+                        self.stop_drill('SESSION_CHANGED')
                     self.practice.pause()
                 else:
+                    self.drill.ingest(sample, self.radio.metadata.get('track_length_m'))
                     self.practice.ingest(identity, sample, self.run_id, self.drill)
                 self._speak_drill(now)
             except Exception:
@@ -616,12 +663,15 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.samples[index] = reduced
             self._full_sample_count -= 1
 
-    def _observe_slip(self, identity, sample, now):
+    def _observe_slip(self, identity, sample, now, *, traffic=None):
         if not self.slip_shadow_enabled:
             return
         try:
-            from spotter_context import traffic_context
-            traffic = traffic_context(self.radio.metadata, sample.get('session_time'))
+            # Share only the strict observation from this tick. Corrections
+            # and incomplete coaching passes still need their own check.
+            if traffic is None:
+                from spotter_context import traffic_context
+                traffic = traffic_context(self.radio.metadata, sample.get('session_time'))
             definitions = getattr(self.corners, 'definitions', [])
             self.slip_safety.observe_telemetry(sample, run_id=self.run_id, game=self.game,
                 corner_zones=definitions, traffic_context=traffic, observed_at=now, now=now,
@@ -699,6 +749,10 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             link, observed_at = self._link_observation
             view['link_state'] = (link if link in ('DRIVING', 'OFF_TRACK', 'REPLAY', 'DISCONNECTED')
                                   and observed_at is not None and 0 <= now-observed_at < 1 else None)
+            # A new countdown or withdrawal is eligible for the next 20 ms check.
+            # With no drill, avoid extra work on unpublished heartbeats.
+            if self.drill.plan is not None:
+                view['drill'] = self.drill.fast_view(now)
             if should_publish is not None and not should_publish(view):
                 return None
             view['game'] = self.game if self.state == 'CONNECTED' else None
@@ -707,11 +761,17 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             if pipeline is not None and pipeline['run_id'] == self.run_id:
                 view['pipeline'] = pipeline
             view['radio'] = self.radio.view(now) if self.state == 'CONNECTED' else {'connected': False, 'events': [], 'history': [], 'capabilities': {}}
+            if view['radio'].get('connected'):
+                view['radio']['fuel_revision'] = self.pit_wall.fuel_revision
+                view['radio']['fuel_approach_revision'] = self.pit_wall.fuel_approach_revision
+                if self.pit_wall.fuel_recheck_at == view['radio'].get('session_time'):
+                    view['radio']['fuel_recheck'] = True
             view['settings'] = self.spotter_settings()
             view['banter_shadow'] = self.banter.view(now) if self.state == 'CONNECTED' else []
             view['oval_shadow'] = self.oval_procedures.view(now) if self.state == 'CONNECTED' else []
             # Only the beeps travel on the fast path; the attempts table is read with /drill.
-            view['drill'] = {'active': self.drill.plan is not None, 'serial': self.drill.serial, 'events': self.drill.events[-6:]}
+            if 'drill' not in view:
+                view['drill'] = self.drill.fast_view(now)
             return view
 
     def spotter_settings(self):
@@ -733,19 +793,202 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
             self.radio.pit_box_enabled = settings['pit_box_enabled']
             return self.spotter_settings()
 
+    def _forget_tank(self):
+        self.fuel_history.clear()
+        self.fuel_feedback.clear()
+        self.lap_fuel = self._fuel_measured_at = self._fuel_previous_at = self._fuel_condition = None
+        self.pit_stop.reset()
+        self.pit_loss.reset()
+
+    def _check_fuel_transition(self, old, s):
+        # A brief driver flag between pit-wall polls cancels only the optional
+        # reduction. Ordinary fuel notices retain their own freshness rules.
+        if self.pit_wall.entry_order and not clear_entry_flags(s, self.pit_wall.race):
+            self.pit_wall.entry_order = None
+        # A transient veto between player polls must not disappear when
+        # e.g. a driver changes the setting back to its original value.
+        if (old.get('on_pit_road') is not s.get('on_pit_road')
+                or old.get('on_track') is not s.get('on_track')
+                or old.get('is_replay') is not s.get('is_replay')
+                or s['session_time'] < old['session_time'] or s['session_time'] - old['session_time'] >= 2
+                or old.get('session_state') != s.get('session_state')
+                or old.get('track_surface') != s.get('track_surface') and s.get('track_surface') not in (2, 3)
+                or old.get('fuel_l') is not None and s.get('fuel_l') is None
+                or _fuel_flags_changed(old.get('session_flags'), s.get('session_flags'))
+                or old.get('tow_time_s') != s.get('tow_time_s') and (number(s.get('tow_time_s')) or 0) > 0):
+            self.pit_wall.revoke_fuel()
+        elif ((old.get('pit_sv_flags') != s.get('pit_sv_flags') or old.get('pit_sv_fuel') != s.get('pit_sv_fuel'))
+              and self.pit_wall._fuel_setting(old) != self.pit_wall._fuel_setting(s)):
+            self.pit_wall.revoke_fuel(setting_only=True)
+
+    def _check_fuel_revision(self, old, s, race):
+        """A second observation can only withdraw evidence. Keep the original frame's age."""
+        wall = self.pit_wall
+        route = getattr(wall, 'nurb_route', None)
+        if route:
+            route.revise(old, s, race)
+        if wall.entry_order and not clear_entry_flags(s, race if race is not None else wall.race):
+            wall.entry_order = None
+        owner = wall.tank_owner(race)
+        if owner is not None and wall.fuel_owner is not None and owner != wall.fuel_owner:
+            wall.change_tank()
+            self._forget_tank()
+            wall.fuel_recheck_at = old['session_time']
+            return
+        lane_changed = (old.get('on_pit_road') != s.get('on_pit_road')
+                        or old.get('track_surface') != s.get('track_surface'))
+        # All scoring corrections share the original physics frame. A
+        # second correction can match that frame yet contradict the first.
+        if (getattr(self, 'game', None) == 'lmu'
+                and self.pit_stop.conflicts_with_lmu_lane(s.get('on_pit_road'))):
+            self.pit_stop.revoke_visit()
+        changed = any(old.get(k) != s.get(k) for k in
+                      ('on_track', 'is_replay', 'tow_time_s', 'track_wetness', 'pit_service_status'))
+        if old.get('on_pit_road') is True and self.game == 'iracing':
+            # A correction can invalidate a fuel-only stop without changing
+            # the fuel order. Ignore harmless jitter within a speed band.
+            old_speed, speed = number(old.get('speed_mps')), number(s.get('speed_mps'))
+            moved = (old_speed != speed and (old_speed is None or speed is None
+                                             or (abs(old_speed) < .5) != (abs(speed) < .5)))
+            if (moved or _repair_revised(old, s) or old.get('pit_sv_flags') != s.get('pit_sv_flags')
+                    or old.get('session_state') != s.get('session_state')):
+                self.pit_stop.revoke_visit()
+                self.pit_loss.reset()
+        lap_changed = old.get('lap_number') != s.get('lap_number') or old.get('lap_completed') != s.get('lap_completed')
+        pending_lane = False
+        if lane_changed or old.get('fuel_l') != s.get('fuel_l') or old.get('distance_pct') != s.get('distance_pct'):
+            # iRacing sometimes advances a single physics tick on a held
+            # session clock. A small forward movement is not a correction.
+            before, after = number(old.get('session_tick')), number(s.get('session_tick'))
+            p, q = number(old.get('distance_pct')), number(s.get('distance_pct'))
+            a, b = number(old.get('fuel_l')), number(s.get('fuel_l'))
+            motion = (self.game == 'iracing' and None not in (before, after, p, q, a, b)
+                      and after == before + 1 and 0 <= q-p <= .004
+                      and -.02 <= b-a <= (.11 if s.get('on_pit_road') is True else 0))
+            if self.game == 'lmu' and not changed and a is not None and a == b:
+                # The 5 Hz scoring stream can catch up with a previously
+                # projected position at the very same physics instant.
+                # Ignore only that small adjustment. Never advance the
+                # sample, add consumption or renew a playback lease here.
+                last = number(old.get('lmu_scoring_sample_time'))
+                score = number(s.get('lmu_scoring_sample_time'))
+                at = number(s.get('lmu_telemetry_sample_time'))
+                scoring_only = (None not in (last, score, at, p, q)
+                                and old.get('lmu_telemetry_sample_time') == at == s['session_time']
+                                and last < score <= at and at - last <= .5
+                                and s.get('lmu_scoring_updated') is True and s.get('lmu_telemetry_updated') is False
+                                and s.get('lmu_scoring_held') is False and old.get('lmu_scoring_held') is False
+                                and 0 <= p < 1 and 0 <= q < 1)
+                motion = scoring_only and abs(p-q) <= .002
+                if (motion and lane_changed and not lap_changed
+                        and old.get('on_track') is True and old.get('is_replay') is False
+                        and old.get('session_state') == s.get('session_state') == 4
+                        and old.get('session_flags') == s.get('session_flags')
+                        and type(old.get('on_pit_road')) is bool and type(s.get('on_pit_road')) is bool
+                        and s['on_pit_road'] is not old['on_pit_road']
+                        and old.get('track_surface') == (2 if old['on_pit_road'] else 3)
+                        and s.get('track_surface') == (2 if s['on_pit_road'] else 3)
+                        and wall.fuel_owner and wall.tank_owner(wall.race) == wall.fuel_owner
+                        and (race is None or owner == wall.fuel_owner)):
+                    # A delayed lane bit revokes the estimate immediately.
+                    # It can neither start nor finish a fill before physics
+                    # confirms the same lane on the next advancing sample.
+                    self.pit_stop.expect_lmu_lane(s['on_pit_road'])
+                    pending_lane = True
+                if scoring_only and not lane_changed and lap_changed and p >= .998:
+                    # The adapter caps projected progress at .9999 while
+                    # scoring trails. Bound the new lap by travel since the
+                    # last anchor. Only a new physics tick can close the lap.
+                    lap = number(old.get('lap_number'))
+                    limit = .002
+                    speed, length = number(s.get('speed_mps')), number(wall.race.get('track_length_m'))
+                    if (p >= .9999-1e-9 and speed is not None and 0 < speed <= 125 and length and length >= 1000
+                            and old.get('speed_mps') == speed and wall.race.get('game') == 'lmu'
+                            and wall.fuel_owner and wall.tank_owner(wall.race) == wall.fuel_owner
+                            and (race is None or owner == wall.fuel_owner)):
+                        limit = max(limit, min(.02, (speed * (at-last) + 1.) / length))
+                    in_lane = (old.get('on_pit_road') is True and old.get('track_surface') == 2
+                               and old.get('session_state') == 4 and wall.race.get('game') == 'lmu'
+                               and speed is not None and speed == old.get('speed_mps') and 0 < speed <= 125
+                               and length and length >= 1000 and q <= (speed * (at-last) + 1.) / length
+                               and wall.fuel_owner
+                               and wall.tank_owner(wall.race) == wall.fuel_owner
+                               and (race is None or owner == wall.fuel_owner))
+                    if (q <= limit and lap is not None and lap.is_integer() and old.get('lap_completed') == lap-1
+                            and s.get('lap_number') == lap+1 and s.get('lap_completed') == lap
+                            and old.get('on_track') is True and old.get('is_replay') is False
+                            and ((old.get('on_pit_road') is False and old.get('track_surface') == 3) or in_lane)
+                            and old.get('session_state') == s.get('session_state')
+                            and old.get('session_flags') == s.get('session_flags')):
+                        if in_lane:
+                            # The timing line may run through the pit lane.
+                            # Retain the flow observation only, never a lap.
+                            self.lap_fuel = None
+                            if wall._fuel_setting(old) != wall._fuel_setting(s):
+                                self.pit_stop.revoke_visit()
+                        wall.revoke_fuel(old['session_time'])
+                        return
+            if not motion:
+                changed = True
+        changed = changed or lap_changed or lane_changed
+        # On a corrected frame the old sample remains visible. Revoke
+        # conflicting pit advice until a fresh observation replaces it.
+        setting = (wall._fuel_setting(old) != wall._fuel_setting(s)
+                   or wheel_order(old) != wheel_order(s)
+                   or bool(old.get('declared_wet')) != bool(s.get('declared_wet')))
+        if (not changed and not setting and old.get('session_state') == s.get('session_state')
+                and not _fuel_flags_changed(old.get('session_flags'), s.get('session_flags'))):
+            return
+        wall.revoke_fuel(old['session_time'])
+        if changed:
+            if route:
+                route.revoke(old['session_time'])
+            self.lap_fuel = None
+            if self._fuel_measured_at == old['session_time']:
+                # A contradictory line sample also affects the lap just closed.
+                if self.fuel_history:
+                    self.fuel_history.pop()
+                if self.fuel_feedback and self.fuel_feedback[-1].get('at') == old['session_time']:
+                    self.fuel_feedback.pop()
+                wall.fuel_profile.reset()
+                self._fuel_measured_at = self._fuel_previous_at
+                self._fuel_previous_at = None
+        if (changed and not pending_lane) or (setting and old.get('on_pit_road') is True):
+            self.pit_stop.revoke_visit()
+            self.pit_loss.revise(old, s)
+
     def _track_fuel(self, sample):
+        if (getattr(self, 'game', None) == 'iracing'
+                and str((getattr(self, 'identity', None) or {}).get('track_id')) == '262'):
+            if self.pit_wall.nurb_route is None:
+                from nurb_route import NurbRoute
+                self.pit_wall.nurb_route = NurbRoute()
+            self.pit_wall.nurb_route.observe(sample)
         pct, fuel = number(sample.get('distance_pct')), number(sample.get('fuel_l'))
-        lap = sample.get('lap_number')
-        if pct is None or fuel is None or lap is None:
+        lap = number(sample.get('lap_number'))
+        at = number(sample.get('session_time'))
+        previous = self.lap_fuel
+        profile = getattr(self.pit_wall, 'fuel_profile', None)
+        continuous = previous is not None and at is not None and 0 < at - previous['at'] <= 2
+        # iRacing can report a small residual either side of the line
+        # before the lap counter changes. Only normalize this local copy.
+        if (continuous and pct is not None and .97 <= previous['pct'] <= 1
+                and getattr(self, 'game', None) == 'iracing'):
+            if -.0001 <= pct < 0 and lap == previous['lap'] + 1:
+                pct = 0.
+            elif 1 < pct <= 1.0002 and lap == previous['lap']:
+                pct = 1.
+        if (at is None or pct is None or not 0 <= pct <= 1 or fuel is None
+                or fuel < 0 or lap is None or not lap.is_integer() or lap < 0):
             self.lap_fuel = None
             return
-        previous = self.lap_fuel
+        lap = int(lap)
         usable = (sample.get('on_track') is True and sample.get('is_replay') is False
                   and sample.get('on_pit_road') is False)
-        continuous = (previous is not None and 0 < sample['session_time'] - previous['at'] <= 2)
         # Refuelling invalidates this lap's measurement, not already measured
-        # consumption. The old adjacent-sample reset depended on SDK cadence.
-        if previous and fuel > previous['fuel'] + .02:
+        # consumption. A slow fill can add less than .02 L per update.
+        refilled = previous is not None and fuel > previous['low'] + .02
+        if refilled and self.fuel_feedback:
             self.fuel_feedback.clear()
         last_measurement = getattr(self, '_fuel_measured_at', None)
         wet = number(sample.get('track_wetness'))
@@ -755,43 +998,70 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 or condition is not None and old_condition is not None and condition != old_condition):
             self.fuel_history.clear()
             self.fuel_feedback.clear()
+            if profile is not None:
+                profile.reset()
             previous = None
-            self._fuel_measured_at = None
+            self._fuel_measured_at = self._fuel_previous_at = None
         if condition is not None:
             self._fuel_condition = condition
+        line_fuel, line_at = fuel, at
+        crossing = False
         if previous and lap != previous['lap']:
-            use = previous['start_fuel'] - fuel
-            if (previous.get('measured', previous['clean']) and usable and continuous
-                    and previous['distance'] >= .94 and previous['pct'] >= .95 and pct <= .03
-                    and lap == previous['lap'] + 1 and .05 < use < previous['start_fuel']):
+            # An earlier pit invalidates the old lap but the two endpoints
+            # may still establish a precise *start* for the next lap.
+            crossing = (continuous and previous['usable'] and usable and lap == previous['lap'] + 1
+                        and .95 <= previous['pct'] <= 1 and pct <= .03 and fuel <= previous['fuel'] + .02)
+            if crossing and previous['pct'] == 1.:
+                line_fuel, line_at = previous['fuel'], previous['at']
+            elif crossing and pct > 0:
+                # Use the same physical boundary at both ends of the lap.
+                tail = pct / (1. - previous['pct'] + pct)
+                line_fuel += tail * (previous['fuel'] - fuel)
+                line_at -= tail * (at - previous['at'])
+            use = previous['start_fuel'] - line_fuel
+            if (crossing and previous['measured'] and not refilled
+                    and previous['distance'] >= .94 and .05 < use < previous['start_fuel']):
                 self.fuel_history.append(round(use, 3))
+                self._fuel_previous_at = last_measurement
                 self._fuel_measured_at = sample['session_time']
-                if previous['clean'] and sample.get('incidents') == previous['incidents']:
+                clean = (previous['clean'] and sample.get('incidents') == previous['incidents']
+                         and not int(sample.get('session_flags') or 0) & 0xC108)
+                if profile is not None:
+                    profile.complete(previous, line_at, line_fuel, clean)
+                if clean:
                     self.fuel_feedback.append({'lap': previous['lap'], 'use_l': round(use, 3),
                         'target_l': previous['target_l'], 'mode': previous['mode'], 'reserve_laps': previous['reserve_laps'], 'at': sample['session_time']})
             previous = None
         if previous is None:
+            measured = usable and (crossing or pct <= .002)
+            if profile is not None:
+                profile.start(pct, at, fuel, crossing=(line_at, line_fuel) if crossing else None)
             view = self.pit_wall.view(sample, max(self.fuel_history) if self.fuel_history else None,
                                       len(self.fuel_history), **self.race_options)
-            self.lap_fuel = {'lap': lap, 'pct': pct, 'distance': 0., 'start_fuel': fuel, 'fuel': fuel,
-                             'incidents': sample.get('incidents'), 'clean': pct <= .03 and usable, 'measured': pct <= .03 and usable,
+            self.lap_fuel = {'lap': lap, 'pct': pct, 'distance': 0., 'start_fuel': line_fuel, 'fuel': fuel,
+                             'incidents': sample.get('incidents'), 'clean': measured, 'measured': measured,
+                             'usable': usable, 'low': fuel,
                              'at': sample['session_time'], 'target_l': view.get('fuel_save_target_l_per_lap'),
                              'reserve_laps': self.race_options.get('reserve_laps', .5),
                              'mode': self.race_options.get('fuel_save_mode', 'finish')}
         else:
             delta = pct - previous['pct']
-            if not continuous or not usable or not 0 <= delta <= .1 or fuel > previous['fuel'] + .02:
+            if not continuous or not usable or not 0 <= delta <= .1 or refilled:
                 previous['measured'] = False
-            if (not continuous or not usable or not 0 <= delta <= .1 or fuel > previous['fuel'] + .2
+            if (not previous['measured']
                     or sample.get('incidents') != previous['incidents'] or int(sample.get('session_flags') or 0) & 0xC108):
                 previous['clean'] = False
+            if profile is not None:
+                profile.advance(previous, pct, at, fuel)
             previous['distance'] += max(0, delta)
+            previous['low'] = min(previous['low'], fuel)
+            previous['usable'] = usable
             previous['pct'], previous['fuel'] = pct, fuel
             previous['at'] = sample['session_time']
 
-    def status(self, after=0):
+    def status(self, after=0, *, include_class_cars=True):
         with self.lock:
-            context = self.context(include_recent=False)
+            context = self.context(include_recent=False, include_class_cars=include_class_cars)
             snapshot = context.get('snapshot') if isinstance(context.get('snapshot'), dict) else None
             snapshot_run = snapshot.get('run_id') if snapshot is not None else None
             context_game = context.get('game')
@@ -1001,8 +1271,8 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                                 logger.exception('Slip pause unavailable; radio continues')
                     self.banter.reset()
                     self.oval_procedures.reset()
-                weekend = sdk['WeekendInfo'] or {}
-                identity = {**session_identity(weekend, sdk['DriverInfo'] or {}), 'game': self.game,
+                weekend, drivers = sdk['WeekendInfo'] or {}, sdk['DriverInfo'] or {}
+                identity = {**session_identity(weekend, drivers), 'game': self.game,
                             **track_context(weekend, self.game)}
                 same = all(identity.get(k)==self.identity.get(k) for k in identity)
                 if (same and sample.get('session_num')==self.identity.get('session_num')
@@ -1025,7 +1295,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                     self.spotter.reset()
                     self._flush_timing()
                     self.radio.reset(keep_run=True)
-                    self.drill.current = self.drill.prev = None
+                    self.drill.current = self.drill.prev = self.drill.cue = None
                     self.practice.pause()
                     self.overlay_laps.reset()
                 self.state = 'WAITING'
@@ -1137,6 +1407,23 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 self._gc_window = None
                 self._read_wait = None
 
+    def _settle_heap(self, now):
+        """Clean the heap once as a session begins, so no full collection stops a lap.
+
+        Everything loaded before (libraries, saved laps, the voice) was walked
+        again about once a minute, 0.2 s each time, and every walk was a hole in
+        the measured lap. It is set aside until the next session begins.
+        """
+        if not self._settle_due:
+            return
+        self._settle_due = False
+        if now - self._settled_at < 30. or not gc.isenabled():
+            return
+        self._settled_at = now
+        gc.unfreeze()
+        gc.collect()
+        gc.freeze()
+
     def _reader_loop(self, window):
         sdk = None
         self._race_read_at, self._race_session = -math.inf, None
@@ -1172,6 +1459,7 @@ class LiveTelemetry(LiveReporting, LiveViews, LiveCoaching):
                 if last_read is not None and started - last_read > 1.:
                     logger.warning('Live loop stalled %.2f s between reads', started - last_read)
                 ticked = self._tick(sdk)
+                self._settle_heap(started)
                 tick_returned = perf_counter()
                 # Signal after releasing the telemetry lock. No frame, callbacks
                 # or queue: a slow HUD always reads just the latest snapshot.

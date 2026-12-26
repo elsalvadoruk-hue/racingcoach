@@ -48,6 +48,20 @@ class FuelDefenceTests(unittest.TestCase):
         self.unit.delivered(key,token)
         self.assertIsNone(self.pick(history))
 
+    def test_gap_warning_uses_driving_distance_without_the_stop_or_fuel_reserve(self):
+        self.unit=FuelDefence()
+        self.s['session_time']=0.
+        self.advance(60,gap=10.5)
+        self.pit.update(game='iracing',remaining_laps=10.95,fuel_no_stop_longer=True,
+                        fuel_no_stop_laps=11.95,fuel_goal_distance_laps=12.25,
+                        fuel_save_mode='reserve',reserve_laps=.3)
+        # The rival catches us at 0.9 s/lap even though a stop would leave only 10.95 laps.
+        self.assertEqual(self.pick()[1][4],9)
+        self.pit['fuel_no_stop_laps']=12.01
+        self.assertIsNone(self.pick())
+        self.pit['fuel_no_stop_laps']=None
+        self.assertIsNone(self.pick())
+
     def test_plan_energy_and_extra_lap(self):
         self.assertIsNone(self.pick(floor=None))
         self.assertIsNone(self.pick(floor=1))

@@ -250,6 +250,8 @@ def _radio(events, add):
                 issue("radio_partial", "review", "재생 완료 문장 일부가 누락됐습니다")
             else:
                 add("radio_completed", "observed", begin[1], "시작과 완료 기록이 짝을 이룹니다")
+        elif reason == "already_heard":
+            continue  # The same thing was just said, so this repeat was left out on purpose.
         elif state == "muted" or reason in ("volume_or_mute", "spotter_disabled"):
             issue("radio_muted", "blocked", "음소거 또는 안내 끄기 설정이 적용됐습니다")
         elif state == "failed" or reason in ("missing_custom_audio", "missing_prepared_audio", "output_error", "output_removed"):

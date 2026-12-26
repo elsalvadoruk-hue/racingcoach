@@ -40,6 +40,25 @@ class RaceTests(unittest.TestCase):
     def view(self, **kwargs):
         return self.wall.view(self.snapshot, 2, 3, **kwargs)
 
+    def test_hud_skips_only_the_class_table_and_rechecks_order(self):
+        self.snapshot.update(class_position=2, lap_completed=3, track_surface=3,
+                             is_replay=False, on_track=True)
+        for game in ('iracing', 'lmu'):
+            self.race['game'] = game
+            for front, rear in ((.8, .48), (.5, .5), (.1, .51), (None, .1), (.8, .48)):
+                self.race['cars'][0]['distance_pct'] = front
+                self.race['cars'][2]['distance_pct'] = rear
+                expected = self.view(pit_loss_s=24.)
+                self.assertEqual(len(expected.pop('class_cars')), 3)
+                slim = self.view(pit_loss_s=24., include_class_cars=False)
+                self.assertEqual(slim.pop('class_cars'), [])
+                self.assertEqual(expected, slim)
+                if game == 'iracing' and front == .1:
+                    self.assertIsNone(slim['ahead'])
+                if front == .8:
+                    self.assertEqual(slim['ahead']['idx'], 0)
+                    self.assertEqual(slim['behind']['idx'], 2)
+
     def test_actual_race_fuel_and_reserve(self):
         view = self.view()
         self.assertEqual(view['remaining_laps'], 6.5)

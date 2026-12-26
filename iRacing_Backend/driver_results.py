@@ -146,7 +146,7 @@ def _last(channels, name):
         return None
 
 
-def _recording_sessions(channels):
+def _recording_sessions(channels, telemetry=None):
     """Use the original SessionNum axis, not the YAML's future session list."""
     import numpy as np
     try:
@@ -158,9 +158,16 @@ def _recording_sessions(channels):
     values = np.unique(nums[np.isfinite(nums)])
     observed = {number for value in values if (number := _integer(value, 0, 1023)) is not None}
     samples = {}
+    if telemetry is not None and 'IsReplayPlaying' not in channels:
+        from driver_history_summary import occupied_ibt
+        occupied = occupied_ibt(telemetry, len(nums))
+    else:
+        occupied = None
     for number in observed:
         index = int(np.flatnonzero(nums == number)[-1])
         sample = {'session_num': number}
+        if occupied is not None and occupied[index]:
+            sample['is_replay'] = False
         for key, channel in (('session_state', 'SessionState'), ('is_replay', 'IsReplayPlaying'),
                              ('finish_status', 'PlayerFinishStatus'), ('class_position', 'PlayerCarClassPosition'),
                              ('position', 'PlayerCarPosition')):
@@ -257,9 +264,10 @@ def _extract(info, source_id, game, source_kind, recorded_at, date_source, *, sa
             finish_status = _finish(result_row)
             if not final and finish_status == 'CLASSIFIED':
                 # ReasonOutId=0 / Running also occurs in an ongoing table.
-                # Checkered alone belongs to the leader, so require native
-                # cooldown for this exact session and a participating own row.
-                finished = (_integer(bound_sample.get('session_state')) == 6
+                # Checkered alone belongs to the leader. Only this run's own crossing counts.
+                state = _integer(bound_sample.get('session_state'))
+                finished = ((state == 6 or (source_kind == 'SDK' and state == 5
+                             and bound_sample.get('own_finished') is True))
                     and bound_sample.get('is_replay') is False
                     and (_integer(result_row.get('LapsComplete'), 1) is not None))
                 finish_status = 'FINISHED' if finished else 'UNKNOWN'
@@ -314,7 +322,7 @@ def extract_recording_results(telemetry, source_id, *, recorded_at=None):
     metadata = _mapping(getattr(telemetry, 'metadata', {}))
     game = 'lmu' if str(metadata.get('game') or '').lower() == 'lmu' else 'iracing'
     channels = _mapping(getattr(telemetry, 'channels', {}))
-    observed_sessions, session_samples = _recording_sessions(channels)
+    observed_sessions, session_samples = _recording_sessions(channels, telemetry if game == 'iracing' else None)
     sample = {'finish_status': _last(channels, 'PlayerFinishStatus'),
               'class_position': _last(channels, 'PlayerCarClassPosition'),
               'position': _last(channels, 'PlayerCarPosition')}
@@ -346,8 +354,8 @@ def capture_live_result(session_info, *, game='iracing', sample=None, source_id=
                         run_id=None, recorded_at=None, store=None):
     """Ingest a native YAML snapshot outside the SDK sampling lock.
 
-    Provisional table positions, the leader flag and RaceResultTracker's overlay
-    finish are never promoted. LMU finish fields remain labelled observations.
+    A verified own crossing is a finish observation only. Provisional positions
+    and the leader flag never establish an official result.
     """
     batch, reason = _live_batch(session_info, game=game, sample=sample, source_id=source_id,
                                run_id=run_id, recorded_at=recorded_at)
@@ -391,7 +399,7 @@ class LiveResultCapture:
             payload = {'session_info': copy.deepcopy({name: info.get(name, {}) for name in
                 ('WeekendInfo', 'DriverInfo', 'SessionInfo')}), 'game': game,
                 'sample': {name: sample.get(name) for name in ('is_replay', 'finish_status', 'class_position', 'position',
-                                                              'session_num', 'session_state')},
+                                                              'session_num', 'session_state', 'own_finished')},
                 'run_id': run_id, 'recorded_at': recorded_at or datetime.now(timezone.utc)}
             self._pending[key] = payload
             if self._thread is None:

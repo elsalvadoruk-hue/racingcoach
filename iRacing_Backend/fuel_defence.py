@@ -2,6 +2,7 @@
 from math import ceil, floor, isfinite
 from statistics import median
 
+from fuel_projection import no_stop_laps
 from race_strategy_clips import defence_words, feedback_words
 
 
@@ -112,7 +113,7 @@ class FuelDefence:
 
     def choice(self,s,pit,feedback,mandatory,plan_known,now):
         self.candidate=None
-        remaining=finite(pit.get('remaining_laps'))
+        remaining=finite(no_stop_laps(pit))
         mode=pit.get('fuel_save_mode')
         if (not pit.get('active') or not plan_known or mandatory!=0 or pit.get('planned_stop_before_finish') is not False
                 or pit.get('finish_may_extend') is not False or pit.get('finish_may_shorten') is not False

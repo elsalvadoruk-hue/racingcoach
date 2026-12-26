@@ -44,8 +44,87 @@ class StartSessionTests(unittest.TestCase):
         for kind in ('Offline Testing', 'Practice', 'Race'):
             radio = RaceRadio()
             radio.ingest({**sample(), 'session_state': 3}, 'run', 10., {'session_type': kind})
-            radio.ingest({**sample(), 'session_time': 10.1}, 'run', 10.1, {'session_type': kind})
-            self.assertEqual('race_started' in [e['key'] for e in radio.pending], kind == 'Race')
+            said = lambda: 'race_started' in [e['key'] for e in radio.pending]
+            for tick in range(20):
+                now = 10.1 + tick / 10
+                radio.ingest({**sample(), 'session_time': now}, 'run', now, {'session_type': kind})
+                self.assertFalse(said())                 # a green may still follow
+            radio.ingest({**sample(), 'session_time': 12.2}, 'run', 12.2, {'session_type': kind})
+            self.assertEqual(said(), kind == 'Race')
+
+    def test_the_green_replaces_the_start_notice(self):
+        # Every recorded start: the race state first, the green up to .2 s later.
+        for wait in (0., .1, 1.9):
+            with self.subTest(wait=wait):
+                radio, keys = RaceRadio(), set()
+                radio.ingest({**sample(), 'session_state': 3}, 'run', 10., {'session_type': 'Race'})
+                for tick in range(60):
+                    now = 10.1 + tick / 10
+                    flags = 0x4 if wait <= tick / 10 < wait + 1 else 0
+                    radio.ingest({**sample(), 'session_flags': flags, 'session_time': now}, 'run', now, {'session_type': 'Race'})
+                    keys |= {e['key'] for e in radio.pending}
+                self.assertIn('green', keys)
+                self.assertNotIn('race_started', keys)
+
+    def test_a_late_green_withdraws_a_waiting_start_notice(self):
+        radio = RaceRadio()
+        radio.ingest({**sample(), 'session_state': 3}, 'run', 10., {'session_type': 'Race'})
+        for tick in range(23):
+            now = 10.1 + tick / 10
+            radio.ingest({**sample(), 'session_flags': 0x4 if tick == 22 else 0, 'session_time': now}, 'run', now, {'session_type': 'Race'})
+            if tick == 21:
+                self.assertIn('race_started', [e['key'] for e in radio.view(now)['events']])
+        keys = [e['key'] for e in radio.view(now)['events']]
+        self.assertIn('green', keys)
+        self.assertNotIn('race_started', keys)
+        radio.ingest({**sample(), 'session_time': 13.}, 'run', 13., {'session_type': 'Race'})
+        self.assertNotIn('race_started', [e['key'] for e in radio.view(13.)['events']])   # gone for good
+
+    def test_the_start_notice_is_dropped_when_the_race_state_goes_back(self):
+        radio = RaceRadio()
+        for now, state in ((10., 3), (10.1, 4), (11., 3), (12.5, 3), (13., 3)):
+            radio.ingest({**sample(), 'session_state': state, 'session_time': now}, 'run', now, {'session_type': 'Race'})
+        self.assertNotIn('race_started', [e['key'] for e in radio.pending])
+        for tick in range(23):
+            radio.ingest({**sample(), 'session_time': 13.1 + tick / 10}, 'run', 13.1 + tick / 10, {'session_type': 'Race'})
+        self.assertIn('race_started', [e['key'] for e in radio.pending])
+        radio.ingest({**sample(), 'session_state': 3, 'session_time': 15.4}, 'run', 15.4, {'session_type': 'Race'})
+        self.assertNotIn('race_started', [e['key'] for e in radio.pending])
+
+    def test_a_start_notice_that_was_already_sounding_is_not_said_again(self):
+        # The page's word that it began can arrive after the race state went back.
+        for heard in (None, 'started', 'completed'):
+            with self.subTest(heard=heard):
+                radio = RaceRadio()
+                def run(first, count, state):
+                    for tick in range(count):
+                        now = round(first + tick / 10, 1)
+                        radio.ingest({**sample(), 'session_state': state, 'session_time': now}, 'run', now, {'session_type': 'Race'})
+                run(10., 1, 3)
+                run(10.1, 22, 4)
+                event = next(e for e in radio.pending if e['key'] == 'race_started')
+                run(12.3, 3, 3)
+                self.assertNotIn('race_started', [e['key'] for e in radio.pending])
+                if heard:
+                    radio.delivery(event['id'], heard, now=12.5)
+                run(12.6, 3, 3)
+                run(12.9, 23, 4)
+                self.assertEqual('race_started' in [e['key'] for e in radio.pending], not heard)
+
+    def test_a_start_notice_queued_again_is_withdrawn_once_the_first_was_heard(self):
+        radio = RaceRadio()
+        def run(first, count, state):
+            for tick in range(count):
+                now = round(first + tick / 10, 1)
+                radio.ingest({**sample(), 'session_state': state, 'session_time': now}, 'run', now, {'session_type': 'Race'})
+        run(10., 1, 3)
+        run(10.1, 22, 4)
+        first = next(e for e in radio.pending if e['key'] == 'race_started')
+        run(12.3, 3, 3)
+        run(12.6, 23, 4)
+        self.assertIn('race_started', [e['key'] for e in radio.pending])
+        radio.delivery(first['id'], 'completed', now=14.9)
+        self.assertNotIn('race_started', [e['key'] for e in radio.pending])
 
 
 class TrackLengthTests(unittest.TestCase):

@@ -155,7 +155,7 @@ class ControlRecommendations:
         cap=capabilities.get(item['control']) or {}
         item['step']=finite(cap.get('step'))
         if item.get('screen_only'):
-            item.update(target=None,initial=item['current'],direction='관측 근거')
+            item.update(target=None,initial=item['current'],direction='변경 권장 없음',level='A')
         return item
 
     def queued(self,event,item):

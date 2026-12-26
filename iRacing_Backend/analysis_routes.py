@@ -35,7 +35,6 @@ class AnalysisRoutesServices:
     comparison_detail_payload: Callable[..., Any]
     file_laps_payload: Callable[..., Any]
     file_signature: Callable[..., Any]
-    get_status: Callable[..., Any]
     json_safe: Callable[..., Any]
     lap_overlay_payload: Callable[..., Any]
     list_ibt_files: Callable[..., Any]
@@ -50,8 +49,7 @@ class AnalysisRoutesServices:
 
 
 def register_routes(app, services: AnalysisRoutesServices):
-    @app.get("/health")
-    async def health() -> dict[str, Any]:
+    def health_snapshot() -> dict[str, Any]:
         return {
             "status": "ok",
             "version": services.get_app_version(),
@@ -73,22 +71,25 @@ def register_routes(app, services: AnalysisRoutesServices):
             },
         }
 
-    @app.get("/api/files")
-    async def get_files(limit: int = Query(default=20, ge=1, le=100), fast: bool = Query(default=True)) -> dict[str, Any]:
-        files = await asyncio.to_thread(services.list_ibt_files, limit)
-        memory_index = (
-            await asyncio.to_thread(services.get_memory_store().file_analysis_index)
-            if services.get_memory_store() is not None
-            else {}
-        )
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return await asyncio.to_thread(health_snapshot)
+
+    def file_rows(files, memory_index, fast):
+        visibility_for = services.quick_file_visibility if fast else services.telemetry_file_visibility
         payload_files: list[dict[str, Any]] = []
         for path in files:
-            visibility = await asyncio.to_thread(services.quick_file_visibility if fast else services.telemetry_file_visibility, path)
+            try:
+                visibility = visibility_for(path)
+                info = path.stat()
+            except OSError:
+                # Keep the other rows if the recording moved during this scan.
+                continue
             payload_files.append(
                 {
                     "name": path.name,
-                    "size_bytes": path.stat().st_size,
-                    "modified_at": path.stat().st_mtime,
+                    "size_bytes": info.st_size,
+                    "modified_at": info.st_mtime,
                     **{key: visibility.get(key) for key in ("eligible", "analyzable", "comparison_ready", "coaching_ready", "clean_segment_count", "metadata_pending", "status", "reason", "error", "retryable")},
                     "selectable": is_selectable_recording(visibility),
                     "lap_count": visibility.get("detected_laps"),
@@ -115,71 +116,93 @@ def register_routes(app, services: AnalysisRoutesServices):
                     ),
                 }
             )
+        return payload_files
+
+    @app.get("/api/files")
+    async def get_files(limit: int = Query(default=20, ge=1, le=100), fast: bool = Query(default=True)) -> dict[str, Any]:
+        files = await asyncio.to_thread(services.list_ibt_files, limit)
+        store = services.get_memory_store()
+        memory_index = await asyncio.to_thread(store.file_analysis_index) if store is not None else {}
+        payload_files = []
+        # Batch header reads off the event loop. Keep a cancellation point
+        # between batches, or after each potentially expensive full parse.
+        batch = 16 if fast else 1
+        for start in range(0, len(files), batch):
+            payload_files.extend(await asyncio.to_thread(file_rows, files[start:start + batch], memory_index, fast))
         return {
             "files": payload_files,
-            "memory_enabled": services.get_memory_store() is not None,
+            "memory_enabled": store is not None,
             "minimum_display_laps": services.get_min_display_laps(),
             "minimum_display_valid_laps": services.get_min_display_valid_laps(),
             "filter_policy": FILTER_POLICY,
         }
 
+    def latest_header():
+        files = services.list_ibt_files(1)
+        if not files:
+            return None
+        path = files[0]
+        try:
+            signature = services.file_signature(path)
+            visibility = services.quick_file_visibility(path)
+            if services.file_signature(path) != signature:
+                # Do not announce an earlier header with a later recording's key.
+                return None
+        except OSError:
+            return None
+        return {"file_name": path.name, "file_signature": list(signature),
+                **visibility, "selectable": is_selectable_recording(visibility)}
+
+    def load_status(path):
+        telemetry = services.get_repository().load(path)
+        analyzer = services.get_telemetry_analyzer()(telemetry)
+        quality = analyzer._data_quality()
+        session = analyzer._session_summary()
+        laps = analyzer._lap_table()
+        latest_valid = next((lap for lap in reversed(laps) if lap["status"] == "VALID"), None)
+        return {
+            "file_name": path.name,
+            "file_signature": list(telemetry.signature),
+            "car_name": session["car_name"],
+            "track_name": session["track_name"],
+            "track_config": session["track_config"],
+            "setup_name": session["setup_name"],
+            "track_temp_c": session["track_temp_c"],
+            "records": telemetry.record_count,
+            "tick_rate_hz": telemetry.tick_rate,
+            "valid_laps": quality["valid_laps"],
+            "complete_laps": quality["complete_laps"],
+            "latest_valid_lap": latest_valid,
+            "data_quality": quality,
+        }
+
+    async def status_payload(telemetry, *, fast):
+        payload = {
+            "telemetry": telemetry,
+            "shared_state": services.shared_state_summary(),
+            "ai_enabled": services.get_ai_client() is not None,
+            "ai": services.ai_runtime_info(),
+            "memory": await asyncio.to_thread(services.memory_runtime_info),
+        }
+        if fast:
+            payload["listing_policy"] = "HEADER_AND_PERSISTENT_INDEX_FIRST"
+        return payload
+
     @app.get("/api/status")
     async def get_status(fast: bool = Query(default=True)) -> dict[str, Any]:
         if fast:
-            files = await asyncio.to_thread(services.list_ibt_files, 1)
-            path = files[0] if files else None
-            visibility = await asyncio.to_thread(services.quick_file_visibility, path) if path else None
-            return {
-                "telemetry": {"file_name": path.name, "file_signature": list(services.file_signature(path)),
-                              **visibility, "selectable": is_selectable_recording(visibility)} if path else None,
-                "shared_state": services.shared_state_summary(),
-                "ai_enabled": services.get_ai_client() is not None, "ai": services.ai_runtime_info(), "memory": services.memory_runtime_info(),
-                "listing_policy": "HEADER_AND_PERSISTENT_INDEX_FIRST",
-            }
+            return await status_payload(await asyncio.to_thread(latest_header), fast=True)
         path = await asyncio.to_thread(services.resolve_telemetry_file)
-        if path is None:
-            return {
-                "telemetry": None,
-                "shared_state": services.shared_state_summary(),
-                "ai_enabled": services.get_ai_client() is not None,
-                "ai": services.ai_runtime_info(),
-                "memory": services.memory_runtime_info(),
-            }
-
         try:
-            telemetry = await asyncio.to_thread(services.get_repository().load, path)
-            analyzer = services.get_telemetry_analyzer()(telemetry)
-            quality = analyzer._data_quality()
-            session = analyzer._session_summary()
-            laps = analyzer._lap_table()
-            valid_laps = [lap for lap in laps if lap["status"] == "VALID"]
-            latest_valid = valid_laps[-1] if valid_laps else None
-            return {
-                "telemetry": {
-                    "file_name": path.name,
-                    "file_signature": list(telemetry.signature),
-                    "car_name": session["car_name"],
-                    "track_name": session["track_name"],
-                    "track_config": session["track_config"],
-                    "setup_name": session["setup_name"],
-                    "track_temp_c": session["track_temp_c"],
-                    "records": telemetry.record_count,
-                    "tick_rate_hz": telemetry.tick_rate,
-                    "valid_laps": quality["valid_laps"],
-                    "complete_laps": quality["complete_laps"],
-                    "latest_valid_lap": latest_valid,
-                    "data_quality": quality,
-                },
-                "shared_state": services.shared_state_summary(),
-                "ai_enabled": services.get_ai_client() is not None,
-                "ai": services.ai_runtime_info(),
-                "memory": services.memory_runtime_info(),
-            }
+            result = await asyncio.to_thread(load_status, path) if path is not None else None
+        except FileNotFoundError:
+            result = None
         except PermissionError as exc:
             raise services.get_telemetry_file_busy()(path) from exc
         except Exception as exc:
             logger.exception("Status load failed")
             raise HTTPException(status_code=500, detail=f"상태 조회 실패: {exc}") from exc
+        return await status_payload(result, fast=False)
 
     @app.get("/api/channels")
     async def get_channels(filename: Optional[str] = None) -> dict[str, Any]:
@@ -187,7 +210,7 @@ def register_routes(app, services: AnalysisRoutesServices):
         if path is None:
             raise HTTPException(status_code=404, detail=".ibt 파일이 없습니다.")
         telemetry = await asyncio.to_thread(services.get_repository().load, path)
-        quality = services.get_telemetry_analyzer()(telemetry)._data_quality()
+        quality = await asyncio.to_thread(lambda: services.get_telemetry_analyzer()(telemetry)._data_quality())
         return {
             "file_name": path.name,
             "data_quality": quality,
@@ -217,7 +240,7 @@ def register_routes(app, services: AnalysisRoutesServices):
 
     @app.post("/api/lap-overlay")
     async def get_lap_overlay(payload: LapOverlayRequest) -> dict[str, Any]:
-        path = services.resolve_telemetry_file(payload.filename)
+        path = await asyncio.to_thread(services.resolve_telemetry_file, payload.filename)
         if path is None:
             raise HTTPException(status_code=404, detail="선택한 IBT 파일을 찾을 수 없습니다.")
         telemetry = await asyncio.to_thread(services.get_repository().load, path)
@@ -229,11 +252,11 @@ def register_routes(app, services: AnalysisRoutesServices):
         if path is None:
             raise HTTPException(status_code=404, detail="선택한 IBT 파일을 찾을 수 없습니다.")
         telemetry = await asyncio.to_thread(services.get_repository().load, path)
-        return services.file_laps_payload(telemetry)
+        return await asyncio.to_thread(services.file_laps_payload, telemetry)
 
     @app.post("/api/comparison-detail")
     async def get_comparison_detail(payload: ComparisonDetailRequest) -> dict[str, Any]:
-        path = services.resolve_telemetry_file(payload.filename)
+        path = await asyncio.to_thread(services.resolve_telemetry_file, payload.filename)
         if path is None:
             raise HTTPException(status_code=404, detail="선택한 IBT 파일을 찾을 수 없습니다.")
         telemetry = await asyncio.to_thread(services.get_repository().load, path)
@@ -245,10 +268,11 @@ def register_routes(app, services: AnalysisRoutesServices):
             last_key = previous_key = None
             while True:
                 try:
-                    payload = await services.get_status(fast=True)
-                except Exception as exc:
-                    payload = {"error": str(exc)}
-                telemetry = payload.get('telemetry') or {}
+                    header = await asyncio.to_thread(latest_header)
+                    error = None
+                except Exception:
+                    header, error = None, "파일 목록을 다시 확인하고 있습니다."
+                telemetry = header or {}
                 # A sharing lock can disappear without changing the recording signature.
                 key = (tuple(telemetry.get('file_signature') or []), bool(telemetry.get('retryable')))
                 # A recording that is still growing changes every poll. Announce it once
@@ -257,8 +281,20 @@ def register_routes(app, services: AnalysisRoutesServices):
                            and key[0][:1] == previous_key[0][:1] and key[1] == previous_key[1])
                 previous_key = key
                 if key != last_key and not growing:
-                    last_key = key
-                    yield f"data: {json.dumps(services.json_safe(payload), ensure_ascii=False)}\n\n"
+                    # The event key only depends on the recording. Open SQLite
+                    # and count stored analyses only for a delivered snapshot.
+                    try:
+                        if error is None:
+                            payload = await status_payload(header, fast=True)
+                            message = json.dumps(services.json_safe(payload), ensure_ascii=False)
+                            last_key = key
+                    except Exception:
+                        error = "분석 상태를 다시 확인하고 있습니다."
+                    if error is not None:
+                        # Retry the same recording after a transient read error.
+                        message = json.dumps({"error": error}, ensure_ascii=False)
+                        last_key = None
+                    yield f"data: {message}\n\n"
                 else:
                     yield ": keepalive\n\n"
                 await asyncio.sleep(2.0)

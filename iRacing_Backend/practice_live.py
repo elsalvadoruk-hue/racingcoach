@@ -58,6 +58,11 @@ class LapPractice(CornerDrill):
         if self.plan and self.current is None:
             values = {k: sample.get(k) for k in ('fuel_l', 'track_temp_c', 'tire_compound',
                                                 'track_wetness', 'brake_bias', 'abs_setting', 'tc_setting')}
+            # Ordinary goals measure driver inputs, so track falling fuel without splitting the series.
+            if (self.saved_conditions is not None and number(values['fuel_l']) is not None
+                    and number(self.saved_conditions.get('fuel_l')) is not None
+                    and values['fuel_l'] < self.saved_conditions['fuel_l']):
+                self.saved_conditions['fuel_l'] = values['fuel_l']
             if self.saved_conditions is None or any(
                 a != b and (number(a) is None or number(b) is None or abs(a-b) >
                             (3 if key in ('fuel_l', 'track_temp_c') else 0))
@@ -131,7 +136,9 @@ class LivePractice:
         self.celebrations = {}
 
     def configure(self, tasks, history):
-        self.tasks, self.history = deepcopy(tasks), history
+        # refresh_live_practice hands over a private snapshot prepared outside
+        # the telemetry lock, without the potentially large list of past checks.
+        self.tasks, self.history = tasks, history
         current = next((t for t in self.tasks if self.task and t['id'] == self.task['id']), None)
         if self.task and (not current or current.get('live_bundle') != self.task.get('live_bundle')):
             self.reset('TASK_CHANGED')

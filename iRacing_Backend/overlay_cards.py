@@ -236,33 +236,51 @@ class SessionCards:
                 self.add(invalid['id'], stamp, 'invalid', ('퀄리', '무효 랩'), '이번 랩 결과', '기록 무효',
                          'warning', invalid['reason'], remaining(sample), '관측 인시던트 기준', priority=2)
         race = view.get('session_race') or {}
-        fuel_critical = False
+        fuel_critical, fuel_key = False, None
         setting_short = False
         if kind == 'RACE' and race.get('active') is True:
             fuel, pct = number(race.get('fuel_laps')), number(sample.get('distance_pct'))
             shortage, to_go = number(race.get('fuel_finish_shortfall_l')), number(race.get('remaining_laps'))
             fill = number(race.get('fuel_next_stop_l'))
+            setting = number(race.get('fuel_recommended_l'))
+            if race.get('fuel_quantity_status', 'CURRENT') != 'CURRENT' or race.get('finish_provisional'):
+                fill = setting = None
+            tail, rate = number(race.get('fuel_remaining_lap_l')), number(race.get('fuel_l_per_lap'))
+            to_line = tail/rate if tail is not None and rate and rate > 0 else 1-(pct or 0)
             planned, flags = number(sample.get('pit_sv_fuel')), number(sample.get('pit_sv_flags'))
             if planned is not None and planned >= 0 and flags is not None and flags >= 0 and flags.is_integer():
                 planned = planned if int(flags) & 0x10 else 0.
-                setting_short = (fill is not None and fill > 0 and fill-planned > 1
+                setting_short = (not race.get('pit_entry_passed') and fill is not None and fill > 0 and fill-planned > 1
                                  and fuel is not None and 0 <= fuel <= 2.5 and shortage is not None and shortage > .1)
             else:
                 planned = None
-            fuel_critical = (fuel is not None and fuel >= 0 and pct is not None and 0 <= pct < 1
+            fuel_critical = (not race.get('pit_entry_passed') and fuel is not None and fuel >= 0 and pct is not None and 0 <= pct < 1
                              and (to_go is None or (shortage is not None and shortage > .1))
-                             and fuel-(1-pct) < RaceEngineer.BOX_MARGIN_LAPS+1)
+                             and fuel-to_line < RaceEngineer.BOX_MARGIN_LAPS+1)
+            if setting is not None and setting > 0:
+                amount = f'가득 · 설정 {setting:g}L' if race.get('fuel_next_stop_full') else f'필요 급유 {setting:.1f}L'
+                right = f'설정 {planned:g} / 필요 {setting:.1f}L' if setting_short and not race.get('fuel_next_stop_full') else amount
+            else:
+                amount = f'필요 {fill:.1f}L' if fill is not None else '급유량 —'
+                right = f'설정 {planned:g} / {amount}' if setting_short else f'필요 급유 {fill:.1f}L' if fill is not None else '급유량 —'
             if fuel_critical:
-                key = f'fuel:{sample.get("lap_number")}:{pct >= .75}'
-                self.add(key, at, 'fuel', ('레이스', '연료·피트'), '연료 부족 · 피트 판단', '이번 랩 피트',
-                         'warning', f'잔여 연료 {fuel:.1f}랩',
-                         f'설정 {planned:g} / 필요 {fill:.1f}L' if setting_short else f'필요 급유 {fill:.1f}L' if fill is not None else '급유량 —',
+                fuel_key = f'fuel:{sample.get("lap_number")}:{pct >= .75}'
+                left = f'잔여 연료 {fuel:.1f}랩'
+                # The early and late slot have different IDs but share one
+                # live measurement. Do not leave old litres on a visible card.
+                if self.current and self.current['kind'] == 'fuel':
+                    self.current.update(left=left, right=right)
+                self.add(fuel_key, at, 'fuel', ('레이스', '연료·피트'), '연료 부족 · 피트 판단', '이번 랩 피트',
+                         'warning', left, right,
                          '관측 연료 기준', priority=3)
-            elif setting_short and (at-self.last_setting >= 120 or
-                                    (self.current is not None and self.current['kind'] == 'fuel_setting')):
+            elif setting_short and self.current is not None and self.current['kind'] == 'fuel_setting':
+                # Crossing the line changes the event key, not the deadline
+                # or the live values on a warning already being displayed.
+                self.current.update(left=f'설정 {planned:g}L', right=amount)
+            elif setting_short and at-self.last_setting >= 120:
                 self.add(f'fuel-setting:{sample.get("lap_number")}', at, 'fuel_setting', ('레이스', '급유 설정'),
                          '피트 진입 전 확인', '급유 설정 부족', 'warning',
-                         f'설정 {planned:g}L', f'필요 {fill:.1f}L', '관측 연비·현재 급유 설정', priority=2)
+                         f'설정 {planned:g}L', amount, '관측 연비·현재 급유 설정', priority=2)
             ahead = race.get('ahead') or {}
             first, last, change, count = (number(ahead.get(key)) for key in
                                         ('gap_start_s', 'gap_at_line_s', 'gap_change_s_per_lap', 'gap_observations'))
@@ -274,9 +292,10 @@ class SessionCards:
         self.pending = {key: card for key, card in self.pending.items() if 0 <= at-card['at'] <= 8}
         def relevant(card):
             if card['kind'] == 'fuel':
-                return fuel_critical
+                return fuel_critical and (card is self.current or card['id'] == fuel_key)
             if card['kind'] == 'fuel_setting':
-                return setting_short and not fuel_critical
+                return (setting_short and not fuel_critical and (card is self.current
+                        or card['id'] == f'fuel-setting:{sample.get("lap_number")}'))
             if card['kind'] == 'closing':
                 ahead = race.get('ahead') or {}
                 return (card['id'] == f'closing:{ahead.get("idx")}:{ahead.get("trend_lap")}'
@@ -316,7 +335,12 @@ class SessionCards:
                 text = card['lap_text']
             elif kind == 'fuel':
                 text = card['value']+' · '+card['left']
-                if card['right'].startswith('설정 '):
+                if setting and setting > 0 and race.get('fuel_quantity_status') == 'CURRENT':
+                    target = f'가득 · 최대 {setting:g}L' if race.get('fuel_next_stop_full') else f'추가 {setting:g}L'
+                    text = card['value']+' · '+target
+                    if setting_short:
+                        text += f' · 현 설정 {planned:g}L'
+                elif card['right'].startswith('설정 '):
                     text += ' · 급유 설정 부족'
             elif kind == 'fuel_setting':
                 text = card['value']+' · '+card['left']+' / '+card['right']

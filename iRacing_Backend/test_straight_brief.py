@@ -169,9 +169,14 @@ class StraightBriefTests(unittest.TestCase):
         self.assertEqual((empty['pit_loss_auto_s'], empty['pit_loss_source']), (None, None))     # no stop was ever measured here
         self.live.pit_knowledge.learn(self.live.identity, transit_loss_s=16.3, fuel_rate_lps=2.5, wear_pct_per_lap=.8)
         view = self.live._pit_view(s, 2., 3)
-        # 4 litres at 2.5 L/s and the release, on top of this track's transit loss; a ten-lap race keeps its tyres.
-        self.assertEqual((view['pit_transit_loss_s'], view['pit_stall_estimate_s'], view['pit_loss_auto_s'], view['pit_loss_source']), (16.3, 3.1, 19.4, 'AUTO'))
+        # The ten-lap advice is to keep the tyres. They are still ticked
+        # and the service rule is unknown, so no fuel-only stop is assumed.
         self.assertEqual((view['tyre_decision'], view['tyre_parts']), ('keep', [['tyre_keep', {}], ['tyre_setting_on', {}]]))
+        self.assertTrue(view['pit_tyres_ordered'])
+        self.assertIsNone(view['pit_loss_s'])
+        # Untick them: 4 litres at 2.5 L/s plus release and transit.
+        view = self.live._pit_view(dict(s, pit_sv_flags=0x10), 2., 3)
+        self.assertEqual((view['pit_transit_loss_s'], view['pit_stall_estimate_s'], view['pit_loss_auto_s'], view['pit_loss_source']), (16.3, 3.1, 19.4, 'AUTO'))
         self.assertEqual(view['pit_loss_s'], 19.4)
         typed = self.live._pit_view(s, 2., 3, pit_loss_s=30.)
         self.assertEqual((typed['pit_loss_s'], typed['pit_loss_source']), (30., 'INPUT'))        # the driver's own number wins

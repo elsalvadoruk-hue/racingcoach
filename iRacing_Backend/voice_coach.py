@@ -26,17 +26,20 @@ from typing import Annotated, Literal
 
 import anyio
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import FileResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from live_telemetry import live_facts, number
+from live_views import LiveViews
 from voice_notes import VoiceNoteStore, file_identity, identity_compatible, public_note, recording_key
 from voice_context import (coaching_instructions, fuel_range_question, general_question, lap_review_question, recent_conversation,
                            recent_observations, compact_recent, review_question, columnar, corner_facts)
 from live_corners import corner_answer, lap_answer
 from live_damage import DAMAGE_AUDIO_FALLBACKS
 from race_call_audio import CALLS as RACE_CALLS, RACE_AUDIO_DIR, RECORDINGS, selected_race_event
-from race_engineer import ROLES, role_voice, choose_role, measured_answer, damage_answer
+from race_engineer import (ROLES, role_voice, choose_role, measured_answer, damage_answer,
+                           fuel_answer_guard, fuel_answer_current, strategy_question)
 from spotter import SpotterAudio
 from radio_audio import CALLS as FIXED_CALLS, RadioAudioCache, fixed_catalog, shown_text, spoken_form, texts as fixed_texts
 import radio_phrases
@@ -476,6 +479,15 @@ class ReportAcknowledgement(BaseModel):
     audio_completed: bool = False
 
 
+def _report_context(live):
+    # Full context includes 20 s of history and the complete pit wall.
+    # Build it only for a note that reached selection. Alternate data
+    # providers retain their own consistency and connection contract.
+    if getattr(live.context, '__func__', None) is LiveViews.context:
+        return live.report_context()
+    return live.context()
+
+
 _REPORT_REQUEST_IDS = itertools.count(1)
 
 
@@ -874,7 +886,9 @@ class VoiceCoach:
         # Polled every couple of seconds; reread only after the store changed.
         revision = self.store.revision
         if self._report_notes[0] != revision:
-            self._report_notes = (revision, self.store.list(100))
+            notes = (self.store.reminder_notes() if isinstance(self.store, VoiceNoteStore)
+                     else self.store.list(100))
+            self._report_notes = (revision, notes)
         return self._report_notes[1]
 
     def synthesize_answer(self, text, role='coach'):
@@ -891,7 +905,7 @@ class VoiceCoach:
     def capture(self, hotkey_serial=None):
         context = None
         if hotkey_serial is not None:
-            for event in self.live.status(after=max(0, hotkey_serial - 1))['hotkey_events']:
+            for event in self.live.hotkey_state(after=max(0, hotkey_serial - 1))['hotkey_events']:
                 if event['serial'] == hotkey_serial and event['down']:
                     context = event['context']
         context = context or self.live.context()
@@ -1153,7 +1167,18 @@ class VoiceCoach:
                     audio = await asyncio.to_thread(self.fixed_audio.phrase, role if role in ROLES else 'coach', ack)
                 except Exception as exc:
                     ack, warning = None, service_error(exc)
-            return {'note': public_note(note), 'audio_base64': audio, 'audio_parts': parts, 'warning': warning, 'audio_stored': False, 'ack': ack}
+            reply = {'note': public_note(note), 'audio_base64': audio, 'audio_parts': parts, 'warning': warning, 'audio_stored': False, 'ack': ack}
+            wall = context.get('pit_wall') or {}
+            if (audio and not ack and not instant and role == 'strategy' and note.get('reply_source') == 'MEASURED'
+                    and wall.get('fuel_quantity_status') == 'CURRENT' and not wall.get('finish_provisional')
+                    and (purpose := strategy_question(text)) in ('add', 'advice', 'saving')):
+                guard = fuel_answer_guard(context, purpose)
+                latest = await asyncio.to_thread(self.live.context, include_recent=False)
+                if fuel_answer_current(guard, latest):
+                    reply['fuel_guard'] = guard
+                else:
+                    reply.update(audio_base64=None, audio_parts=None, warning='주행 상태가 바뀌었습니다. 현재 급유량을 다시 확인하세요.')
+            return reply
 
     def prepared_lap_fallback(self, item):
         """Missing lap numbers stay screen-only; fixed update clips are misleading."""
@@ -1284,6 +1309,7 @@ class VoiceCoach:
                       and radio.allows('traffic_faster_behind'))
         if payload.speak:
             result['finish_save_audio_ready'] = finish_ready or self.finish_save_audio_ready
+            result['prepared_fuel'] = True
         return result
 
     def available_reports(self, candidates, payload, run_id, session_time=None):
@@ -1307,20 +1333,49 @@ class VoiceCoach:
         return (getattr(packs, 'generation', 0), packs.selections.get(role) if packs else None,
                 role_voice(role), bool(speak))
 
-    def report_is_current(self, pending):
+    def report_is_current(self, pending, *, context=None, view=None):
         """Recheck the original owner/event/binding; never regenerate a decision."""
         with self.live.lock:
-            context = self.live.context()
+            if context is None:
+                context = _report_context(self.live)
             snapshot = context.get('snapshot')
             engineer = pending['engineer_owner']
             if (not context.get('connected') or snapshot is None or self.live.pit_wall is not engineer
                     or snapshot.get('run_id') != pending['run_id']
                     or not 0 <= snapshot['session_time'] - pending['at'] <= 1200):
                 return False
-            verdict = engineer.report_validity(pending['decision'], snapshot, binding=pending['binding'],
-                event_id=pending['media_event_id'],
-                selection=self.report_selection(pending['decision']['engineer'], pending['speak']))
+            decision = pending['decision']
+            guard = decision.get('fuel_guard')
+            if guard and view is None:
+                view = self.live.race_view(**self.live.race_options)
+                if not view:
+                    return False
+            verdict = engineer.report_validity(decision, snapshot, binding=pending['binding'],
+                event_id=pending['media_event_id'], selection=self.report_selection(decision['engineer'], pending['speak']),
+                fuel_view=view, fuel_feedback=context.get('fuel_feedback') or ())
             return verdict['status'] == 'CURRENT'
+
+    def confirm_fuel_report(self, note_id):
+        """Read-only last check. It cannot deliver a note or change a pit setting."""
+        with self.lock, self.live.lock:
+            pending = self.pending_report
+            if (not pending or pending['response']['note']['id'] != note_id
+                    or not pending['decision'].get('fuel_guard') or not pending['speak']):
+                return {'current': False}
+            guard = pending['decision']['fuel_guard']
+            view = None
+            if guard['litres'] is not None:
+                # This is a start deadline. An already audible clip may end
+                # inside this window and keeps the ordinary ACK checks.
+                view = self.live.race_view(**self.live.race_options)
+                eta = number((view or {}).get('pit_entry_in_s'))
+                at = number((view or {}).get('fuel_sample_time'))
+                if (not view or eta is not None and eta < 6
+                        or guard.get('entry_at') is not None and (at is None or guard['entry_at']-at < 6)):
+                    return {'current': False}
+            if not self.report_is_current(pending, view=view):
+                return {'current': False}
+            return {'current': True, 'run_id': pending['run_id'], 'note_id': note_id}
 
     async def report(self, payload):
         options = {'reserve_laps': payload.reserve_laps, 'pit_loss_s': payload.pit_loss_s, 'fuel_save_mode': payload.fuel_save_mode}
@@ -1338,7 +1393,7 @@ class VoiceCoach:
                 self.live.plan_options = {'run':payload.plan_run, 'pit_lap':payload.pit_lap, 'mandatory':payload.minimum_stops}
                 self.live.speech_hold_s = payload.hold_lead_s if payload.hold_enabled else -1.
                 self.live.pit_rule = payload.pit_rule if payload.pit_rule != 'UNKNOWN' else None
-                context = self.live.context()
+                context = _report_context(self.live)
                 disabled = payload.level == 'off' or not context.get('connected')
                 if disabled or payload != getattr(self, '_report_settings', None):
                     self._report_epoch = object()
@@ -1458,7 +1513,7 @@ class VoiceCoach:
                 with self.lock, self.live.lock:
                     if self._report_epoch is not epoch:
                         return result
-                    context = self.live.context()
+                    context = _report_context(self.live)
                     view = self.live.race_view(**options)
                     result['pit_wall'] = view
                     if not context.get('connected'):
@@ -1487,7 +1542,7 @@ class VoiceCoach:
                             and p['decision'].get('speech_key') == report.get('speech_key')
                             and p.get('voice_pack') == voice_pack and p.get('voice') == voice and p['speak'] == payload.speak
                             and p['options'] == options and p.get('alerts') == payload.alerts)), None)
-                    if pending and self.report_is_current(pending):
+                    if pending and self.report_is_current(pending, context=context, view=view):
                         self.pending_report = pending
                         return selected_response(view, pending)
                     self.pending_report = None
@@ -1499,19 +1554,37 @@ class VoiceCoach:
                     issued = dict(run_id=snapshot['run_id'], at=snapshot['session_time'], decision=decision,
                                   engineer_owner=engineer_owner, media_event_id=event_id, binding=verdict['binding'],
                                   selection=selection, speak=payload.speak)
-                    if verdict['status'] != 'CURRENT' or not self.report_is_current(issued):
+                    if verdict['status'] != 'CURRENT' or not self.report_is_current(issued, context=context, view=view):
                         return result
-                    return context, view, snapshot, report, packs, voice_pack, voice, decision, engineer_owner, issued
+                    # Bind both possible renditions now, with the same event,
+                    # owner, source time and voice. Never issue a new lease
+                    # from a later snapshot when a number cannot be read.
+                    box_only = None
+                    specs = decision.get('speech_specs') or ()
+                    guard = decision.get('fuel_guard')
+                    if (payload.speak and report['key'] == 'fuel_critical' and guard and guard['litres'] is not None
+                            and len(specs) == 2 and specs[0][1] in ('box_now', 'box_end_of_lap')
+                            and specs[1][1] in ('pit_fuel_full', 'pit_fuel_add')):
+                        box = dict(decision, fuel_guard=dict(guard, litres=None))
+                        permit = engineer_owner.report_validity(box, snapshot, event_id=event_id, selection=selection)
+                        if permit['status'] == 'CURRENT':
+                            box_only = dict(issued, decision=box, binding=permit['binding'])
+                    if getattr(self.live.context, '__func__', None) is LiveViews.context:
+                        context = self.live.context()
+                        if not context.get('connected') or context['snapshot']['run_id'] != snapshot['run_id']:
+                            return result
+                    return context, view, snapshot, report, packs, voice_pack, voice, engineer_owner, issued, box_only
 
             selection_result = await asyncio.to_thread(select_report)
             if isinstance(selection_result, dict):
                 return await checked_response(selection_result)
             if self._report_epoch is not epoch:
                 return result
-            context, view, snapshot, report, packs, voice_pack, voice, decision, engineer_owner, issued = selection_result
+            context, view, snapshot, report, packs, voice_pack, voice, engineer_owner, issued, box_only = selection_result
             audio, warning, parts = None, '', None
             audible = await asyncio.to_thread(selected_race_event, report, packs)
             renditions = []
+            bound_fuel = report['key'] in ('fuel_critical', 'pit_fuel_plan') and report.get('prepared_only')
             if payload.speak:
                 on_disk = await asyncio.to_thread(self.audio_on_disk, report, optional_parts=False)
                 if report.get('prepared_only') and not on_disk:
@@ -1523,6 +1596,8 @@ class VoiceCoach:
                             or not specs or specs[0][1] not in ('box_now', 'box_end_of_lap')
                             or not await asyncio.to_thread(self.audio_on_disk, report)):
                         return result
+                    if box_only is not None:
+                        issued = box_only
                     first = report['speech_parts'][0]
                     audible = {**report, 'speech_parts':[first], 'spoken_text':first, 'speech_text':first,
                                'fuel_audio_omitted':True,
@@ -1537,7 +1612,8 @@ class VoiceCoach:
                         if audible.get('speech_parts'):
                             for sentence in audible['speech_parts']:
                                 rendition = await asyncio.to_thread(self.fixed_audio.rendition, audible['engineer'], sentence,
-                                                                   prepared_only=bool(audible.get('prepared_only')))
+                                                                   prepared_only=bool(audible.get('prepared_only')),
+                                                                   **({'require_selected': True} if bound_fuel else {}))
                                 if self._report_epoch is not epoch or not await asyncio.to_thread(self.report_is_current, issued):
                                     return result
                                 renditions.append(rendition)
@@ -1545,7 +1621,8 @@ class VoiceCoach:
                             audio = parts[0]
                         elif audible.get('speech_text'):
                             rendition = await asyncio.to_thread(self.fixed_audio.rendition, audible['engineer'], audible['speech_text'],
-                                                               prepared_only=bool(audible.get('prepared_only')))
+                                                               prepared_only=bool(audible.get('prepared_only')),
+                                                               **({'require_selected': True} if bound_fuel else {}))
                             if self._report_epoch is not epoch or not await asyncio.to_thread(self.report_is_current, issued):
                                 return result
                             renditions.append(rendition)
@@ -1559,18 +1636,40 @@ class VoiceCoach:
                             renditions.append(rendition)
                             audio = rendition['audio_base64']
                 except Exception as exc:
-                    warning = service_error(exc)
+                    if (bound_fuel and report['key'] == 'fuel_critical' and len(renditions) == 1
+                            and len(report.get('speech_specs') or ()) == 2
+                            and report['speech_specs'][0][1] in ('box_now','box_end_of_lap')
+                            and report['speech_specs'][1][1] in ('pit_fuel_full','pit_fuel_add')):
+                        # The first clip was ready and validated, the optional
+                        # number failed to load. Revalidate the original owner
+                        # and selection again at publication and acknowledgement.
+                        if box_only is not None:
+                            issued = box_only
+                        audio = renditions[0]['audio_base64']
+                        parts = [audio]
+                        audible = {**audible, 'fuel_audio_omitted':True,
+                                   'alert_categories':[category('fuel_critical')]}
+                    elif bound_fuel:
+                        # The selected pack disappeared or the clip was damaged.
+                        # Never acknowledge a missing number as a muted report.
+                        return result
+                    else:
+                        warning = service_error(exc)
             if renditions:
                 audible = {**audible,'spoken_text':' '.join(r['spoken_text'] for r in renditions),
                            'speech_parts':[r['spoken_text'] for r in renditions]}
+
+            decision = issued['decision']
+            if audible.get('fuel_audio_omitted') and decision.get('fuel_guard'):
+                audible = dict(audible, fuel_guard=decision['fuel_guard'])
 
             def current_decision(candidates_for):
                 # Both audio preparation and note storage yield to live updates.
                 # Recheck the same decision after each boundary, including its voice.
                 with self.live.lock:
-                    if self._report_epoch is not epoch or not self.report_is_current(issued):
+                    if self._report_epoch is not epoch:
                         return None
-                    latest = self.live.context()
+                    latest = _report_context(self.live)
                     if ((packs is not None and packs.selections.get(decision['engineer']) != voice_pack)
                             or (payload.speak and role_voice(decision['engineer']) != voice)
                             or not latest.get('connected') or latest['snapshot']['run_id'] != snapshot['run_id']
@@ -1578,6 +1677,8 @@ class VoiceCoach:
                         return None
                     current_view = self.live.race_view(**options)
                     result['pit_wall'] = current_view
+                    if not self.report_is_current(issued, context=latest, view=current_view):
+                        return None
                     # Recompute eligibility only. The issued report/binding stays
                     # original; a new candidate never refreshes its ownership.
                     current = candidates_for(engineer_owner, current_view, latest)
@@ -1605,6 +1706,8 @@ class VoiceCoach:
                         'brief': True, 'spoken_text': report.get('spoken_text'), 'speech_source': 'FIXED_CACHE',
                         'audio_mime': 'audio/mpeg'}
             response['media_bindings'] = [rendition_receipt(r) for r in renditions]
+            if selected.get('fuel_guard'):
+                response['fuel_guard'] = selected['fuel_guard']
             if selected.get('class_notice'):
                 car, side = selected['class_notice']
                 response['class_notice'] = {'cars': [car], 'side': side}
@@ -1617,7 +1720,7 @@ class VoiceCoach:
                 # Recheck eligibility and the original binding in the same critical
                 # section as publication, after the final executor queue wait.
                 with self.lock, self.live.lock:
-                    if current_decision(candidates_for) is None or not self.report_is_current(issued):
+                    if current_decision(candidates_for) is None or not self.report_is_current(issued, view=result['pit_wall']):
                         return result
                     self.pending_report = {**issued, 'run_id': snapshot['run_id'], 'at': snapshot['session_time'],
                         'decision': selected, 'response': response, 'speak': payload.speak, 'options': options, 'alerts': payload.alerts,
@@ -1697,7 +1800,7 @@ class VoiceCoach:
                     return {'accepted': False}
                 # Linearization: the original attempt is still CURRENT after
                 # commit/close returned. Only memory effects run in this lock.
-                context = self.live.context()
+                context = _report_context(self.live)
                 heard = audio_completed and issued['speak'] and audio_present
                 issued['engineer_owner'].delivered(audible, context['snapshot']['session_time'], audio_completed=heard)
                 notice = issued['decision'].get('class_notice')
@@ -2369,7 +2472,9 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
         def should_publish(state):
             nonlocal serial, signature
             serial = state['serial']
-            current = (state['active'], state['raw_state'], state['state'], state['run_id'], state.get('link_state'))
+            drill = state.get('drill') or {}
+            current = (state['active'], state['raw_state'], state['state'], state['run_id'], state.get('link_state'),
+                       drill.get('active'), drill.get('serial'), drill.get('cue_serial'))
             if current != signature or state['events'] or time.monotonic() - sent_at >= .1:
                 signature = current
                 return True
@@ -2393,13 +2498,25 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
             pass
 
     @router.get('/status')
-    def status(after: int = 0):
-        live_status = coach.live.status(after=max(0, after))
+    def status(request: Request, after: int = 0):
+        # Only the desktop poll opts out of the class table. Questions, saved
+        # notes, other clients and old screens keep the complete projection.
+        panel = request.headers.get('accept') == 'application/json; profile=live-panel'
+        live_status = coach.live.status(after=max(0, after), include_class_cars=not panel)
         # Context is retained server-side for /captures; polling only needs key edges.
         live_status['hotkey_events'] = [{k: v for k, v in event.items() if k != 'context'}
                                        for event in live_status['hotkey_events']]
-        return {**live_status, 'radio_buttons_enabled': any(buttons.maps.values()), 'speech': coach.speech.status(), 'engineers': {k: {**v, 'voice': coach.custom_packs.loaded[coach.custom_packs.selections[k]][0]['name'] if coach.custom_packs.has_selection(k) else role_voice(k)} for k, v in ROLES.items()},
-                'ai_available': coach.ai_client is not None, 'model': coach.model, 'storage_available': coach.store.available}
+        result = {**live_status, 'radio_buttons_enabled': any(buttons.maps.values()), 'speech': coach.speech.status(),
+                  'engineers': {k: {**v, 'voice': coach.custom_packs.loaded[coach.custom_packs.selections[k]][0]['name']
+                                    if coach.custom_packs.has_selection(k) else role_voice(k)} for k, v in ROLES.items()},
+                  'ai_available': coach.ai_client is not None, 'model': coach.model, 'storage_available': coach.store.available}
+        # Encode this bounded snapshot off the ASGI event loop, after releasing
+        # live.lock. Keep FastAPI's serializer for non-native extension values.
+        headers = {'Cache-Control': 'private, no-store', 'Vary': 'Accept'}
+        try:
+            return JSONResponse(result, headers=headers)
+        except TypeError:
+            return JSONResponse(jsonable_encoder(result), headers=headers)
 
     @router.post('/captures')
     def capture(hotkey_serial: int | None = None):
@@ -2435,6 +2552,10 @@ def register_voice_routes(app, coach, resolve_file, repository, analyzer_type, a
     @router.post('/reports/{note_id}/ack')
     def acknowledge_report(note_id: str, payload: ReportAcknowledgement | None = None):
         return coach.acknowledge_report(note_id, audio_completed=bool(payload and payload.audio_completed))
+
+    @router.post('/reports/{note_id}/fuel-current')
+    def confirm_fuel_report(note_id: str):
+        return coach.confirm_fuel_report(note_id)
 
     @router.post('/voices/{role}/test')
     async def test_voice(role: str):

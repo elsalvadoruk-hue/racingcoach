@@ -321,6 +321,77 @@ test('a short socket loss stays silent and reconnect starts with the current dir
   expect(audio.cancelPriority).toHaveBeenCalledTimes(cancellations);
 });
 
+test.each([[2, 'left'], [1, 'clear_left']])('direction %s stops at 600ms between watchdog ticks', async (state, key) => {
+  jest.useFakeTimers();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  act(() => jest.advanceTimersByTime(37));
+  await act(async () => send(sockets[0], frame(state, key)));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  audio.cancelPriority.mockClear();
+  act(() => jest.advanceTimersByTime(599));
+  expect(audio.cancelPriority).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1));
+  expect(audio.cancelPriority.mock.calls).toEqual([[3]]);
+  expect(sockets[0].close).not.toHaveBeenCalled();
+  await act(async () => send(sockets[0], frame(state, null, { current_key: key })));
+  expect(audio.play.mock.calls.map(c => c[0])).toEqual(state === 2 ? [key, key] : [key]);
+});
+
+test('continuing frames move the side cutoff, debiting source age and local delivery delay', async () => {
+  jest.useFakeTimers();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  await act(async () => send(sockets[0], frame(2, 'left')));
+  audio.cancelPriority.mockClear();
+  act(() => jest.advanceTimersByTime(410));
+  send(sockets[0], frame(2, null, { sent_at: (Date.now() - 29) / 1000,
+    radio: { run_id: 'run', source_age_s: .12, events: [] } }));
+  act(() => jest.advanceTimersByTime(449));
+  expect(audio.cancelPriority).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1));
+  expect(audio.cancelPriority.mock.calls).toEqual([[3]]);
+  expect(result.current.view.active).toBe(true);
+  await act(async () => send(sockets[0], frame(2, null, { current_key: 'left' })));
+  expect(audio.play).toHaveBeenCalledTimes(2);
+});
+
+test('older samples shorten the current cutoff and stale heartbeats cannot revive a side', async () => {
+  jest.useFakeTimers();
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  await act(async () => send(sockets[0], frame(3, 'right')));
+  const aged = source_age_s => frame(3, null, { current_key: 'right', radio: { run_id: 'run', source_age_s } });
+  audio.cancelPriority.mockClear();
+  act(() => jest.advanceTimersByTime(50));
+  send(sockets[0], aged(.51));
+  act(() => jest.advanceTimersByTime(89));
+  expect(audio.cancelPriority).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1));
+  expect(audio.cancelPriority.mock.calls).toEqual([[3]]);
+  for (const age of [.6, 2, null, -1]) send(sockets[0], aged(age));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  await act(async () => send(sockets[0], aged(0)));
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  unmount();
+  audio.cancelPriority.mockClear();
+  act(() => jest.advanceTimersByTime(1000));
+  expect(audio.cancelPriority).not.toHaveBeenCalled();
+});
+
+test('a queued fresh frame arriving before a throttled timer retires the previous direction first', async () => {
+  jest.useFakeTimers();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  await act(async () => send(sockets[0], frame(2, 'left', { radio: { run_id: 'run', source_age_s: .35 } })));
+  audio.cancelPriority.mockClear();
+  jest.setSystemTime(Date.now() + 250);
+  await act(async () => send(sockets[0], frame(2, null, { current_key: 'left' })));
+  expect(audio.cancelPriority.mock.calls).toEqual([[3]]);
+  expect(audio.play).toHaveBeenCalledTimes(2);
+  expect(audio.cancelPriority.mock.invocationCallOrder[0]).toBeLessThan(audio.play.mock.invocationCallOrder[1]);
+});
+
 test('a brief frame gap cancels stale directions and recovers on the same socket', async () => {
   jest.useFakeTimers();
   const { result } = renderHook(() => useSpotter(fixtureApi, audio));
@@ -675,12 +746,126 @@ const radioFrame = (events, quiet = true, extra = {}) => frame(1, null, { serial
   radio: { connected: true, run_id: 'run', events, quiet, workload_in_s: 8, source_age_s: 0,
     lap_window: { safe: quiet, traffic: 'CLEAR' } }, ...extra });
 
+describe('close_behind and an imminent clear', () => {
+  const close = radioEvent('close_behind', { cached: true, priority: 2, expires_in_ms: 2000 });
+  const clear = frame(1, 'clear_left');
+  const played = () => audio.play.mock.calls.map(([clip]) => clip);
+  const tick = async (events, side = {}, ms = 0) => {
+    act(() => jest.advanceTimersByTime(ms));
+    await act(async () => send(sockets[0], radioFrame(events, true, side)));
+  };
+  beforeEach(async () => {
+    jest.useFakeTimers();
+    manifest.clips.close_behind = { audio_base64: 'close', text: close.text };
+    const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+    await enable(result);
+  });
+
+  test('a silent pass holds only close, then resumes on a fresh frame at the original deadline', async () => {
+    const deadline = Date.now() + 2000;
+    const other = radioEvent('test', { cached: true, priority: 2, serial: 2 });
+    await tick([close, other], { clear_pending: true, state: null });
+    expect(played()).toEqual(['test']);
+    await tick([close], clear, 100);
+    expect(played()).toEqual(['test', 'clear_left']);
+    await tick([close], { serial: 1 }, 300);
+    expect(played()).toEqual(['test', 'clear_left']);
+    await act(async () => audio.play.mock.calls.at(-1)[2].onStatus('completed'));
+    await tick([close], { serial: 1 }, 100);
+    expect(played()).toEqual(['test', 'clear_left', 'close']);
+    expect(audio.play.mock.calls.at(-1)[2].startDeadline).toBe(deadline);
+  });
+
+  test('a clear in the same frame and its pending retry take precedence', async () => {
+    audio.play.mockImplementationOnce(async () => false);
+    await tick([close], clear);
+    await tick([close], { serial: 1 }, 100);
+    expect(played()).toEqual(['clear_left']);
+    await tick([close], { serial: 1 }, 160);
+    expect(played()).toEqual(['clear_left', 'clear_left']);
+    await act(async () => audio.play.mock.calls.at(-1)[2].onStatus('completed'));
+    await tick([], { serial: 1 }, 100); // The server withdrew the car.
+    expect(played()).toEqual(['clear_left', 'clear_left']);
+  });
+
+  test('a held call cannot outlive its own TTL or postpone a normal arrival', async () => {
+    await tick([{ ...close, expires_in_ms: 100 }], { clear_pending: true });
+    await tick([close], {}, 100);
+    expect(played()).toEqual([]);
+    await tick([{ ...close, id: 'run:new' }], {}, 1);
+    expect(played()).toEqual(['close']);
+  });
+
+  test('a clear arriving during audio routing blocks the start without consuming close', async () => {
+    let finish;
+    audio.play.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await tick([close]);
+    const routing = audio.play.mock.calls[0][2];
+    expect(routing.valid()).toBe(true);
+    await tick([close], { clear_pending: true }, 10);
+    expect(routing.valid()).toBe(false);
+    await act(async () => { routing.onStatus('cancelled', 'condition_changed'); finish(false); });
+    await tick([close], clear, 150);
+    await act(async () => audio.play.mock.calls.at(-1)[2].onStatus('completed'));
+    await tick([close], { serial: 1 }, 100);
+    expect(played()).toEqual(['close', 'clear_left', 'close']);
+  });
+
+  test('a declined clear no longer holds the rear call once its own deadline passes', async () => {
+    audio.play.mockImplementationOnce(async () => false);
+    // Less time remains on the event than the first 250 ms retry backoff.
+    await tick([close], { ...clear, events: [{ ...clear.events[0], expires_in_ms: 200 }] });
+    await tick([close], { serial: 1 }, 200);
+    expect(played()).toEqual(['clear_left', 'close']);
+  });
+
+  test('a clear from another run does not delay a fresh arrival', async () => {
+    await tick([close], { ...clear, events: [{ ...clear.events[0], run_id: 'old' }] });
+    expect(played()).toEqual(['close']);
+  });
+});
+
 const opening = () => radioEvent('formation_brief', { engineer: 'race', priority: 1, brief: true,
   text: '45분 경기. 클래스 7위.', expires_in_ms: 20000, formation_opening: true });
 const intro = event => ({ event: { ...event, text: '무전 연결됐습니다.', spoken_text: '무전 연결됐습니다.',
   speech_source: 'prepared_fallback' }, audio_timing: lapTiming, audio_base64: 'intro', audio_fallback_key: 'formation_intro' });
 const renderURLs = () => global.fetch.mock.calls.map(([url]) => url).filter(url => url.includes('/render'));
 const reply = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+
+test.each([['corner_focus', 'corner_focus'], ['learned_technique', 'driving_result'],
+  ['learned_chain', 'corner_focus'], ['control_tc_exit', 'control_advice'], ['control_tc_wheelspin', 'control_advice']])(
+  'the %s coaching call still plays through the regular radio', async (key, group) => {
+    const event = radioEvent(key, { group, engineer: 'coach', id: 'run:17', serial: 17,
+      text: 'local hint', prepared_only: true, expires_in_ms: 3000 });
+    const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
+    await enable(result);
+    global.fetch = jest.fn(async url => reply(url.includes('/render')
+      ? { event, audio_base64: 'cue', audio_timing: lapTiming } : {}));
+    await act(async () => send(sockets[0], radioFrame([event])));
+    await waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    expect(audio.play.mock.calls[0][0]).toBe('cue');
+    expect(audio.play.mock.calls[0][2].channel).toBe('pitwall');
+    unmount();
+  });
+
+test('a playable queued result gets the next start, excluding disabled and ineligible calls', async () => {
+  jest.useFakeTimers();
+  audio.audioBusy = jest.fn(() => true);
+  const { result, unmount } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  const rank = radioEvent('quali_result', { engineer: 'race', result_lap: 2, cached: true, audio_key: 'test' });
+  await act(async () => send(sockets[0], radioFrame([rank])));
+  expect(audio.play).not.toHaveBeenCalled();
+  audio.audioBusy.mockReturnValue(false);
+  // A new result arrived while the previous voice was playing. Its end
+  // callback may arrive before another telemetry frame pumps the queue.
+  expect(audio.play).not.toHaveBeenCalled();
+  await act(async () => send(sockets[0], radioFrame([rank], false)));
+  await act(async () => send(sockets[0], radioFrame([rank])));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+  unmount();
+});
+
 const formationTick = async (events, delay = 0, quiet = true) => {
   await act(async () => jest.advanceTimersByTime(delay));
   await act(async () => send(sockets[sockets.length - 1], radioFrame(events, quiet)));
@@ -1153,6 +1338,82 @@ test('a pit wall completion blocks a prepared generic call before the server fra
   expect(receipts.heard('other run', notice)).toBe(false);
 });
 
+test.each([['blue', 'blue'], ['traffic_lapping_behind', 'traffic_behind'], ['hazard_slow_ahead', 'hazard'], ['hazard_off_ahead', 'hazard']])(
+  '%s silenced halfway is not reported as heard', async (key, group) => {
+    const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+    await enable(result);
+    await act(async () => send(sockets[0], radioFrame([radioEvent(key, { group, priority: 2, cached: true, audio_key: 'test' })])));
+    expect(audio.play.mock.calls.at(-1)[2].confirmAudible).toBe(true);
+  });
+
+test.each([['blue', 'blue'], ['traffic_lapping_behind', 'traffic_behind'], ['hazard_slow_ahead', 'hazard'], ['hazard_off_ahead', 'hazard']])(
+  '%s muted for a moment while it plays is recorded as muted, not completed', async (key, group) => {
+    const recordDelivery = jest.fn(), players = [], Native = global.Audio;
+    global.Audio = jest.fn(src => {
+      const player = { src, pause: jest.fn(), play: jest.fn(async () => {}), setSinkId: jest.fn(async () => {}) };
+      players.push(player);
+      return player;
+    });
+    const { result, unmount } = renderHook(() => {
+      const out = useAudioOutput();
+      return { out, ...useSpotter(fixtureApi, out, { recordDelivery }) };
+    });
+    await enable(result);
+    await act(async () => send(sockets[0], radioFrame([radioEvent(key, { group, priority: 2, cached: true, audio_key: 'test' })])));
+    act(() => result.current.out.toggleMute());
+    act(() => result.current.out.toggleMute());
+    act(() => players.at(-1).onended());
+    expect(recordDelivery.mock.calls.map(([, status]) => status)).toEqual(['started', 'muted']);
+    unmount();
+    global.Audio = Native;
+  });
+
+test('a repeat of something just heard waits for the call being said, as it would to be played', async () => {
+  const recordDelivery = jest.fn();
+  audio.mustWait = jest.fn(() => true);
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  const repeat = radioEvent('hazard_off_ahead', { group: 'hazard', priority: 2, cached: true, audio_key: 'test', already_heard: true });
+  await act(async () => send(sockets[0], radioFrame([repeat])));
+  expect(recordDelivery).not.toHaveBeenCalled();
+  expect(global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(0);
+  audio.mustWait.mockReturnValue(false);
+  await act(async () => send(sockets[0], radioFrame([repeat])));
+  expect(recordDelivery.mock.calls.map(([, status, reason]) => [status, reason])).toEqual([['muted', 'already_heard']]);
+  expect(audio.play).not.toHaveBeenCalled();
+});
+
+test.each([['muted', { muted: true }], ['volume 0', { volume: 0 }]])('a repeat while the driver has the sound off (%s) is an ordinary muted call', async (_name, off) => {
+  const recordDelivery = jest.fn();
+  Object.assign(audio, off);
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  await act(async () => send(sockets[0], radioFrame([radioEvent('hazard_off_ahead', { group: 'hazard', priority: 2, cached: true, audio_key: 'test', already_heard: true })])));
+  expect(recordDelivery.mock.calls.map(([, status, reason]) => [status, reason])).toEqual([['muted', 'volume_or_mute']]);
+  const acks = global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'));
+  expect(acks).toHaveLength(1);
+  expect(acks[0][1].body).toBeUndefined();
+});
+
+test('a repeat of something just heard takes its turn without sound or caption', async () => {
+  const recordDelivery = jest.fn();
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio, { recordDelivery }));
+  await enable(result);
+  const before = result.current.view?.last_text ?? result.current.last_text;
+  const repeat = radioEvent('blue', { group: 'blue', priority: 2, cached: true, audio_key: 'test', already_heard: true });
+  await act(async () => send(sockets[0], radioFrame([repeat])));
+  await act(async () => send(sockets[0], radioFrame([repeat])));
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(result.current.view?.last_text ?? result.current.last_text).toBe(before);
+  expect(recordDelivery.mock.calls.map(([, status, reason]) => [status, reason])).toEqual([['muted', 'already_heard']]);
+  const acks = global.fetch.mock.calls.filter(([url]) => url.endsWith('/ack'));
+  expect(acks).toHaveLength(1);
+  expect(JSON.parse(acks[0][1].body)).toEqual({ status: 'muted' });       // the server must not take it for a call that was played
+  // The next call is said as usual.
+  await act(async () => send(sockets[0], radioFrame([repeat, radioEvent('hazard_slow_ahead', { serial: 2, group: 'hazard', priority: 2, cached: true, audio_key: 'test' })])));
+  expect(audio.play).toHaveBeenCalledTimes(1);
+});
+
 test('a generic approach cannot suppress the actual blue flag for the same car', async () => {
   const receipts = createClassApproaches(), notice = { cars:[5], side:'behind' };
   const { result } = renderHook(() => useSpotter(fixtureApi, audio, { classApproaches:receipts }));
@@ -1178,6 +1439,76 @@ test('pit wall alone plays the selected race plan and leaves spotter and drill s
     expect.objectContaining({ channel: 'pitwall', startDeadline: expect.any(Number) }));
   expect(global.fetch.mock.calls.some(([url]) => url.includes('green'))).toBe(false);
   expect(playBeep).not.toHaveBeenCalled();
+  unmount();
+});
+
+test('a race plan offered before the pit wall voice switch went off never speaks after it is on again', async () => {
+  const props = { racePlanEnabled: true, racePlanOff: 0 };
+  const { result, rerender, unmount } = renderHook(p => useSpotter(fixtureApi, audio,
+    { specialists: true, wallAlerts: { race_pack: true }, ...p }), { initialProps: props });
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
+  await enable(result);
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'battle-audio' }) }));
+  const plan = id => radioEvent('pack_fight', { id, group: 'race_plan', engineer: 'race', expires_in_ms: 5000 });
+  const plays = () => audio.play.mock.calls.filter(([clip]) => clip === 'battle-audio');
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:old')])));
+  expect(plays()).toHaveLength(1);
+  const options = plays()[0][2];
+  expect(options.whilePlaying()).toBe(true);
+  // Off and on again within one monitor interval: the sentence is still over.
+  rerender({ racePlanEnabled: false, racePlanOff: 1 }); rerender({ racePlanEnabled: true, racePlanOff: 1 });
+  expect(options.whilePlaying()).toBe(false); expect(options.valid()).toBe(false);
+  await act(async () => options.onStatus('interrupted', 'preempted'));
+  await act(async () => new Promise(done => setTimeout(done, 1300))); // Routine calls keep this gap.
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:old')])));
+  expect(plays()).toHaveLength(1);
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:new')])));
+  expect(plays()).toHaveLength(2);
+  unmount();
+});
+
+test('the pit wall voice switch ends only pit wall calls while the spotter is off', async () => {
+  audio.cancelPriority = jest.fn(); audio.setPriorityGate = jest.fn();
+  const settingsFetch = global.fetch;
+  const { result, rerender, unmount } = renderHook(p => useSpotter(fixtureApi, audio, { specialists: true, wallAlerts: {}, ...p }),
+    { initialProps: { racePlanEnabled: true, racePlanOff: 0 } });
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'advice-audio' }) }));
+  const advice = radioEvent('control_tc_more', { group: 'control_advice', engineer: 'coach', expires_in_ms: 5000 });
+  await act(async () => send(sockets.at(-1), radioFrame([advice])));
+  const options = audio.play.mock.calls.find(([clip]) => clip === 'advice-audio')[2];
+  expect(options.whilePlaying()).toBe(true);
+  audio.cancelPriority.mockClear();
+  rerender({ racePlanEnabled: false, racePlanSpeak: false, racePlanOff: 1 });
+  expect(options.whilePlaying()).toBe(false);
+  expect(audio.cancelPriority).not.toHaveBeenCalled(); // A radio button answer may be speaking.
+  expect(audio.setPriorityGate).toHaveBeenLastCalledWith(false);
+  global.fetch = settingsFetch;
+  await enable(result); // The spotter does not inherit a sentence the pit wall started.
+  expect(result.current.enabled).toBe(true); expect(options.whilePlaying()).toBe(false);
+  await act(async () => result.current.toggle());
+  rerender({ racePlanEnabled: true, racePlanSpeak: true, racePlanOff: 1 });
+  audio.cancelPriority.mockClear();
+  // Mute and volume zero close the same connection but still end what was playing.
+  rerender({ racePlanEnabled: false, racePlanSpeak: true, racePlanOff: 1 });
+  expect(audio.cancelPriority).toHaveBeenCalled();
+  unmount();
+});
+
+test('a plan that arrived while muted stays silent after the voice switch was cycled', async () => {
+  const { result, rerender, unmount } = renderHook(p => useSpotter(fixtureApi, audio, { specialists: true, wallAlerts: { race_pack: true }, ...p }),
+    { initialProps: { racePlanEnabled: false, racePlanOff: 0 } });
+  await waitFor(() => expect(result.current.voiceSelectionReady).toBe(true));
+  await enable(result);
+  global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ event: {}, audio_base64: 'battle-audio' }) }));
+  const plan = id => radioEvent('pack_fight', { id, group: 'race_plan', engineer: 'race', expires_in_ms: 5000 });
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:muted')])));
+  rerender({ racePlanEnabled: true, racePlanOff: 1 });
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:muted')])));
+  expect(audio.play).not.toHaveBeenCalledWith('battle-audio', expect.anything(), expect.anything());
+  await act(async () => send(sockets.at(-1), radioFrame([plan('run:later')])));
+  expect(audio.play).toHaveBeenCalledWith('battle-audio', 'audio/mpeg', expect.anything());
   unmount();
 });
 
@@ -1625,6 +1956,42 @@ test('cached warning does not wait for a routine cloud synthesis and overlap inv
   expect(audio.play.mock.calls.some(([encoded]) => encoded === 'old-lap')).toBe(false);
 });
 
+test('iRacing chooses the flag-only take even when a partial pack shifts the variant indices', async () => {
+  const text = '화이트 플래그 나왔습니다.';
+  manifest.clips.white = { variants: [
+    { audio_base64: 'older', text: '화이트 플래그. 마지막 랩 표시 확인.' },
+    { audio_base64: 'flag-only', text },
+    { audio_base64: 'final', text: '화이트 플래그. 마지막 랩입니다.' },
+  ] };
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  send(sockets[0], radioFrame([radioEvent('white', { priority: 2, cached: true, variant: 2, text })]));
+  await waitFor(() => expect(audio.play).toHaveBeenCalledWith('flag-only', 'audio/mpeg', expect.objectContaining({ priority: 2 })));
+});
+
+test.each(['iracing', 'lmu'])('%s uses the appropriate white clip when the custom pack only calls the final lap', async game => {
+  manifest.clips.white = {
+    variants: [{ audio_base64: 'final', text: '화이트 플래그. 마지막 랩입니다.' }],
+    flag_only: { audio_base64: 'neutral', text: '화이트 플래그 나왔습니다.' },
+  };
+  const wrapper = ({ children }) => <GameContext.Provider value={{ selectedGame: game, activeGame: game, liveGame: game }}>{children}</GameContext.Provider>;
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio), { wrapper });
+  await enable(result);
+  const event = radioEvent('white', { priority: 2, cached: true, variant: 2, text: '화이트 플래그 나왔습니다.' });
+  send(sockets[0], radioFrame([event]));
+  const expected = game === 'iracing' ? 'neutral' : 'final';
+  await waitFor(() => expect(audio.play).toHaveBeenCalledWith(expected, 'audio/mpeg', expect.objectContaining({ priority: 2 })));
+});
+
+test('a missing neutral iRacing flag clip never borrows the final-lap announcement', async () => {
+  manifest.clips.white = { variants: [{ audio_base64: 'early-final' }], flag_only: null };
+  const { result } = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(result);
+  const event = radioEvent('white', { priority: 2, cached: true, variant: 2, text: '화이트 플래그 나왔습니다.' });
+  await act(async () => send(sockets[0], radioFrame([event])));
+  expect(audio.play).not.toHaveBeenCalled();
+});
+
 test('mute records dynamic basic text without synthesizing and specialist stop prevents detailed calls', async () => {
   audio.muted = true;
   const { result } = renderHook(() => useSpotter(fixtureApi, audio, { specialists: false }));
@@ -1799,6 +2166,114 @@ test('settings respond immediately while saving and roll back when the server re
   expect(result.current.settingsBusy).toBe(false);
   expect(result.current.error).toContain('설정을 적용하지 못했습니다');
   expect(localStorage.getItem('iracing.spotter.settings')).toBeNull();
+});
+
+test.each(['ready', 'reconnect', 'hidden', 'inactive', 'no drill', 'bad timestamp', 'replay', 'occupied', 'own run changed'])(
+  'drill cue history stays silent after %s until a new current event', async gap => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1000000);
+    playBeep.mockClear();
+    const view = renderHook(() => useSpotter(fixtureApi, audio));
+    await enable(view.result);
+    const tone = (serial, patch = {}) => frame(1, null, {
+      radio: { connected: true, run_id: 'run', events: [] },
+      drill: { active: true, serial, events: [{ serial, kind: 'brake_beep' }] }, ...patch });
+    const first = sockets[0];
+    send(first, tone(1));
+    if (gap === 'reconnect') {
+      act(() => first.onclose());
+      await act(async () => { jest.advanceTimersByTime(1010); });
+      expect(sockets).toHaveLength(2);
+    }
+    if (gap === 'hidden') jest.setSystemTime(Date.now() + 601);
+    if (gap === 'inactive') send(first, tone(1, { active: false }));
+    if (gap === 'no drill') send(first, tone(1, { drill: null }));
+    if (gap === 'bad timestamp') send(first, tone(2, { sent_at: 'bad' }));
+    const patch = {
+      ready: { type: 'ready' }, replay: { link_state: 'REPLAY' },
+      occupied: { raw_state: 2 }, 'own run changed': { radio: { connected: true, run_id: 'other', events: [] } },
+    }[gap] || {};
+    const socket = sockets.at(-1);
+    send(socket, tone(2, patch));
+    expect(playBeep).not.toHaveBeenCalled();
+    send(socket, tone(2));
+    send(socket, tone(3));
+    expect(playBeep).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+test.each([
+  ['overlap disabled', false, true], ['overlap enabled', true, false],
+  ['old source', false, false], ['stale', false, false], ['new run', false, false],
+  ['invalid serial', false, false], ['reset serial', false, false], ['fresh connection', false, false],
+  ['no baseline', false, false], ['lost radio', false, false], ['invalid link', false, false],
+])('a drill cue after traffic requires continuity and a fresh serial (%s)', async (gap, overlap, mayStart) => {
+  jest.useFakeTimers();
+  jest.setSystemTime(1000000);
+  playBeep.mockClear();
+  let blocked = false;
+  audio.setPriorityGate.mockImplementation(value => { blocked = value; });
+  audio.isPriorityBlocked = () => blocked;
+  localStorage.setItem('iracing.spotter.settings', JSON.stringify({ alerts: { overlap } }));
+  const view = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(view.result);
+  const sendCue = (serial, raw = 1, patch = {}) => {
+    jest.setSystemTime(Date.now() + 33);
+    send(sockets[0], frame(raw, null, {
+      sent_at: (Date.now() - 12) / 1000, link_state: 'DRIVING',
+      radio: { connected: true, run_id: 'run', events: [], source_age_s: .018 },
+      drill: { active: true, serial, cue_serial: serial, events: [{ serial, kind: 'brake_beep', expires_in_ms: 195 }] },
+      ...patch,
+    }));
+  };
+  if (gap !== 'no baseline') {
+    sendCue(1);
+    sendCue(2);
+    expect(playBeep).toHaveBeenCalledTimes(1);
+  }
+  const patch = {
+    'old source': { radio: { connected: true, run_id: 'run', source_age_s: .6, events: [] } },
+    'new run': { run_id: 'other', radio: { connected: true, run_id: 'other', events: [] } },
+    'lost radio': { radio: { connected: false, run_id: 'run', events: [] } },
+    'invalid link': { link_state: 'OFF_TRACK' },
+    'fresh connection': { type: 'ready' },
+  }[gap];
+  sendCue(gap === 'invalid serial' ? 2.5 : gap === 'reset serial' ? 1 : 3, 2, patch);
+  if (gap !== 'no baseline') expect(playBeep.mock.calls[0][1].signal.aborted).toBe(true);
+  expect(playBeep).toHaveBeenCalledTimes(gap === 'no baseline' ? 0 : 1);
+  playBeep.mockClear();
+  if (gap === 'stale') jest.setSystemTime(Date.now() + 567);
+  sendCue(4);
+  sendCue(4);
+  expect(playBeep).toHaveBeenCalledTimes(mayStart ? 1 : 0);
+  sendCue(5, 2);
+  sendCue(5);  // a cue seen during traffic may never be re-used
+  sendCue(6);
+  expect(playBeep).toHaveBeenCalledTimes(mayStart ? 2 : 1);
+  view.unmount();
+});
+
+test('withdrawn practice cues lose their pending output even if no new beep was issued', async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(1000000);
+  playBeep.mockClear();
+  const view = renderHook(() => useSpotter(fixtureApi, audio));
+  await enable(view.result);
+  const tone = (serial, events) => frame(1, null, {
+    sent_at: (Date.now() - 25) / 1000,
+    drill: { active: true, serial, cue_serial: events.length ? serial : null, events } });
+  send(sockets[0], tone(1, []));
+  send(sockets[0], tone(2, [{ serial: 2, kind: 'throttle_beep', expires_in_ms: 180 }]));
+  expect(playBeep).toHaveBeenCalledTimes(1);
+  const { valid, signal, startDeadline } = playBeep.mock.calls[0][1];
+  expect(startDeadline).toBe(Date.now() + 154);
+  expect(valid()).toBe(true);
+  send(sockets[0], tone(2, []));
+  expect(valid()).toBe(false);
+  expect(signal.aborted).toBe(true);
+  send(sockets[0], tone(3, [{ serial: 3, kind: 'brake_beep', expires_in_ms: 25 }]));
+  expect(playBeep).toHaveBeenCalledTimes(1);
+  view.unmount();
 });
 
 test('corner drill beeps sound for new events only, on the radio output device', async () => {

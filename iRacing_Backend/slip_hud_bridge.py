@@ -293,7 +293,7 @@ class SlipHudBridge:
         if self.practical and (not valid_generation or generation != self.source_generation):
             self.context['enabled'] = False
         self._invalidate_publication(view)
-        self._offer_publication(view)
+        self._offer_publication(view, now)
         active = (self.practical_delivery if self.practical else self.delivery).tick(now, self.context, self.preferences)
         self.sequence += 1
         frame = None
@@ -323,7 +323,7 @@ class SlipHudBridge:
                 self.delivery.invalidate_lap(item[0],item[1])
                 self.practical_delivery.invalidate_lap(item[0],item[1])
 
-    def _offer_publication(self, view):
+    def _offer_publication(self, view, now):
         value = view.get('_slip_publication')
         if not isinstance(value, dict):
             return
@@ -341,7 +341,7 @@ class SlipHudBridge:
             return
         self.last_publication = key
         if self.practical:
-            self._offer_practical_publication(value)
+            self._offer_practical_publication(value, now)
             return
         if not self.live_enabled:
             self.last_offer_reason = 'LIVE_VALIDATION_REQUIRED'
@@ -357,13 +357,13 @@ class SlipHudBridge:
         if not isinstance(rows,(list,tuple)) or len(rows)>3 or not isinstance(history,(list,tuple)) or len(history)>1800:
             return
         for row in rows:
-            offer = self.offer_exit if exit_only else self.offer_pass
-            if offer(row, history, run_id=self.run_id, epoch=self.epoch, exit_at=value.get('exit_at'),
+            if self._offer(row, history, run_id=self.run_id, epoch=self.epoch, exit_at=value.get('exit_at'),
+                     kind='border' if exit_only else 'card', exit_only=exit_only, now=now, window_label='결과 구간',
                      corner_label=value.get('corner_label','코너')):
                 self.last_offer_reason = 'OFFERED'
                 break
 
-    def _offer_practical_publication(self, value):
+    def _offer_practical_publication(self, value, now):
         """Only this in-process source publication route can authorize estimates.
 
         offer_pass/offer_exit remain the validated-only API; a caller cannot
@@ -399,7 +399,7 @@ class SlipHudBridge:
                 if envelope.get('event') is None:
                     self.last_offer_reason = (envelope.get('reason_codes') or ['OBSERVATION_UNAVAILABLE'])[0]
                     continue
-                offered = self.practical_delivery.offer(envelope, self.clock(), self.context, self.preferences) or offered
+                offered = self.practical_delivery.offer(envelope, now, self.context, self.preferences) or offered
             if offered:
                 self.last_offer_reason = 'OFFERED_ESTIMATE'
                 return
@@ -415,7 +415,7 @@ class SlipHudBridge:
                            corner_label=corner_label, window_label=window_label, exit_only=True)
 
     def _offer(self, row, history, *, run_id, epoch, exit_at, kind,
-               corner_label, window_label, exit_only):
+               corner_label, window_label, exit_only, now=None):
         validation = self.validation
         if (validation is None or self.context is None or run_id != self.run_id
                 or run_id != validation.run_id or epoch != self.epoch):
@@ -436,7 +436,7 @@ class SlipHudBridge:
         if envelope['event'] is None:
             self.last_offer_reason = envelope['reason_codes'][0]
             return False
-        now = self.clock()
+        now = self.clock() if now is None else now
         self.context = self._context(self.view, now)
         return self.delivery.offer(envelope, now, self.context, self.preferences)
 

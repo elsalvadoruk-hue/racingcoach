@@ -5,6 +5,7 @@ the earlier LMU screens stored are still accepted.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 from pathlib import Path
 import re
@@ -35,10 +36,9 @@ def resolve(name):
     if not is_lmu_name(name):
         return None
     wanted = Path(name).name
-    for path in recordings():
-        if path.name == wanted or file_id(path) == wanted:
-            return path
-    return None
+    matches = [path for path in recordings()
+               if path.name.casefold() == wanted.casefold() or file_id(path) == wanted]
+    return matches[0] if len(matches) == 1 else None
 
 
 def recording_busy(path: Path) -> bool:
@@ -53,12 +53,16 @@ def files_payload(visibility, limit=250):
               'reason', 'detected_laps', 'complete_laps', 'valid_laps', 'measurement_laps', 'metadata_pending', 'status', 'retryable',
               'session_type', 'session_duration_s', 'suggested_session_mode', 'best_lap_s', 'recording_time')
     rows = []
-    for path in recordings(limit):
+    paths = recordings()
+    names = Counter(path.name.casefold() for path in paths)
+    for path in paths[:limit] if limit else paths:
         stat = path.stat()
         signature = [stat.st_size, stat.st_mtime_ns]
         row = {'name': path.name, 'file_id': file_id(path), 'display_name': path.name, 'provider': 'LMU',
                'file_signature': signature, 'auto_load': path.resolve().parent != imported,
                'imported': path.resolve().parent == imported}
+        if names[path.name.casefold()] > 1:
+            row.update(name=row['file_id'], file_name=path.name)
         if recording_busy(path):
             row.update(analyzable=False, status='RECORDING', reason='LMU가 아직 이 파일을 기록 중입니다.')
         else:

@@ -564,8 +564,9 @@ class ControlAdvisor:
             # Even an ineligible new attempt retires the previous single-pass
             # display. Never fall back through an invalid most recent corner.
             self._abs_latest_id = None
-        same_lap = lap == previous.get('lap_number')
-        rollover = (lap == previous.get('lap_number',-2)+1 and old_pct>.9 and pct<.1)
+        old_lap = finite(previous.get('lap_number'))
+        same_lap = lap == old_lap
+        rollover = old_lap is not None and lap == old_lap+1 and old_pct>.9 and pct<.1
         contiguous = (0 < dt <= ABS_MAX_GAP_S+1e-9 and (same_lap or rollover)
                       and 0 <= pct-old_pct+int(rollover) < .05 and fresh(s) and fresh(previous))
         known = (contiguous and self._pass_known(s,game) and self._pass_known(previous,game)
@@ -717,10 +718,12 @@ class ControlAdvisor:
                 numerator=sum(p['abs_s'] for p in eligible)
                 if abs(denominator-observed_abs)>1e-6:
                     continue
+                observation = f'제동 시간의 {numerator/denominator:.0%} 개입'
                 text = f'적격 제동 통과 {len(eligible)}회의 제동 관측 {denominator:.1f}초 중 ABS 개입은 {numerator:.1f}초입니다.'
             elif tc_observation:
                 duration = sum(p['power_s'] for p in eligible)
                 intervention = sum(p['tc_s'] for p in eligible)
+                observation = f'가속 시간의 {intervention/duration:.0%} 작동'
                 text = (f'적격 가속 통과 {len(eligible)}회의 가속 {duration:.1f}초 중 '
                         f'TC 작동 신호는 {intervention:.1f}초입니다.')
                 lift = sum(p['tc_lift'] for p in eligible)
@@ -729,6 +732,7 @@ class ControlAdvisor:
                     text += f' 페달을 다시 놓은 통과는 {lift}회, 가속이 더뎠던 통과는 {slow}회입니다.'
             elif corrections:
                 label = '제동' if phase == 'brake' else '가속'
+                observation = f'{label} 중 반대 조향 {len(corrections)}/{len(eligible)}회'
                 text = f'적격 {label} 통과 {len(eligible)}회 중 {len(corrections)}회에서 반대 조향 신호가 관측됐습니다.'
             else:
                 continue
@@ -755,6 +759,7 @@ class ControlAdvisor:
                     text += f" 초기 가속 겹침 {latest['initial_overlap_excluded_s']:.2f}초는 제동 관측 구간에서 제외했습니다."
             # No existing clip honestly expresses the pass count and its uncertainty.
             result['advice'].append(dict(control=control, action='observe', call=None, screen_only=True,
+                observation=observation,
                 text=text+' 설정 변경 효과는 확인하지 않았습니다.', evidence_generation=self.pass_generation,
                 evidence_ids=[p['pass_id'] for p in eligible],
                 **(dict(answer_text=answer_text, abs_efficiency=efficiency) if control == 'abs'

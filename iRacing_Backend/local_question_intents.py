@@ -71,7 +71,7 @@ def _rival_comparison(noun, terms):
 
 
 _EXPANDED = {
-    'slip_recent': r'(?:방금|직전)(?:지나온|통과한)?코너(?:어땠어|어땠나요|어땠는지|슬립(?:앵글|각도)?)?',
+    'slip_recent': r'(?:방금|직전)(?:지나온|통과한)?코너(?:슬립(?:앵글|각도)?)?(?:어땠어|어땠나요|어땠는지)?',
     'sof': r'(?:이번경기|현재|클래스)?(?:sof|소프|에스오에프)',
     'fuel_range': r'(?:현재)?(?:(?:남은)?(?:연료|기름)(?:로|으로))?주행가능랩수',
     'fuel_finish': r'(?:(?:이|지금|현재)?(?:연료|기름)(?:로)?(?:끝까지|완주)(?:갈|할)?수있(?:어|을까)|(?:끝까지|완주까지|완주)(?:연료|기름)(?:가)?(?:충분(?:해)?|얼마나부족(?:해)?|부족(?:해)?)|(?:연료|기름)(?:가)?(?:끝까지|완주까지)(?:충분(?:해)?|부족(?:해)?))',
@@ -335,9 +335,9 @@ def _classify_legacy(text, game='iracing'):
     expanded = [key for key, pattern in _EXPANDED.items()
                 if pattern.fullmatch(t) or t in {normalize(s) for s in EXAMPLES[key]}]
     if expanded:
-        if expanded == ['slip_recent'] and game != 'iracing':
+        if expanded == ['slip_recent'] and game not in ('iracing', 'lmu'):
             return {'topic':None, 'reason':'unsupported_game', 'candidates':expanded,
-                    'correction_note':'방금 코너의 실시간 슬립 질문은 현재 iRacing에서 지원합니다.'}
+                    'correction_note':'방금 코너의 실시간 슬립 질문은 현재 iRacing과 LMU에서 지원합니다.'}
         if expanded == ['sof'] and game != 'iracing':
             return {'topic':None,'reason':'unsupported_game','candidates':expanded}
         return {'topic': expanded[0] if len(expanded) == 1 else None,

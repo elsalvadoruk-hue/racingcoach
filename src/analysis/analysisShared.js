@@ -140,6 +140,16 @@ export function lapChoice(lap) {
   const range = sampleRange(lap?.sample_range);
   return range ? `${lap.lap_number}@${range[0]}:${range[1]}${lap.sample_basis ? `#${lap.sample_basis}` : ''}` : String(lap?.lap_number ?? '');
 }
+// Legacy callers use numbers for unique laps. Repeated numbers need the recording segment.
+export function lapKeyForRows(rows) {
+  const seen = new Set(), repeated = new Set();
+  for (const { lap_number } of rows) {
+    if (seen.has(lap_number)) repeated.add(lap_number);
+    seen.add(lap_number);
+  }
+  return ({ lap_number, sample_range }) => repeated.has(lap_number) && sampleRange(sample_range)
+    ? lapChoice({ lap_number, sample_range }) : lap_number;
+}
 export function parseLapChoice(value, rows = []) {
   const exact = /^(\d+)@(\d+):(\d+)(?:#([A-Z0-9_]+))?$/.exec(String(value));
   if (exact) {

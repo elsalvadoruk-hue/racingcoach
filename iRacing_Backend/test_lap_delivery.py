@@ -17,6 +17,7 @@ class ImmediateLapTests(unittest.TestCase):
         f.tick(lap_completed=3, lap_last_s=103.)
         event = next(e for e in f.events() if e['key'] == 'lap_time')
         self.assertTrue(event.get('immediate'))
+        self.assertNotIn('result_lap', event)
         self.assertAlmostEqual(event['expires_at'], f.now + 2)
         f.wait(2.1)
         self.assertNotIn('lap_time', f.keys())
@@ -49,11 +50,26 @@ class ImmediateLapTests(unittest.TestCase):
         lap = next(e for e in f.events() if e['key'] == 'lap_time')
         self.assertTrue(lap.get('immediate'))
         self.assertEqual(lap['engineer'], 'spotter')
+        self.assertEqual(lap.get('result_lap'), 3)
         f.wait(1.6)
         result = next(e for e in f.events() if e['key'] == 'quali_result')
         self.assertNotEqual(result['group'], lap['group'])
         self.assertNotIn(lap['speech_text'], result['speech_text'])
         self.assertEqual(result['engineer'], 'race')
+        self.assertEqual(result.get('result_lap'), lap['result_lap'])
+
+    def test_delayed_original_still_describes_the_same_qualifying_attempt(self):
+        f = self.fixture
+        f.meta.update(session_type='Lone Qualify')
+        f.tick()
+        f.tick(lap_completed=3, lap_last_s=103.)
+        immediate = next(e for e in f.events() if e['key'] == 'lap_time')
+        f.wait(2.2)
+        later = next(e for e in f.events() if e.get('deferred_lap'))
+        self.assertEqual(later['original_event_id'], immediate['id'])
+        self.assertEqual(later.get('result_lap'), 3)
+        self.assertEqual(later['lap_delivery_key'], immediate['lap_delivery_key'])
+        self.assertFalse(later.get('immediate'))
 
 
 class PreparedImmediateAudioTests(unittest.TestCase):

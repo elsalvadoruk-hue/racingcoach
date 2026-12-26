@@ -41,6 +41,37 @@ class PitCycleTests(unittest.TestCase):
                 tracker.delivered(token)
                 self.assertFalse(tracker.valid(key,token,{'session_time':t}))
 
+    def test_the_confirming_updates_follow_each_other(self):
+        for missing, confirmed in (((20,), 24), ((), 22)):
+            tracker, first = PitCycles(), None
+            for t, race in frames():
+                if t in missing:
+                    race['cars'][0]['class_position'] = None
+                tracker.update(race, t)
+                first = first or tracker.choice and t
+            self.assertEqual(first, confirmed)
+
+    def test_a_confirmed_exchange_needs_its_evidence_and_ends_after_twenty_seconds(self):
+        tracker, rows = PitCycles(), list(frames())
+        for t, race in rows:
+            if t >= 23:
+                race['cars'][0]['class_position'] = None
+            tracker.update(race, t)
+            if t == 22:
+                key, token, _ = tracker.choice
+            self.assertEqual(t >= 22 and tracker.valid(key, token, {'session_time': t}), t == 22)
+        for reverse in (False, True):   # sharing one position proves neither order
+            tracker = PitCycles()
+            for t, race in frames(reverse=reverse):
+                if t >= 23:
+                    race['cars'][0]['class_position'] = race['cars'][1]['class_position']
+                tracker.update(race, t)
+                self.assertEqual(tracker.choice is not None, t == 22, (reverse, t))
+        tracker = PitCycles()
+        for t, race in [*rows[:23], *((t, rows[22][1]) for t in range(23, 45))]:
+            tracker.update(race, t)
+            self.assertEqual(tracker.choice is not None, 22 <= t <= 42, t)
+
     def test_interruptions_repeated_pits_and_late_rank_change(self):
         for change in ['missing','different car','pace car','no stop','jump','held scoring','time gap',
                        'reenter','no position change','one pit','missing rank','stale scoring','new run']:

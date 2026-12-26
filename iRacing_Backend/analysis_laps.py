@@ -75,15 +75,20 @@ class LapAnalysis:
             self._clean_segment_context = clean_segment_context(self.telemetry)
         return self._clean_segment_context
 
+    def _register_grid(self, key, grid):
+        # Simultaneous overlay and analysis may both compute a cold grid.
+        # Register only the winning array set, never pin the other in the id map.
+        grid = self._grid_cache.setdefault(key, grid)
+        self._grid_ids[id(grid)] = (grid, key)
+        return grid
+
     def _coaching_grid(self, lap: LapSegment) -> dict[str, Any]:
         key=('clean',*lap_key(lap))
         cached = self._grid_cache.get(key)
         if cached is not None:
             return cached
         grid = mask_grid_to_clean_windows(self._lap_grid(lap), clean_windows_for(lap,self._clean_context()))
-        self._grid_cache[key] = grid
-        self._grid_ids[id(grid)] = (grid, key)
-        return grid
+        return self._register_grid(key, grid)
 
     def _session_summary(self) -> dict[str, Any]:
         metadata = self.telemetry.metadata
@@ -671,9 +676,7 @@ class LapAnalysis:
             output["speed_kph"] = output["Speed"] * 3.6
         output["_coverage"] = np.isfinite(output["time_s"]) & np.isfinite(output.get("speed_kph", np.full(len(grid), np.nan)))
         output["_channel_support"] = {key: np.isfinite(value) for key, value in output.items() if isinstance(value, np.ndarray) and key != "distance_pct" and not key.startswith("_")}
-        self._grid_cache[key] = output
-        self._grid_ids[id(output)] = (output, key)
-        return output
+        return self._register_grid(key, output)
 
     def _comparison(
         self,

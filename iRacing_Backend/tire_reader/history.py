@@ -1,5 +1,8 @@
 """Bounded local numeric history, written away from the API/OCR threads."""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from dataclasses import replace
+from itertools import pairwise
+from typing import NamedTuple
 import json
 from pathlib import Path
 from queue import Queue, Empty, Full
@@ -8,7 +11,49 @@ import statistics
 import threading
 import time
 import uuid
+from .log_export import recent
 from .snapshot import WHEELS
+
+
+class _SummarySample(NamedTuple):
+    """Only values consumed by lap/stint summaries. Never retain a forecast or a stop."""
+    t: float | None
+    lap: int | None
+    game: str
+    car: str
+    track: str
+    session_type: str | None
+    on_pit_road: bool | None
+    air_temp_c: float | None
+    track_temp_c: float | None
+    fuel_l: float | None
+    session_time_of_day_s: float | None
+    fixed_setup: bool | None
+    tire_compound_index: float | None
+    track_wetness_iracing: float | None
+    track_wetness_fraction_lmu: float | None
+    installed_cold_kpa: dict
+    installed_cold_source: dict
+    installed_lap: dict
+    wheels: dict
+
+    @classmethod
+    def capture(cls, s, previous):
+        # An identical observation is still a new sample. Share only equal
+        # mapping contents within the current stint. WheelState is frozen.
+        def mapping(key):
+            current = getattr(s, key)
+            if previous is not None:
+                last = getattr(previous, key)
+                if current == last:
+                    return last
+            return current.copy()
+        owner = previous or s
+        return cls(s.t, s.lap, owner.game, owner.car, owner.track, s.session_type, s.on_pit_road,
+                   s.air_temp_c, s.track_temp_c, s.fuel_l, s.session_time_of_day_s, s.fixed_setup,
+                   s.tire_compound_index, s.track_wetness_iracing, s.track_wetness_fraction_lmu,
+                   mapping('installed_cold_kpa'), mapping('installed_cold_source'),
+                   mapping('installed_lap'), mapping('wheels'))
 
 
 class TireHistoryStore:
@@ -40,12 +85,31 @@ class TireHistoryStore:
         self.db.commit()
         self.identity=None;self.last_t=None;self.run=None;self.lap=None
         self.coach_run=''
-        self.lap_rows=[];self.first_lap=None;self.stint_rows=[];self.was_pit=None;self.count=0
+        self.last_link_t=None
+        self.lap_rows=deque(maxlen=1800);self.first_lap=None;self.stint_rows=deque(maxlen=14400);self.was_pit=None;self.count=0
         self.stint_laps=[];self.last_stint_id=None;self.attached_stop=None
         self.last_stint_owner=None
 
     def close(self):
-        self.db.close()
+        try:
+            if self.stint_laps:
+                self._finish_stint()
+                self.db.commit()
+        finally:
+            self.db.close()
+
+    def _finish_stint(self):
+        if not self.stint_rows:
+            return
+        summary=self.summary(self.stint_rows)
+        summary.update(zip(('game','car','track','session_key','epoch'),self.identity))
+        summary['eligible_laps']=self.stint_laps
+        cursor=self.db.execute('INSERT INTO tire_stints(run,data,coach_run) VALUES(?,?,?)',
+            (self.run,json.dumps(summary,allow_nan=False),self.coach_run))
+        self.last_stint_id=cursor.lastrowid
+        self.last_stint_owner=(self.identity,self.run,self.coach_run)
+        self.attached_stop=None
+        self.stint_rows.clear();self.stint_laps=[]
 
     @staticmethod
     def summary(rows):
@@ -99,7 +163,10 @@ class TireHistoryStore:
         if any(s.on_pit_road is not False for s in rows):reasons.append('pit_or_unknown')
         if self.first_lap is None or self.lap is None or self.lap-self.first_lap<2:reasons.append('warmup')
         if len(rows)<30:reasons.append('insufficient_samples')
-        if any(b.t-a.t>3 or b.t<a.t for a,b in zip(rows,rows[1:]) if a.t is not None and b.t is not None):reasons.append('measurement_gap')
+        gaps=[b.t-a.t for a,b in pairwise(rows) if a.t is not None and b.t is not None]
+        # One dashboard reacquisition takes about 5.4 s. Require a full minute of other samples.
+        if any(g<0 or g>6 for g in gaps) or sum(g>3 for g in gaps)>int(len(rows)>=60):
+            reasons.append('measurement_gap')
         if any(data['wheels'][w].get('pressure_kpa',{}).get('samples',0)<30 for w in WHEELS):reasons.append('partial_pressure')
         data.update(game=rows[0].game,car=rows[0].car,track=rows[0].track,excluded_reasons=reasons)
         self.db.execute('INSERT INTO tire_laps(run,lap,eligible,data,coach_run) VALUES(?,?,?,?,?)',
@@ -129,7 +196,9 @@ class TireHistoryStore:
             self.attached_stop=stop.get('stop')
 
     def append(self, snapshot, *, run_id='', diagnostics=None, created=None):
+        """run_id '' is a link that could not be looked up; None belongs to no run and does not take over the last one."""
         s=snapshot
+        refused,run_id=run_id is None,run_id or ''
         created=time.time() if created is None else created
         if diagnostics is not None:
             self.db.execute('INSERT INTO tire_diagnostics(created,coach_run,data) VALUES(?,?,?)',
@@ -139,52 +208,58 @@ class TireHistoryStore:
             for table,limit in (('tire_observations',200000),('tire_diagnostics',200000),('tire_laps',10000),('tire_stints',2000)):
                 self.db.execute(f'DELETE FROM {table} WHERE id <= (SELECT max(id)-? FROM {table})',(limit,))
         if s is None:
+            if self.stint_laps:
+                self._finish_stint()
             self.last_stint_id=self.last_stint_owner=self.attached_stop=None
             self.identity=None;self.last_t=None
-            self.lap_rows=[];self.stint_rows=[];self.stint_laps=[]
+            self.lap_rows.clear();self.stint_rows.clear();self.stint_laps=[]
             self.db.commit()
             return
+        if run_id:
+            self.last_link_t=s.t
+        elif (not refused and s.identity==self.identity and self.coach_run and s.active and s.t is not None
+              and self.last_link_t is not None and 0<=s.t-self.last_link_t<=8):
+            run_id=self.coach_run
         changed=s.identity!=self.identity or run_id!=self.coach_run or self.last_t is not None and s.t is not None and s.t<self.last_t
         if changed or not s.active:
+            if self.stint_laps:
+                self._finish_stint()
             self.last_stint_id=self.last_stint_owner=self.attached_stop=None
             self.identity=s.identity;self.run=uuid.uuid4().hex;self.lap=None
-            self.lap_rows=[];self.stint_rows=[];self.first_lap=None;self.was_pit=None;self.stint_laps=[]
+            self.lap_rows.clear();self.stint_rows.clear();self.first_lap=None;self.was_pit=None;self.stint_laps=[]
         self.coach_run=run_id
         self._attach_pit_snapshot(s)
         self.last_t=s.t
+        if s.active:
+            if self.lap is not None and s.lap!=self.lap:
+                if s.lap is not None and s.lap==self.lap+1:self._finish_lap()
+                self.lap_rows.clear()
+            self.lap=s.lap
+            if self.first_lap is None:self.first_lap=s.lap
+            if s.on_pit_road is True and self.was_pit is False and self.stint_rows:
+                self._finish_stint()
+                self.first_lap=s.lap
+                self.lap_rows.clear()
+                self._attach_pit_snapshot(s)
+            self.was_pit=s.on_pit_road
         numeric=any(any(fields.values()) for fields in s.source_ok.values())
         cold=any(v is not None for v in s.cold_pressure_kpa.values())
         if not s.car or not s.track or not (s.active and numeric or cold):
             self.db.commit()
             return
-        observation=s.to_dict();observation.pop('pit_snapshot',None)  # kept once, with its stint
+        # Strip nested payloads before asdict traverses them. The stop still
+        # belongs to its exact owner and is attached once when it arrives.
+        raw = replace(s, pit_snapshot=None, weather_forecast=None) if s.pit_snapshot or s.weather_forecast else s
+        observation=raw.to_dict();observation.pop('pit_snapshot',None)
         observation.pop('weather_forecast',None)  # the whole forecast does not belong in every 1 s row
         self.db.execute('INSERT INTO tire_observations(created,run,game,car,track,lap,t,data,coach_run) VALUES(?,?,?,?,?,?,?,?,?)',
             (created,self.run,s.game,s.car,s.track,s.lap,s.t,json.dumps(observation,allow_nan=False),run_id))
         if not s.active or not numeric:
             self.db.commit()
             return
-        if self.lap is not None and s.lap!=self.lap:
-            # Skipped laps do not turn a partial record into a complete lap.
-            if s.lap is not None and s.lap==self.lap+1:self._finish_lap()
-            self.lap_rows=[]
-        self.lap=s.lap
-        if self.first_lap is None:self.first_lap=s.lap
-        if s.on_pit_road is True and self.was_pit is False and self.stint_rows:
-            summary=self.summary(self.stint_rows)
-            summary.update(game=s.game,car=s.car,track=s.track,session_key=s.session_key,epoch=s.epoch,
-                           eligible_laps=self.stint_laps)
-            cursor=self.db.execute('INSERT INTO tire_stints(run,data,coach_run) VALUES(?,?,?)',(self.run,json.dumps(summary,allow_nan=False),run_id))
-            self.last_stint_id=cursor.lastrowid
-            self.last_stint_owner=(s.identity,self.run,self.coach_run)
-            self.attached_stop=None
-            self._attach_pit_snapshot(s)
-            self.stint_rows=[];self.first_lap=s.lap;self.stint_laps=[]
-        self.was_pit=s.on_pit_road
-        self.lap_rows.append(s)
-        if s.on_pit_road is False:self.stint_rows.append(s)
-        # Only keep enough in RAM to summarize a long endurance stint.
-        self.lap_rows=self.lap_rows[-1800:];self.stint_rows=self.stint_rows[-14400:]
+        row = _SummarySample.capture(s, self.stint_rows[-1] if self.stint_rows else None)
+        self.lap_rows.append(row)
+        if s.on_pit_road is False:self.stint_rows.append(row)
         self.db.commit()
 
 
@@ -203,6 +278,8 @@ class TireHistoryWriter:
             self.thread=threading.Thread(target=self._run,name='tire-history',daemon=True);self.thread.start()
         if diagnostics is not None:
             diagnostics={**diagnostics,'writer_dropped_total':self.dropped}
+        if not run_id and snapshot is not None and not recent(snapshot):
+            run_id=None
         try:self.queue.put_nowait((snapshot,run_id,diagnostics,time.time()))
         except Full:self.error=True;self.dropped+=1
 
@@ -233,7 +310,9 @@ class TireHistoryWriter:
                 try:store.append(snapshot,run_id=run_id,diagnostics=diagnostics,created=created)
                 except (ValueError,sqlite3.Error):self.error=True
         finally:
-            if store is not None:store.close()
+            if store is not None:
+                try:store.close()
+                except (ValueError,sqlite3.Error):self.error=True
 
     def close(self):
         self.deadline=time.monotonic()+2

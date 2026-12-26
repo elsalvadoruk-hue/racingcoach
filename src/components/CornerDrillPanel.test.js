@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import CornerDrillPanel, { DrillGuide } from './CornerDrillPanel';
 import { playBeep } from '../drillBeeps';
 
@@ -10,7 +10,131 @@ const plan = { task_id: 't1', label: '5번 코너', track_length_m: 4000, start_
 const running = (extra = {}) => ({ active: true, done: false, saved: true, plan, attempts: [], baseline_s: 10.0, recent_ok: 2, recent_count: 3,
   needed: { recent: 5, ok: 4 }, target: { label: '풀스로틀 지점', unit: 'm', sign: -1, goal: 3 }, ...extra });
 
-afterEach(() => { delete global.fetch; });
+afterEach(() => { delete global.fetch; jest.useRealTimers(); });
+
+const reply = data => ({ ok: true, json: async () => data });
+
+test('one pending poll at a time and a late inactive result cannot undo Start', async () => {
+  jest.useFakeTimers();
+  let stale;
+  global.fetch = jest.fn((url, options) => options?.method === 'POST'
+    ? Promise.resolve(reply(running()))
+    : new Promise(resolve => { stale = resolve; }));
+  const panel = render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  await act(async () => {});
+  await act(async () => { jest.advanceTimersByTime(2000); });
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+  const options = global.fetch.mock.calls[0][1];
+  await act(async () => { fireEvent.click(screen.getByText(/구간 연습 시작 ·/)); });
+  expect(screen.getByTestId('drill-progress')).toBeInTheDocument();
+  expect(options.signal.aborted).toBe(true);
+  await act(async () => { stale(reply({ active: false })); });
+  expect(screen.getByTestId('drill-progress')).toBeInTheDocument();
+  panel.unmount();
+});
+
+test('a late running snapshot cannot resurrect a stopped drill', async () => {
+  jest.useFakeTimers();
+  let old;
+  global.fetch = jest.fn().mockResolvedValueOnce(reply(running()))
+    .mockImplementationOnce(() => new Promise(resolve => { old = resolve; }))
+    .mockResolvedValueOnce(reply({ active: false }));
+  render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  await act(async () => {});
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  await act(async () => { fireEvent.click(screen.getByText('구간 연습 끝내기')); });
+  expect(screen.queryByTestId('drill-progress')).toBeNull();
+  await act(async () => { old(reply(running())); });
+  expect(screen.queryByTestId('drill-progress')).toBeNull();
+});
+
+test('a stalled read expires, the next poll succeeds, and cleanup aborts any pending read', async () => {
+  jest.useFakeTimers();
+  global.fetch = jest.fn().mockImplementationOnce(() => new Promise(() => {}))
+    .mockResolvedValueOnce(reply(running())).mockImplementation(() => new Promise(() => {}));
+  const panel = render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  await act(async () => {});
+  await act(async () => { jest.advanceTimersByTime(4000); });
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  expect(screen.getByTestId('drill-progress')).toBeInTheDocument();
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  panel.unmount();
+  const count = global.fetch.mock.calls.length;
+  expect(global.fetch.mock.calls[count - 1][1].signal.aborted).toBe(true);
+  await act(async () => { jest.advanceTimersByTime(8000); });
+  expect(global.fetch).toHaveBeenCalledTimes(count);
+});
+
+test.each(['POST', 'DELETE'])('stalled %s releases controls, resumes polling and ignores a late reply', async method => {
+  jest.useFakeTimers();
+  let finish;
+  const wasRunning = method === 'DELETE';
+  let reads = 0;
+  global.fetch = jest.fn((url, options) => {
+    if (options?.method) return new Promise(resolve => { finish = resolve; });
+    reads += 1;
+    return Promise.resolve(reply(wasRunning === (reads === 1) ? running() : { active: false }));
+  });
+  const view = render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  await act(async () => {});
+  const button = screen.getByText(wasRunning ? '구간 연습 끝내기' : /구간 연습 시작 ·/);
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  await act(async () => { jest.advanceTimersByTime(8000); });
+  const writes = global.fetch.mock.calls.filter(([, options]) => options?.method);
+  expect(writes).toHaveLength(1);
+  expect(writes[0][1].method).toBe(method);
+  expect(writes[0][1].signal.aborted).toBe(true);
+  expect(button).toBeEnabled();
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  expect(reads).toBeGreaterThan(1);
+  const next = screen.getByText(wasRunning ? /구간 연습 시작 ·/ : '구간 연습 끝내기');
+  await act(async () => { finish(reply(wasRunning ? running() : { active: false })); });
+  expect(next).toBeEnabled();
+  expect(screen.queryByText(/연습 상태를 다시 확인/)).toBeNull();
+  view.unmount();
+});
+
+test('a stalled skip response cannot undo a fresh warm-up result or retry the command', async () => {
+  jest.useFakeTimers();
+  let finish;
+  let phase = 'WARMUP';
+  global.fetch = jest.fn((url, options) => {
+    if (options?.method === 'POST') return Promise.resolve({
+      ok: true, json: () => new Promise(resolve => { finish = resolve; }),
+    });
+    return Promise.resolve(reply(running({ phase, warm_laps: 1, warmup_laps: 2, saved: false })));
+  });
+  const view = render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  await act(async () => {});
+  const skip = screen.getByRole('button', { name: /워밍업 건너뛰기/ });
+  await act(async () => { fireEvent.click(skip); });
+  expect(skip).toBeDisabled();
+  await act(async () => { jest.advanceTimersByTime(8000); });
+  expect(skip).toBeEnabled();
+  expect(screen.getByText(/연습 상태를 다시 확인/)).toBeInTheDocument();
+  phase = 'READY';
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  await act(async () => { finish(running({ phase: 'WARMUP' })); });
+  expect(screen.queryByRole('button', { name: /워밍업 건너뛰기/ })).toBeNull();
+  expect(screen.queryByText(/연습 상태를 다시 확인/)).toBeNull();
+  expect(global.fetch.mock.calls.filter(([, options]) => options?.method)).toHaveLength(1);
+  view.unmount();
+});
+
+test('a command error from an old task is never displayed on its replacement', async () => {
+  let finish;
+  global.fetch = jest.fn((url, options) => options?.method === 'POST'
+    ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(reply({ active: false })));
+  const panel = render(<CornerDrillPanel apiBase="" filename="a.ibt" task={task} />);
+  fireEvent.click(screen.getByText(/구간 연습 시작 ·/));
+  panel.rerender(<CornerDrillPanel apiBase="" filename="b.ibt" task={{ ...task, id: 't2' }} />);
+  expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  await act(async () => { finish({ ok: false, json: async () => ({ detail: '이전 주행입니다.' }) }); });
+  expect(screen.queryByText('이전 주행입니다.')).toBeNull();
+  expect(screen.getByText(/구간 연습 시작 ·/)).toBeEnabled();
+});
 
 test('starts the drill for the task corner and shows the plan', async () => {
   let state = { active: false };                                  // the server remembers the drill once started

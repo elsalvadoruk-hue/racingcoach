@@ -106,6 +106,13 @@ class Spotter:
         self.passing = None     # side state of a car we are passing, never called
         self.events.clear()
 
+    def revoke_clear(self, raw, now):
+        # Withdraw only: corrections do not extend the freshness lease or issue a call.
+        if self.raw != raw:
+            self.raw = self.candidate = raw
+            self.candidate_since = now
+            self.events.clear()
+
     def ingest(self, sample, run_id, now):
         raw = sample.get('car_left_right')
         session = sample.get('session_time')
@@ -215,7 +222,12 @@ class Spotter:
                   and e['state'] == self.raw == self.confirmed and e['run_id'] == self.run_id
                   and 0 <= now - e['at'] < self.EVENT_SECONDS]
         current = STATE_KEYS.get(self.confirmed) if active and self.raw == self.confirmed and self.alerts.get('overlap') is not False else None
+        # When we pass a slower car we skip the side call, but still owe a clear.
+        # Keep physical occupancy independent of that pending announcement.
+        clear_pending = (active and self.raw == 1 and (self.passing is not None or self.confirmed in STATE_KEYS)
+                         and allowed('spotter.clear', self.alerts))
         return {'active': active, 'state': self.confirmed if active else None,
+                'clear_pending': clear_pending,
                 'profile': self.profile, 'profile_reason': self.profile_reason, 'policy_version': POLICY_VERSION,
                 'sent_at': now,
                 'raw_state': self.raw if active else None, 'run_id': self.run_id if active else None,

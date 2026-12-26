@@ -216,6 +216,39 @@ def fixed_catalog():
     return list(dict.fromkeys((role, text) for _, role, text in fixed_catalog_entries()))
 
 
+# Offline whole sentences for measured values outside the installed numeric ranges.
+SHORT_TIME = '1분 미만 남았습니다.'
+ONE_LAP_MORE = '한 랩 늘었습니다.'
+CORNER_OVER_ONE = '지난 랩에 한 코너에서 1초 넘게 잃었습니다.'
+_RANGE_CLIPS = {
+    SHORT_TIME: 'less_minute',
+    CORNER_OVER_ONE: 'corner_over_one',
+    ONE_LAP_MORE: 'one_lap_more',
+    '현재 연료는 5리터 미만입니다.': 'fuel_under_five',
+    '추가 급유량은 0리터입니다.': 'fill_zero',
+    '추가 급유량이 120리터를 넘습니다.': 'fill_over_120',
+    '피트 통과 손실은 10초 미만입니다.': 'pit_under_ten',
+    '피트 통과 손실은 90초를 넘습니다.': 'pit_over_ninety',
+    '3초 넘게 빠릅니다.': 'over_three_faster',
+    '3초 넘게 느립니다.': 'over_three_slower',
+    '여러 타이어의 압력이 낮습니다.': 'tires_low',
+    '여러 타이어의 압력이 높습니다.': 'tires_high',
+}
+
+
+def _range_path(role, text, packs=None):
+    """The bundled recording; the spotter's is kept once for each voice the spotter can be given."""
+    name = _RANGE_CLIPS[text]
+    if role == 'spotter' and text == SHORT_TIME:
+        from builtin_radio import PACKS, VOICES
+        from race_engineer import role_voice
+        selected = getattr(packs, 'selections', {}).get(role)
+        voice = PACKS[selected][1] if selected in PACKS else role_voice(role).rsplit('-', 1)[-1]
+        if voice in VOICES[role][1:]:
+            name += '_' + voice.lower()
+    return Path(__file__).with_name('radio_fallbacks') / (name + '.ogg')
+
+
 class RadioAudioCache:
     def __init__(self, speech, directory):
         self.speech = speech
@@ -245,6 +278,8 @@ class RadioAudioCache:
             except FileNotFoundError:
                 return False
         if self.custom_packs is not None and self.custom_packs.has(role,text):return True
+        if text in _RANGE_CLIPS and _range_path(role, text, self.custom_packs).is_file():
+            return True
         from public_audio_recovery import replacement
         if replacement(role, text) != text:
             return False
@@ -301,6 +336,11 @@ class RadioAudioCache:
         if number_splice.spliceable(text):
             if getattr(self,'_prepared_pieces',None) is None:self._prepared_pieces=number_splice.Pieces(_PreparedSpeech(),self.directory/'pieces')
             return self._prepared_pieces.sentence(role,text)
+        if text in _RANGE_CLIPS and not self.path(role,text).is_file():
+            payload = _range_path(role, text, self.custom_packs).read_bytes()
+            if not payload.startswith(b'OggS') or len(payload) < 100:
+                raise ValueError('Missing prepared range recording')
+            return 'data:audio/ogg;codecs=opus;base64,' + base64.b64encode(payload).decode('ascii')
         data=self.path(role,text).read_bytes()
         if len(data)<100:raise ValueError('Prepared audio is missing or incomplete.')
         return base64.b64encode(data).decode('ascii')
@@ -331,7 +371,7 @@ class RadioAudioCache:
         """One whole call as a single clip, synthesized once per voice and wording."""
         from slip_audio import is_fixed
         from local_question_audio import UNAVAILABLE
-        if is_fixed(role, text) or (role, text) == UNAVAILABLE:
+        if is_fixed(role, text) or (role, text) == UNAVAILABLE or text in _RANGE_CLIPS:
             return self.read_prepared(role, text)
         from pit_command_audio import prepared_file as pit_file
         if pit_file(self.directory, role, text) is not None:

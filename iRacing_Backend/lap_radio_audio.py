@@ -48,6 +48,21 @@ def stamp(path):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
 
 
+def decode_piece(data, suffix):
+    """Use identical format and completeness checks for offline checks and live rendering."""
+    import soundfile as sf
+    with sf.SoundFile(io.BytesIO(data)) as audio:
+        if (audio.channels != 1 or audio.samplerate != number_splice.RATE
+                or audio.subtype not in ('PCM_16', 'OPUS') or not 0 < audio.frames <= 120 * number_splice.RATE):
+            raise ValueError('Invalid prepared numeric piece')
+        count = audio.frames
+        sample = (number_splice.read_wav(data)[0] if suffix == '.wav'
+                  else audio.read(dtype='float32'))
+    if len(sample) != count or not np.isfinite(sample).all():
+        raise ValueError('Incomplete prepared numeric piece')
+    return sample
+
+
 class LapRadioAudio:
     """One preparation owns a selection generation, plans, files and rendition text.
 
@@ -153,23 +168,39 @@ class LapRadioAudio:
                             return ('alternate', other, None)
                 return None
             spoken = compact_text(number, self.key) if self.selected else text
-            plan = number_splice.plan(spoken)
-            files = []
-            for piece in plan[0]:
-                path = self.cache.pieces().stored(self.cache.pieces().path(self.role, piece.key, voice=self.voice))
-                if path is None:
-                    return None
-                before = stamp(path)
-                if before[0] > 16 * 1024 * 1024:
-                    raise ValueError('Prepared numeric piece is too large')
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                if stamp(path) != before:
-                    raise ValueError('Prepared numeric piece changed during readiness')
-                files.append((path, before, digest))
-            return ('numeric', spoken, (plan, files))
+            exact = self._numeric_plan(spoken, number_splice.plan(spoken))
+            if exact or number[0] not in number_splice.LONG_LAP_MINUTES:
+                return exact
+            # Preserve old compact takes before trying the shared minute and short seconds.
+            compact = compact_text(number, self.key)
+            if spoken != compact:
+                prepared = self._numeric_plan(compact, number_splice.plan(compact))
+                if prepared:
+                    return prepared
+            if number[1] < 10 or self.key.startswith('personal_best'):
+                return self._numeric_plan(compact, number_splice.long_lap_plan(compact))
+            return None
         if not self.selected and self.cache.cached(self.role, text):
             return ('prepared', text, None)
         return None
+
+    def _numeric_plan(self, spoken, plan):
+        if not plan:
+            return None
+        files = []
+        store = self.cache.pieces()
+        for piece in plan[0]:
+            path = store.stored(store.path(self.role, piece.key, voice=self.voice))
+            if path is None:
+                return None
+            before = stamp(path)
+            if before[0] > 16 * 1024 * 1024:
+                raise ValueError('Prepared numeric piece is too large')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if stamp(path) != before:
+                raise ValueError('Prepared numeric piece changed during readiness')
+            files.append((path, before, digest))
+        return ('numeric', spoken, (plan, files))
 
     def ready(self):
         try:
@@ -184,7 +215,7 @@ class LapRadioAudio:
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
-    def _numeric(self, detail):
+    def _numeric(self, detail, long_lap):
         (pieces, gaps), files = detail
         samples = []
         for path, expected_stamp, expected_digest in files:
@@ -194,15 +225,8 @@ class LapRadioAudio:
             data = path.read_bytes()
             if hashlib.sha256(data).hexdigest() != expected_digest:
                 raise ValueError('Prepared numeric piece changed after readiness')
-            import soundfile as sf
-            with sf.SoundFile(io.BytesIO(data)) as audio:
-                if (audio.channels != 1 or audio.samplerate != number_splice.RATE
-                        or audio.subtype not in ('PCM_16', 'OPUS') or not 0 < audio.frames <= 120 * number_splice.RATE):
-                    raise ValueError('Invalid prepared numeric piece')
-                count = audio.frames
-                sample = (number_splice.read_wav(data)[0] if path.suffix == '.wav'
-                          else audio.read(dtype='float32'))
-            if len(sample) != count or not np.isfinite(sample).all() or stamp(path) != expected_stamp:
+            sample = decode_piece(data, path.suffix)
+            if (long_lap and not sample.any()) or stamp(path) != expected_stamp:
                 raise ValueError('Incomplete prepared numeric piece')
             self.files[path] = expected_stamp, expected_digest
             self.require_current()
@@ -215,21 +239,26 @@ class LapRadioAudio:
         if not self.ready() or self.plans[index] is None:
             raise FileNotFoundError('Prepared lap audio is missing')
         kind, text, detail = self.plans[index]
+        number = lap_number(text, self.key)
+        long_lap = number is not None and number[0] in number_splice.LONG_LAP_MINUTES
         if kind in ('selected', 'alternate'):
             result = self.packs.rendition(self.role, text)
             path = result.pop('path'); digest = result.pop('sha256')
             self.files[path] = stamp(path), digest
         else:
-            audio = self._numeric(detail) if kind == 'numeric' else self.cache.read_prepared(self.role, text)
+            audio = self._numeric(detail, long_lap) if kind == 'numeric' else self.cache.read_prepared(self.role, text)
             result = {'audio_base64': audio, 'spoken_text': text,
                       'source': 'prepared_numeric' if kind == 'numeric' else 'prepared_sentence'}
         self.require_current()
         # Exact-selected or reviewed bindings may deliberately contain different
         # words. Only the approved same-value template qualifies for P5 numeric use.
-        number = lap_number(text, self.key)
         result['numeric'] = number is not None and lap_number(result['spoken_text'], self.key) == number
         if kind == 'alternate' and not result['numeric']:
             raise ValueError('Selected recording does not match the official lap')
+        if long_lap and not result['numeric']:
+            for minute, second, tenth in re.findall(number_splice.LAP_NUMBER, result['spoken_text']):
+                if (int(minute or 0), int(second), int(tenth)) != number:
+                    raise ValueError('Selected recording contradicts the official lap')
         return result
 
     def validate_files(self):

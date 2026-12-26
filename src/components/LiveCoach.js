@@ -40,6 +40,7 @@ import { useGame, useGameSettings } from '../lib/gameContext';
 import { readGameItem, writeGameItem } from '../lib/gameStorage';
 import { createRadioAttempt } from '../lib/radioDiagnostics';
 import FuelStrategy from './FuelStrategy';
+import { currentFuelView, fuelFrameCurrent, fuelNumberCanStart } from '../lib/fuelReport';
 
 const readInput = game => readGameItem('iracing.voice.inputDevice', game) || '';
 const storeInput = (game, value) => writeGameItem('iracing.voice.inputDevice', game, value);
@@ -47,9 +48,10 @@ const readWall = game => readPitPreferences(PIT_WALL_KEY, game);
 const storeWall = (game, value) => writeGameItem(PIT_WALL_KEY, game, JSON.stringify(value));
 
 const FEELINGS = { UNDERSTEER: '앞이 밀림', OVERSTEER: '뒤가 불안', BRAKING: '제동 불안', KERB: '연석 불안', DIFFICULT: '어려움', IMPROVED: '편해짐' };
+const positionText = pct => Number.isFinite(pct) && pct >= 0 && pct <= 1 ? `${Math.round(pct * 100)}%` : '미확인';
 const phaseText = (note) => {
   const snapshot = note.context?.snapshot;
-  return snapshot?.lap_number != null ? `랩 ${snapshot.lap_number} · 위치 ${Math.round((snapshot.distance_pct || 0) * 100)}%` : '위치 미확인 · 주행 후 직접 연결';
+  return snapshot?.lap_number != null ? `랩 ${snapshot.lap_number} · 위치 ${positionText(snapshot.distance_pct)}` : '위치 미확인 · 주행 후 직접 연결';
 };
 const errorMessage = (error) => error.name === 'NotAllowedError' ? '마이크 권한이 필요합니다. 브라우저 주소창의 마이크 권한을 확인하세요.' : error.message;
 const SPOTTER_ROLE = { label: '스포터', style: 'border-success/30 bg-success/10 text-success' };
@@ -120,25 +122,168 @@ export function CornerCoach({ coach, connected, controls }) {
     </CardContent></section></Card>;
 }
 
+const STATUS_MAX_AGE = 2000;
+// Drop the transport before the second active poll. Sample freshness is independent.
+const STATUS_REQUEST_TIMEOUT = 2300;
+const DELAYED_STATUS = '실시간 상태 확인이 늦어져 다시 연결하고 있습니다.';
+
+function useLiveStatus(apiBase, interval, setLiveGame, setStatus) {
+  const [error, setError] = useState('');
+  const last = useRef(null);
+  useEffect(() => {
+    if (!interval || last.current?.source !== apiBase) {
+      last.current = null;
+      setStatus(null);
+      setError('');
+    }
+    if (!interval) return undefined;
+    let pending, timeout, expiry;
+    const unavailable = () => {
+      clearTimeout(expiry);
+      last.current = null;
+      setStatus({ connected: false, state: 'STALE', snapshot: null, message: DELAYED_STATUS });
+      setError(DELAYED_STATUS);
+    };
+    // Changing panel visibility must not grant extra time to an old sample.
+    const arm = () => {
+      clearTimeout(expiry);
+      if (!Number.isFinite(last.current?.until) || interval >= STATUS_MAX_AGE) return;
+      const left = last.current.until - performance.now();
+      if (left <= 0) unavailable();
+      else expiry = setTimeout(unavailable, left);
+    };
+    arm();
+    const load = async () => {
+      if (pending) return;
+      const controller = new AbortController();
+      pending = controller;
+      const start = performance.now();
+      const expire = () => {
+        if (pending !== controller) return;
+        pending = null;
+        controller.abort();
+        unavailable();
+      };
+      timeout = setTimeout(expire, STATUS_REQUEST_TIMEOUT);
+      try {
+        const response = await fetch(`${apiBase}/api/live-coach/status`, {
+          cache: 'no-store', headers: { Accept: 'application/json; profile=live-panel' }, signal: controller.signal,
+        });
+        if (pending !== controller) return;
+        if (!response.ok) { unavailable(); return; }
+        const data = await response.json();
+        if (pending !== controller) return;
+        // Server wall clocks are compared with each other. Bound local delivery
+        // separately so a late poll cannot renew a previous car or session.
+        const elapsed = performance.now() - start;
+        const timed = data.connected && Number.isFinite(data.captured_at) && Number.isFinite(data.snapshot?.wall_time);
+        const age = timed ? (data.captured_at - data.snapshot.wall_time) * 1000 : 0;
+        const remaining = STATUS_MAX_AGE - age - elapsed;
+        if (age < 0 || elapsed < 0 || elapsed >= STATUS_REQUEST_TIMEOUT || (timed && remaining <= 0)) {
+          unavailable();
+          return;
+        }
+        // The quiet desktop monitor checks drive completion every 2.5 seconds.
+        last.current = { source: apiBase, until: timed ? start + STATUS_MAX_AGE - age : null };
+        setStatus(data);
+        setError('');
+        arm();
+        setLiveGame?.(['iracing', 'lmu'].includes(data.game) ? data.game : null);
+      } catch {
+        if (pending === controller) unavailable();
+      } finally {
+        if (pending === controller) {
+          pending = null;
+          clearTimeout(timeout);
+        }
+      }
+    };
+    load();
+    const timer = setInterval(load, interval);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(timeout);
+      clearTimeout(expiry);
+      const current = pending;
+      pending = null;
+      current?.abort();
+    };
+  }, [apiBase, interval, setLiveGame, setStatus]);
+  return error;
+}
+
+// This is the optional hotkey readiness and report heartbeat stream. Safety
+// audio and the reliable button queue have their own owners.
+function useCoachEvents(apiBase, enabled, reportPoll, setReady) {
+  useEffect(() => {
+    setReady(false);
+    if (!enabled || typeof WebSocket !== 'function') return undefined;
+    let retry, dispose, stopped = false;
+    const open = () => {
+      if (stopped) return;
+      let socket, watchdog, closed = false;
+      const drop = () => {
+        if (closed) return;
+        closed = true;
+        clearTimeout(watchdog);
+        try { socket?.close(); } catch { /* Already detached. */ }
+        if (!stopped) {
+          setReady(false);
+          retry = setTimeout(open, 2000);
+        }
+      };
+      dispose = drop;
+      // Server heartbeat is once a second. Also covers a stalled handshake.
+      const watch = () => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(drop, 4000);
+      };
+      try {
+        const url = new URL(`${apiBase}/api/live-coach/events`, window.location.href);
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        socket = new WebSocket(url);
+        watch();
+        socket.onmessage = ({ data }) => {
+          if (closed || stopped) return;
+          let event;
+          try { event = JSON.parse(data); } catch { drop(); return; }
+          if (event?.type === 'ready') { watch(); setReady(true); }
+          if (event?.type === 'heartbeat') { watch(); reportPoll.current?.(); }
+        };
+        socket.onclose = drop;
+        socket.onerror = drop;
+      } catch { drop(); }
+    };
+    open();
+    return () => { stopped = true; clearTimeout(retry); dispose?.(); };
+  }, [apiBase, enabled, reportPoll, setReady]);
+}
+
 export default function LiveCoach({ apiBase, visible, onSaved, children, monitor = false }) {
   const { selectedGame, activeGame, setLiveGame } = useGame();
-  const [status, setStatus] = useState(null);
   const [notes, setNotes, refreshNotes] = useCoachNotes(apiBase);
   const [armed, setArmed] = useState(false);
   const [openedMicrophone, setOpenedMicrophone] = useState(null);
   const [inputDevice, setInputDevice, appliedInput] = useGameSettings(readInput, storeInput);
   const [phase, setPhase] = useState('idle');
   const [mode, setMode] = useState('measured');
-  const [speak, setSpeak] = useState(true);
+  const [speak, setSpeak] = useState(true), [wallSpeak, setWallSpeak] = useState(true);
+  // Turning one switch off ends only the speech that switch owns.
+  // The count also separates speech made before the switch from speech made after it is on again.
+  const speechOff = useRef({ answer: 0, wall: 0 });
+  const [wallOff, setWallOff] = useState(0);
+  const reportSpeech = useRef(new Map());
   const [text, setText] = useState('');
-  const [error, setError] = useState('');
+  const [actionError, setError] = useState('');
   const [socketReady, setSocketReady] = useState(false);
   const [lastAudio, setLastAudio] = useState(null);
-  const lastMime = useRef('audio/mpeg');
-  const lastChannel = useRef('pitwall');
+  const replayOwner = useRef(null);
   const [wallEnabled, setWallEnabled] = useState(false);
   const [wallPreferences, setWallPreferences, appliedWall] = useGameSettings(readWall, storeWall);
-  const [wallView, setWallView] = useState(null);
+  const [lastWall, setWallView] = useState(null);
+  const [sample, setSample] = useState(null);
+  const status = sample?.source === apiBase ? sample?.data : null;
+  const setStatus = useCallback(data => setSample(data && { source: apiBase, data }), [apiBase]);
   const audioOutput = useAudioOutput();
   const microphoneOutput=useRef(audioOutput);microphoneOutput.current=audioOutput;
   const cloudReadyCue=useRef(null);
@@ -168,8 +313,11 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   const recorder = useRef(null), microphoneEpoch = useRef(0), state = useRef({ phase: 'idle', armed: false });
   const textCapture = useRef(null);
   const spotter = useSpotter(apiBase, audioOutput, { busy: phase !== 'idle' || localRadio.busy, specialists: wallEnabled && appliedWall.level !== 'off',
-    racePlanEnabled: wallEnabled && speak && !appliedAudio.muted && appliedAudio.volume > 0,
+    racePlanSpeak: wallSpeak, racePlanOff: wallOff, racePlanEnabled: wallEnabled && wallSpeak && !appliedAudio.muted && appliedAudio.volume > 0,
     level: appliedWall.level, wallAlerts: appliedWall.alerts, recordDelivery, classApproaches });
+  const statusInterval = visible || armed || wallEnabled || spotter.enabled ? 1200 : monitor ? 2500 : 0;
+  const statusError = useLiveStatus(apiBase, statusInterval, setLiveGame, setStatus);
+  const error = actionError || statusError;
   useEffect(() => { if (spotter.enabled) setWallEnabled(true); }, [spotter.enabled]);
   const autoResumeMessage = useVoiceAutoResume({game:activeGame,input:appliedInput,audio:audioOutput,spotter,localRadio,wallEnabled,setWallEnabled});
   useSlipSafety({apiBase,enabled:status?.slip_safety?.available === true,game:activeGame,
@@ -188,7 +336,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   }, []);
   options.current = { mode, speak }; saved.current = onSaved;
   const reportEpoch = useRef(0), wallOptions = useRef(null), playing = useRef(false), reportPoll = useRef(null);
-  wallOptions.current = { ...appliedWall, level: wallEnabled ? appliedWall.level : 'off', speak: speak && !appliedAudio.muted && appliedAudio.volume > 0, basic_spotter: spotter.enabled };
+  wallOptions.current = { ...appliedWall, level: wallEnabled ? appliedWall.level : 'off', speak: wallSpeak && !appliedAudio.muted && appliedAudio.volume > 0, basic_spotter: spotter.enabled };
   playing.current = isPlaying;
   const voicePreviewEpoch = useRef(0);
   const voicePending = spotter.preparing || spotter.settingsBusy || spotter.library?.operation?.state === 'RUNNING';
@@ -222,9 +370,12 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   drivingConnected.current = !!(spotter.enabled && spotter.view?.radio?.connected) || status?.connected !== false;
   // Render-owned identities cannot be renewed by a later matching selection
   // after an observed game/run/host or voice-selection ABA transition.
-  const reportContext = useRef(null), reportSelection = useRef(null);
+  const reportContext = useRef(null), reportSelection = useRef(null), answerSelection = useRef(null);
   const reportRun = driving.current?.run_id;
   const reportConnected = !!(spotter.enabled && spotter.view?.radio?.connected) || status?.connected === true;
+  const wallView = currentFuelView(lastWall, status, activeGame, reportRun, reportConnected, driving.current);
+  const liveFuelView = useRef(null);
+  liveFuelView.current = wallView;
   const reportContextKey = JSON.stringify([apiBase, activeGame, reportRun, reportConnected, audioOutput.standby]);
   if (reportContext.current?.key !== reportContextKey) reportContext.current = { key: reportContextKey,
     game: activeGame, run: reportRun, connected: reportConnected, host: !audioOutput.standby,
@@ -235,11 +386,15 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   const reportVoice = reportVoiceSettings?.voice;
   const { spotter: reportSpotterPack, coach: reportCoachPack, race: reportRacePack, strategy: reportStrategyPack } = voiceSelections(reportVoiceSettings ?? {});
   const reportSelectionKey = JSON.stringify([reportContextKey, reportVoiceReady, voicePending,
-    voiceConfirmationGeneration, reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack, wallOptions.current.speak]);
+    voiceConfirmationGeneration, reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack, wallOptions.current.speak, wallOff]);
   if (reportSelection.current?.key !== reportSelectionKey) reportSelection.current = { key: reportSelectionKey,
     identity: JSON.stringify([activeGame, reportRun, reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack]),
     ready: reportVoiceReady && !voicePending && Number.isFinite(voiceConfirmationGeneration)
       && typeof reportVoice === 'string' && reportVoice.length > 0 };
+  // A fuel answer keeps its own owner, so the pit wall switch cannot end its replay.
+  const answerSelectionKey = JSON.stringify([reportContextKey, reportVoiceReady, voicePending, voiceConfirmationGeneration,
+    reportVoice, reportSpotterPack, reportCoachPack, reportRacePack, reportStrategyPack, appliedAudio.muted || !(appliedAudio.volume > 0)]);
+  if (answerSelection.current?.key !== answerSelectionKey) answerSelection.current = { key: answerSelectionKey };
   const answerContextKey = JSON.stringify([activeGame, driving.current?.run_id ?? null,
     localRadio.engine?.owner ?? null, appliedInput, !!audioOutput.standby]);
   if (answerContext.current?.key !== answerContextKey) {
@@ -262,8 +417,10 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     const baseValid = () => mounted.current && stillEnabled() && !standbyRef.current && drivingConnected.current && driving.current?.run_id === response.note.context?.snapshot?.run_id;
     const isSlip = response.note.context?.local_question?.topic === 'slip_recent';
     let slipGuard = null;
-    const valid = () => baseValid() && (!isSlip || slipGuard?.valid() === true);
-    const whilePlaying = () => baseValid() && (!isSlip || slipGuard?.whilePlaying() === true);
+    const fuelGuard = response.note.context?.local_question?.playback_check?.fuel_guard;
+    const fuelCurrent = () => fuelFrameCurrent(fuelGuard, driving.current, response.note.context?.snapshot?.run_id, liveFuelView.current);
+    const valid = () => baseValid() && fuelCurrent() && (!isSlip || slipGuard?.valid() === true);
+    const whilePlaying = () => baseValid() && fuelCurrent() && (!isSlip || slipGuard?.whilePlaying() === true);
     const parts = response.audio_parts;
     let startedAt=null,terminal=false,promptOffered=false;
     const promptReady=()=>{
@@ -319,8 +476,10 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     }
     return whilePlaying();
   };
-  const request = useCallback(async (path, body) => {
-    const response = await fetch(`${apiBase}/api/live-coach${path}`, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const request = useCallback(async (path, body, signal) => {
+    const options = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    if (signal) options.signal = signal;
+    const response = await fetch(`${apiBase}/api/live-coach${path}`, options);
     const data = await response.json();
     if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '음성 코치 요청을 완료하지 못했습니다.');
     return data;
@@ -337,14 +496,17 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   };
   // Same value as ANSWER_PRIORITY in useAudioOutput (kept here because tests replace that module).
   const ANSWER = 4;
-  const speakAnswer = useCallback((audio, note) => {
+  const speakAnswer = useCallback((audio, note, fuelGuard) => {
     invalidateAnswer();
     const ticket = ++answerTurn.current;
     const context = answerContext.current, run = note.context?.snapshot?.run_id;
     const valid = () => mounted.current && ticket === answerTurn.current && answerContext.current === context
-      && !standbyRef.current && (!run || !context.run || context.run === run);
+      && !standbyRef.current && (!run || !context.run || context.run === run)
+      && (!fuelGuard || (drivingConnected.current && fuelFrameCurrent(fuelGuard, driving.current, run, liveFuelView.current)));
     let resumes = 0, resumeUntil = null, pending = false;
+    const off = speechOff.current.answer;
     const startAnswer = () => play(audio, 'audio/mpeg', { priority: ANSWER, valid,
+      whilePlaying: () => off === speechOff.current.answer && (!fuelGuard || valid()),
       diagnostics: createRadioAttempt(context.game, ticket),
       channel: note.context?.engineer === 'spotter' ? 'spotter' : 'pitwall', onStatus: (status, reason, playback) => {
       recordDelivery({ ...deliveryEvent(note), ...(playback ? { playback } : {}) }, status, reason);
@@ -363,7 +525,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     } });
     return startAnswer();
   }, [play, recordDelivery, deliveryEvent, invalidateAnswer]);
-  const submit = useCallback(async (body, isCurrent = () => true) => {
+  const submit = useCallback(async (body, isCurrent = () => true, off = speechOff.current.answer) => {
     changePhase('sending');
     try {
       const response = await request('/utterances', { ...body, reply: options.current.mode !== 'memo',
@@ -372,11 +534,12 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       setNotes((current) => [response.note, ...current.filter((note) => note.id !== response.note.id)].slice(0, 200));
       // An answer made of prepared sentences arrives as several clips and plays as one call.
       const answerAudio = response.audio_parts?.length > 1 ? response.audio_parts : response.audio_base64;
-      setError(response.warning || ''); lastMime.current = 'audio/mpeg';
-      lastChannel.current = response.note.context?.engineer === 'spotter' ? 'spotter' : 'pitwall';
-      setLastAudio(answerAudio || null);
+      setError(response.warning || '');
+      setLastAudio(answerAudio ? { audio: answerAudio, mime: 'audio/mpeg',
+        channel: response.note.context?.engineer === 'spotter' ? 'spotter' : 'pitwall',
+        owns: 'answer', guard: response.fuel_guard, owner: answerSelection.current, run: response.note.context?.snapshot?.run_id } : null);
       saved.current?.(response.note);
-      if (answerAudio && options.current.speak) await speakAnswer(answerAudio, response.note);
+      if (answerAudio && options.current.speak && off === speechOff.current.answer) await speakAnswer(answerAudio, response.note, response.fuel_guard);
     } catch (failure) { if (mounted.current && isCurrent()) setError(errorMessage(failure)); }
     finally { if(isCurrent()){turn.current = null;changePhase('idle');} }
   }, [request, speakAnswer, setNotes]);
@@ -390,6 +553,8 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   },[]);
   const finish = useCallback(async () => {
     cloudReadyCue.current?.pause();cloudReadyCue.current=null;
+    // The driver sent the question now; everything after this may wait on the device or the server.
+    if (cloudCapture.current) cloudCapture.current.off ??= speechOff.current.answer;
     if (state.current.phase === 'starting') {
       stopRequested.current = true;
       const pending=cloudCapture.current;
@@ -408,7 +573,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     try {
       const encoded = await captureCloudAudio(operation);
       if (!current()) return;
-      await submit({ capture_id: position?.capture_id, audio_base64: encoded },current);
+      await submit({ capture_id: position?.capture_id, audio_base64: encoded },current,operation.off);
     } catch (failure) { if (current()) setError(errorMessage(failure)); }
     finally { if (cloudCapture.current===operation) {cloudCapture.current=null;if(mounted.current)changePhase('idle');} }
   }, [submit,captureCloudAudio]);
@@ -461,23 +626,25 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
   }, [stopSpeaking, invalidateAnswer]);
   useEffect(() => { if (visible || armed) refreshOutputs(); }, [visible, armed, refreshOutputs]);
   useEffect(() => {
-    if (!monitor && !visible && !armed && !wallEnabled && !spotter.enabled) return undefined;
-    let stopped = false, running = false;
-    const load = async () => {
-      if (running) return;
-      running = true;
-      try { const data = await request('/status'); if (!stopped) { setStatus(data); setLiveGame?.(['iracing', 'lmu'].includes(data.game) ? data.game : null); } }
-      catch (failure) { if (!stopped) setError(errorMessage(failure)); }
-      finally { running = false; }
-    };
-    // The desktop also watches drive-end events while the radio is off.
-    load(); const id = setInterval(load, !visible && !armed && !wallEnabled && !spotter.enabled ? (monitor ? 2500 : 15000) : 1200);
     if (visible) refreshNotes().catch(() => {});
-    return () => { stopped = true; clearInterval(id); };
-  }, [monitor, visible, armed, wallEnabled, spotter.enabled, request, refreshNotes, setLiveGame]);
+  }, [visible, refreshNotes]);
   useEffect(() => {
     if (!visible && !wallEnabled) return undefined;
     let stopped = false, running = false, lastPoll = 0, lastContext, lastSelection;
+    let cancelRequest;
+    const reportRequest = async (path, body, limit = 15000) => {
+      const controller = new AbortController();
+      let timer;
+      const deadline = new Promise((_, reject) => {
+        cancelRequest = () => {
+          reject(new Error('자동 보고 응답이 지연되어 다음 보고를 확인합니다.'));
+          controller.abort();
+        };
+        timer = setTimeout(cancelRequest, limit);
+      });
+      try { return await Promise.race([request(path, body, controller.signal), deadline]); }
+      finally { clearTimeout(timer); cancelRequest = null; }
+    };
     const poll = async () => {
       const changedOwner = lastContext !== reportContext.current || lastSelection !== reportSelection.current;
       if (running || (!changedOwner && Date.now() - lastPoll < 1800) || state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
@@ -496,7 +663,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         const recovered = recoveryGeneration.current?.() || 0;
         const deferred = [...reportFailures.current.values()].filter(item => issuedOptions.speak && item.owner === selection.identity
           && (Date.now() < item.next || (item.count >= 3 && (item.count >= 4 || recovered <= item.recovery))));
-        const response = await request('/reports', { ...issuedOptions,
+        const response = await reportRequest('/reports', { ...issuedOptions,
           deferred_report_ids: deferred.map(item => String(item.id)) });
         if (!sameOperation()) return;
         if (!response.report) {
@@ -506,16 +673,26 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         const { note, warning } = response.report;
         const noteId = note.id;
         const audio = response.report.audio_parts?.length > 1 ? response.report.audio_parts : response.report.audio_base64;
-        audible = Boolean(audio && issuedOptions.speak);
+        // The backend offers an unacknowledged report again. One first offered before the switch went off stays text.
+        const spokenKey = `${note.context?.snapshot?.run_id}:${noteId}`, off = speechOff.current.wall;
+        if (!reportSpeech.current.has(spokenKey)) reportSpeech.current.set(spokenKey, off);
+        if (reportSpeech.current.size > 256) reportSpeech.current.delete(reportSpeech.current.keys().next().value);
+        audible = Boolean(audio && issuedOptions.speak && reportSpeech.current.get(spokenKey) === off);
         const playingAudio = audible;
         const event = deliveryEvent(note, playingAudio ? response.report.spoken_text : undefined);
-        const call = `${note.context?.report_key}:${response.report.spoken_text || note.reply}`;
         const reportRun = note.context?.snapshot?.run_id;
         const reportCurrent = () => owns() && reportRun === context.run;
+        const fuelGuard = response.report.fuel_guard;
+        const fuelCurrent = () => fuelFrameCurrent(fuelGuard, driving.current, reportRun, liveFuelView.current);
         if (!reportCurrent()) return;
         setWallView(response.pit_wall);
         if (state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
         const attemptKey = `${context.game}:${reportRun}:${noteId}`;
+        // A prepared report can be rendered with a different spoken string on a
+        // later poll while it remains the same backend note. Resume ownership
+        // must follow that note and run, otherwise each text variant starts a
+        // fresh budget and an interrupted call can loop indefinitely.
+        const resumeKey = attemptKey;
         const previousFailure = reportFailures.current.get(attemptKey);
         if (playingAudio && previousFailure?.owner === selection.identity && (Date.now() < previousFailure.next
           || (previousFailure.count >= 3 && (previousFailure.count >= 4 || recovered <= previousFailure.recovery)))) return;
@@ -538,7 +715,17 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
         const notice = response.report.class_notice;
         if (playingAudio) {
           if (classApproaches.heard(reportRun, notice)) return;
-          lastMime.current = mime; lastChannel.current = 'pitwall'; setLastAudio(audio);
+          let startDeadline;
+          if (fuelGuard) {
+            if (!fuelCurrent()) return;
+            const startedAt = Date.now();
+            const check = await reportRequest(`/reports/${encodeURIComponent(noteId)}/fuel-current`, {}, 1000);
+            if (!check.current || check.run_id !== reportRun || check.note_id !== noteId
+              || Date.now() - startedAt > 1000 || !reportCurrent() || !reportAllowed() || !fuelCurrent()
+              || state.current.phase !== 'idle' || localRadioRef.current.busy || playing.current || isPriorityBlocked?.()) return;
+            startDeadline = startedAt + 1500;
+          }
+          setLastAudio({ audio, mime, channel:'pitwall', owns:'wall', guard:fuelGuard, owner:selection, run:reportRun });
           const urgent = response.report.priority >= 3;
           const workloadValid = () => {
             if (!reportCurrent()) return false;
@@ -555,11 +742,12 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
           const finished = new Promise((resolve) => { finish = resolve; });
           const started = await play(audio, mime, {
             diagnostics: createRadioAttempt(context.game, epoch),
-            confirmAudible: Boolean(notice),
+            confirmAudible: Boolean(notice || fuelGuard), startDeadline,
             priority: urgent ? 3 : 0, routineReport: !urgent,
-            valid: () => reportCurrent() && reportAllowed()
+            valid: () => reportCurrent() && reportAllowed() && fuelCurrent() && fuelNumberCanStart(fuelGuard, driving.current)
               && !classApproaches.heard(reportRun, notice) && (urgent ? reportCurrent() : workloadValid()),
-            whilePlaying: () => reportCurrent() && reportAllowed(),
+            canStartPart: fuelGuard ? () => fuelCurrent() && fuelNumberCanStart(fuelGuard, driving.current) : undefined,
+            whilePlaying: () => reportCurrent() && reportAllowed() && fuelCurrent(),
             workloadValid: urgent ? undefined : workloadValid,
             onStatus: (status, reason, playback) => {
               if (status === 'completed' && reportCurrent()) classApproaches.remember(reportRun, notice);
@@ -577,21 +765,22 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
           clearTimeout(timeout);
           if (!reportCurrent()) return;
           if (outcome.status === 'failed') { failedAttempt(); return; }
-          const previousResume = reportResumes.current.get(call);
+          const previousResume = reportResumes.current.get(resumeKey);
           const resumes = previousResume?.owner === selection.identity ? previousResume.count : 0;
           if (outcome.status === 'interrupted' && RESUMABLE.includes(outcome.reason)) {
             if (resumes < MAX_RESUMES) {
-              reportResumes.current.set(call, { owner: selection.identity, count: resumes + 1 });
+              reportResumes.current.set(resumeKey, { owner: selection.identity, count: resumes + 1 });
               if (reportResumes.current.size > 32) reportResumes.current.delete(reportResumes.current.keys().next().value);
             } else failedAttempt();
             return;
           }
           if (outcome.status !== 'completed') return;
-          reportResumes.current.delete(call);
+          reportResumes.current.delete(resumeKey);
           reportFailures.current.delete(attemptKey);
         } else recordDelivery(event, 'muted', 'text_only');
         if (!reportCurrent()) return;
-        const delivered = await request(`/reports/${noteId}/ack`, { audio_completed: playingAudio });
+        // An ACK may already have committed. Resume polling without resending it here.
+        const delivered = await reportRequest(`/reports/${noteId}/ack`, { audio_completed: playingAudio });
         if (reportCurrent() && delivered.note && String(delivered.note.id) === String(noteId)
           && (!delivered.note.context?.snapshot?.run_id || delivered.note.context.snapshot.run_id === reportRun))
           setNotes((current) => current.map((n) => n.id === noteId ? delivered.note : n));
@@ -607,26 +796,10 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     };
     reportPoll.current = poll;
     poll(); const timer = setInterval(poll, 2000);
-    return () => { stopped = true; reportPoll.current = null; clearInterval(timer); };
+    return () => { stopped = true; cancelRequest?.(); reportPoll.current = null; clearInterval(timer); };
   }, [visible, wallEnabled, activeGame, request, play, isPriorityBlocked, recordDelivery, deliveryEvent, classApproaches, setNotes]);
   useEffect(() => { reportPoll.current?.(); }, [reportContextKey, reportSelectionKey]);
-  useEffect(() => {
-    if (!armed && !wallEnabled) return undefined;
-    let socket, retry, stopped = false;
-    const connect = () => {
-      const url = new URL(`${apiBase}/api/live-coach/events`); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(url);
-      socket.onmessage = ({ data }) => {
-        const event = JSON.parse(data);
-        if (event.type === 'ready') { setSocketReady(true); return; }
-        if (event.type === 'heartbeat') { reportPoll.current?.(); return; }
-      };
-      socket.onclose = () => { setSocketReady(false); if (!stopped) retry = setTimeout(connect, 2000); };
-      socket.onerror = () => socket.close();
-    };
-    connect();
-    return () => { stopped = true; clearTimeout(retry); socket?.close(); };
-  }, [armed, wallEnabled, apiBase]);
+  useCoachEvents(apiBase, armed || wallEnabled, reportPoll, setSocketReady);
 
   const prepare = async () => {
     textCapture.current=null;
@@ -652,20 +825,28 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     invalidateAnswer();
     reportEpoch.current += 1; stopSpeaking();
     setError('');
-    const value = text;
+    const value = text, off = speechOff.current.answer;
     const operation={},ticket=microphoneEpoch.current;textCapture.current=operation;
     const current=()=>mounted.current && textCapture.current===operation && ticket===microphoneEpoch.current;
     changePhase('starting');
     try {
       const capture = await request('/captures', {});
       if(!current())return;
-      setText('');await submit({ capture_id: capture.capture_id, text: value },current);
+      setText('');await submit({ capture_id: capture.capture_id, text: value },current,off);
     }catch (failure) { if(current())setError(errorMessage(failure)); }
     finally { if(textCapture.current===operation){textCapture.current=null;if(mounted.current)changePhase('idle');} }
   };
   const changeWallPreferences = (patch) => {
     if (selectedGame === activeGame) reportEpoch.current += 1;
     setWallPreferences(current => ({ ...current, ...patch }));
+  };
+  const changeSpeak = (value) => {
+    setSpeak(value);
+    if (!value) { speechOff.current.answer += 1; invalidateAnswer(); }
+  };
+  const changeWallSpeak = (value) => {
+    setWallSpeak(value);
+    if (!value) { speechOff.current.wall += 1; setWallOff(speechOff.current.wall); }
   };
   const toggleWall = () => { reportEpoch.current += 1; setWallEnabled((current) => !current); stopSpeaking(); };
   const changeInputDevice = (value) => {
@@ -685,23 +866,38 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
     reportEpoch.current += 1; stopSpeaking(); setError(''); changePhase('sending');
     try {
       const response = await request(`/voices/${role}/test`, {});
-      if (current()) { lastMime.current = 'audio/mpeg'; lastChannel.current = 'pitwall'; setLastAudio(response.audio_base64); await play(response.audio_base64, 'audio/mpeg', { valid: current }); }
+      if (current()) { setLastAudio({ audio:response.audio_base64, mime:'audio/mpeg', channel:'pitwall' }); await play(response.audio_base64, 'audio/mpeg', { valid: current }); }
     } catch (failure) { if (current()) setError(errorMessage(failure)); }
     finally { changePhase('idle'); }
   };
   const snapshot = status?.snapshot || {}, speech = status?.speech || {};
   const active = phase === 'recording' || phase === 'starting';
+  // A manual replay keeps the original run, settings and expiry. A saved
+  // desktop callback must not stop the radio after losing that ownership.
+  replayOwner.current = lastAudio;
+  const replayCurrent = () => mounted.current && lastAudio === replayOwner.current &&
+    (!lastAudio?.guard || (lastAudio.owner === (lastAudio.owns === 'answer' ? answerSelection : reportSelection).current && drivingConnected.current &&
+      fuelFrameCurrent(lastAudio.guard, driving.current, lastAudio.run, liveFuelView.current)));
+  const replayStart = () => replayCurrent() && fuelNumberCanStart(lastAudio?.guard, driving.current);
+  const replay = lastAudio?.audio && replayStart() ? () => {
+    if (!replayStart()) return;
+    stopSpeaking();
+    const off = speechOff.current[lastAudio.owns], on = () => off === speechOff.current[lastAudio.owns];
+    play(lastAudio.audio, lastAudio.mime, { channel:lastAudio.channel, valid:() => on() && replayStart(),
+      whilePlaying:() => on() && (!lastAudio.guard || replayCurrent()),
+      ...(lastAudio.guard ? { canStartPart:replayStart } : {}) });
+  } : null;
   // The desktop surface reuses this host so audio priorities and expiry have one owner.
-  if (typeof children === 'function') return children({ apiBase, status, notes, armed, phase, mode, speak, error, socketReady,
+  if (typeof children === 'function') return children({ apiBase, status, notes, armed, phase, mode, speak, wallSpeak, error, socketReady,
     localRadio, cloudShortcut, autoResumeMessage,
     inputDevice, activeMicrophone: armed ? openedMicrophone : null, changeInputDevice, audioOutput, spotter, wallEnabled, wallPreferences, wallView,
-    prepare, start: () => start(), finish, setMode, setSpeak: (value) => { setSpeak(value); if (!value) stopSpeaking(); },
+    prepare, start: () => start(), finish, setMode, setSpeak: changeSpeak, setWallSpeak: changeWallSpeak,
     toggleWall, changeWallPreferences, testVoice, testOutput, stopSpeaking,
     refreshNotes,
-    replay: lastAudio ? () => { stopSpeaking(); play(lastAudio, lastMime.current, { channel: lastChannel.current }); } : null });
+    replay });
   return <section id="live-coach" hidden={!visible} aria-label="실시간 음성 코치" className="flex flex-col gap-5">
     <SpotterPanel voiceLocked={wallEnabled} apiBase={apiBase} spotter={spotter} muted={muted} volume={volume} audioError={outputMessage} />
-    <PitWall spotter={spotter} enabled={wallEnabled} onToggle={toggleWall} preferences={wallPreferences} onChange={changeWallPreferences} view={wallView} engineers={status?.engineers} onTestVoice={testVoice} busy={phase !== 'idle'} speaking={isPlaying} standby={audioOutput.standby} />
+    <PitWall spotter={spotter} speak={wallSpeak} onSpeakChange={changeWallSpeak} textOnly={!wallOptions.current.speak} enabled={wallEnabled} onToggle={toggleWall} preferences={wallPreferences} onChange={changeWallPreferences} view={wallView} engineers={status?.engineers} onTestVoice={testVoice} busy={phase !== 'idle'} speaking={isPlaying} standby={audioOutput.standby} />
     {visible && <Card asChild><section aria-label="엔지니어 음성 준비" className="coach-panel"><CardContent className="p-0"><RadioAudioPrepare apiBase={apiBase} /></CardContent></section></Card>}
     <CornerCoach coach={status?.corner_coach} controls={status?.controls} connected={!!status?.connected} />
     <DrivingLearning learning={status?.driving_learning} connected={!!status?.connected} />
@@ -714,7 +910,7 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       <div className="grid gap-3 sm:grid-cols-3">
         <LiveMetric label="실시간 차량 연결" value={status?.connected ? '차량 연결됨' : '차량 연결 대기'} note={status?.message || '연결 상태 확인 중'} />
         <LiveMetric label="한국어 음성 인식" value={speech.recognition_state === 'SUCCESS' ? '연결 확인됨' : speech.recognition_state === 'FAILED' ? '연결 확인 필요' : speech.enabled && speech.recognition_installed ? '패키지 준비됨' : '설치 또는 연결 필요'} note="Chirp 3 · 한국어 · 전문 용어 힌트" />
-        <LiveMetric label="주행 위치" value={status?.connected ? `랩 ${snapshot.lap_number ?? '--'} · ${Math.round((snapshot.distance_pct || 0) * 100)}%` : '위치 미확인'} note={status?.connected ? `${status.identity?.car_name || ''} · ${snapshot.speed_mps != null ? Math.round(snapshot.speed_mps * 3.6) : '--'}km/h` : '주행 후 직접 연결할 수 있습니다.'} />
+        <LiveMetric label="주행 위치" value={status?.connected ? `랩 ${snapshot.lap_number ?? '--'} · ${positionText(snapshot.distance_pct)}` : '위치 미확인'} note={status?.connected ? `${status.identity?.car_name || ''} · ${snapshot.speed_mps != null ? Math.round(snapshot.speed_mps * 3.6) : '--'}km/h` : '주행 후 직접 연결할 수 있습니다.'} />
       </div>
       <div className="mt-5 flex flex-wrap items-center gap-3">
         <Button variant="default" type="button" onClick={prepare} disabled={phase === 'sending' || phase === 'arming'} className="coach-primary-action flex items-center gap-2 px-4 py-3">{armed ? <MicOff size={17} /> : <Mic size={17} />}{armed ? '마이크 끄기' : phase === 'arming' ? '마이크 연결 중' : '마이크 준비'}</Button>
@@ -725,9 +921,9 @@ export default function LiveCoach({ apiBase, visible, onSaved, children, monitor
       <p className="mt-2 text-xs leading-relaxed text-primary">기본은 측정값 답변입니다. 원리나 가능한 이유를 더 알고 싶을 때 AI 원인 분석을 선택하세요. AI 분석 모드에서만 생성형 AI 토큰을 사용하며, 측정값으로 답할 수 있는 질문은 계산으로 처리합니다.</p>
       <div className="mt-4 flex flex-wrap items-center gap-4">
         <ToggleGroup type="multiple" variant="outline" value={[mode]} onValueChange={values => setMode(values.find(key => key !== mode) || mode)} disabled={phase !== 'idle'} aria-label="질문 답변 방식" className="flex flex-wrap justify-start gap-2">{[['measured', '측정값 답변'], ['ai', 'AI 원인 분석'], ['memo', '메모만 기록']].map(([key, label]) => <ToggleGroupItem key={key} value={key} className="min-h-11 px-3">{label}</ToggleGroupItem>)}</ToggleGroup>
-        <label className="flex items-center gap-2 text-sm text-foreground"><input type="checkbox" checked={speak} onChange={(event) => { setSpeak(event.target.checked); if (!event.target.checked) stopSpeaking(); }} />음성으로 답변</label>
+        <label className="flex items-center gap-2 text-sm text-foreground"><input type="checkbox" checked={speak} onChange={(event) => changeSpeak(event.target.checked)} />Google 질문 답변을 음성으로 듣기</label>
         <Button variant="outline" type="button" onClick={stopSpeaking} className="flex items-center gap-1  border  px-3 py-2 text-sm "><VolumeX size={15} />답변 중단</Button>
-        {lastAudio && <Button variant="outline" type="button" onClick={() => { stopSpeaking(); play(lastAudio, lastMime.current, { channel: lastChannel.current }); }} className="flex items-center gap-1 text-sm "><Volume2 size={15} />답변 다시 듣기</Button>}
+        {replay && <Button variant="outline" type="button" onClick={replay} className="flex items-center gap-1 text-sm "><Volume2 size={15} />답변 다시 듣기</Button>}
       </div>
       <div className="mt-5 rounded-lg border bg-muted/30 p-5">
         <label htmlFor="voice-output" className="flex items-center gap-2 text-sm font-semibold text-success"><Volume2 size={17} />오디오 출력장치<HelpHint topic="voiceOutput" /></label>

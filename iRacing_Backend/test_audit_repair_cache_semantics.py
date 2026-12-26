@@ -50,7 +50,7 @@ class CacheSemanticContracts(unittest.TestCase):
         self.assertIsNone(index.get(signature))
         with closing(sqlite3.connect(store)) as db:
             self.assertEqual(db.execute('SELECT version,payload FROM files').fetchall(),[(6,'{"eligible":true}')])
-        self.assertEqual(index.VERSION,6)
+        self.assertEqual(index.VERSION,7)
         self.assertEqual(index.LMU_VERSION,7)
         index.put(signature,{'eligible':False})
         self.assertEqual(index.get(signature),{'eligible':False})
@@ -59,7 +59,7 @@ class CacheSemanticContracts(unittest.TestCase):
         from driver_history_metrics import CALCULATION_VERSION, INPUT_VERSION
         from driver_history_refresh import METRICS_VERSION
         from driver_style import CALCULATION_VERSION as STYLE_VERSION
-        self.assertEqual(CALCULATION_VERSION,'observed-metrics-v5')
+        self.assertEqual(CALCULATION_VERSION,'observed-metrics-v6')
         self.assertEqual(METRICS_VERSION,CALCULATION_VERSION)
         self.assertEqual(INPUT_VERSION,STYLE_VERSION)
 

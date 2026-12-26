@@ -40,9 +40,9 @@ def _boundary(a, b, pct):
     return result
 
 
-def _matched(a, b):
+def _matched(a, b, *, fuel_limit=5):
     return (a['gear'] == b['gear'] and abs(a['entry_kph']-b['entry_kph']) <= 3
-            and abs(a['temp']-b['temp']) <= 2 and abs(a['fuel']-b['fuel']) <= 5)
+            and abs(a['temp']-b['temp']) <= 2 and abs(a['fuel']-b['fuel']) <= fuel_limit)
 
 
 def _loss(rows):
@@ -52,9 +52,13 @@ def _loss(rows):
     a, b, c, d = rows[-4:]
     if d['lap']-a['lap'] != 3 or len({r['tc'] for r in (a,b,c,d)}) != 1:
         return False
+    # Loss compares two laps apart. Permit normal burn only with consecutive measured steps.
+    if any(y['lap'] != x['lap']+1 or not -5 <= y['fuel']-x['fuel'] <= 5
+           for x,y in ((a,b),(b,c),(c,d))):
+        return False
     for old, new in ((a,c),(b,d)):
         signal = new['measured_pct'] if new['measured_pct'] is not None else new['proxy_pct']
-        if (not _matched(old,new) or signal is None or signal <= 8
+        if (not _matched(old,new,fuel_limit=10 if old['fuel']>=new['fuel'] else 5) or signal is None or signal <= 8
                 or not (new['lift_pct'] >= 25 or new['correction'])
                 or new['elapsed_s']-old['elapsed_s'] <= max(.1,abs(a['elapsed_s']-b['elapsed_s']))
                 or old['exit_kph']-new['exit_kph'] <= max(2.,abs(a['exit_kph']-b['exit_kph']))):

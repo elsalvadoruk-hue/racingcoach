@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import PracticeCoach from './PracticeCoach';
 
 const coach = {
@@ -12,7 +12,80 @@ const active = {
   corners: [{ label: '5번 코너' }],
 };
 
-afterEach(() => { delete global.fetch; });
+afterEach(() => { delete global.fetch; jest.useRealTimers(); });
+
+test.each([true, false])('a stalled practice command expires without retry or a late summary change (start %s)', async start => {
+  jest.useFakeTimers();
+  let finish;
+  const onPracticeChange = jest.fn();
+  global.fetch = jest.fn((url, options) => options?.method === 'POST'
+    ? new Promise(resolve => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: async () => ({ active: false }) }));
+  const view = render(<PracticeCoach apiBase="" filename="a.ibt" practice={start ? null : { active }}
+    coach={coach} onPracticeChange={onPracticeChange} />);
+  const button = screen.getByText(start ? '이 과제로 연습 시작' : '연습 종료로 기록');
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  await act(async () => { jest.advanceTimersByTime(8000); });
+  const commands = () => global.fetch.mock.calls.filter(([, options]) => options?.method === 'POST');
+  expect(button).toBeEnabled();
+  expect(commands()[0][1].signal.aborted).toBe(true);
+  expect(screen.getByText(/과제 변경 여부를 확인하지 못했습니다/)).toBeInTheDocument();
+  expect(commands()).toHaveLength(1);
+  const late = finish;
+  fireEvent.click(button);
+  await act(async () => { late({ ok: true, json: async () => ({ practice: { active }, history: {} }) }); });
+  expect(button).toBeDisabled();
+  expect(onPracticeChange).not.toHaveBeenCalled();
+  view.unmount();
+  expect(commands()[1][1].signal.aborted).toBe(true);
+});
+
+test('a stalled JSON body keeps the original command deadline and cannot undo a later result', async () => {
+  jest.useFakeTimers();
+  const onPracticeChange = jest.fn();
+  let finish;
+  const first = { ok: true, json: () => new Promise(resolve => { finish = resolve; }) };
+  const practice = { active, check: null, history: { by_cause: [] } };
+  global.fetch = jest.fn().mockResolvedValueOnce(first).mockResolvedValueOnce({ ok: true,
+    json: async () => ({ practice }) }).mockResolvedValue({ ok: true, json: async () => ({ active: false }) });
+  const view = render(<PracticeCoach apiBase="" filename="a.ibt" practice={null}
+    coach={coach} onPracticeChange={onPracticeChange} />);
+  const start = screen.getByText('이 과제로 연습 시작');
+  fireEvent.click(start);
+  await act(async () => {});
+  expect(finish).toBeDefined();
+  await act(async () => { jest.advanceTimersByTime(7999); });
+  expect(start).toBeDisabled();
+  await act(async () => { jest.advanceTimersByTime(1); });
+  expect(start).toBeEnabled();
+  await act(async () => { fireEvent.click(start); });
+  expect(onPracticeChange).toHaveBeenCalledWith(practice);
+  await act(async () => { finish({ practice: { active: null } }); });
+  expect(onPracticeChange).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('연습 종료로 기록')).toBeEnabled();
+  expect(screen.queryByText(/과제 변경 여부를 확인하지 못했습니다/)).toBeNull();
+  view.unmount();
+});
+
+test.each([true, false])('a late start from the previous file cannot replace the new task or its error (ok %s)', async ok => {
+  let complete;
+  const onPracticeChange = jest.fn();
+  const props = { apiBase: '', coach, onPracticeChange };
+  global.fetch = jest.fn((url, options) => options?.method === 'POST'
+    ? new Promise(resolve => { complete = resolve; })
+    : Promise.resolve({ ok: true, json: async () => ({ active: false }) }));
+  const { rerender } = render(<PracticeCoach {...props} filename="a.ibt" practice={null} />);
+  fireEvent.click(screen.getByText('이 과제로 연습 시작'));
+  const current = { active: { ...active, id: 'new', title: '두 번째 과제' } };
+  rerender(<PracticeCoach {...props} filename="b.ibt" practice={current} />);
+  expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  expect(screen.getByText('연습 종료로 기록')).toBeEnabled();
+  await act(async () => { complete({ ok, json: async () => ({ practice: { active }, detail: '이전 오류' }) }); });
+  expect(screen.getByText(/두 번째 과제/)).toBeInTheDocument();
+  expect(screen.queryByText('이전 오류')).not.toBeInTheDocument();
+  expect(onPracticeChange).not.toHaveBeenCalled();
+});
 
 test('suggests a concrete focus first and starts it', async () => {
   global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ practice: { active, check: { status: 'WAITING', summary: '이 주행에서 정한 과제입니다.', corners: [] }, history: { by_cause: [] } } }) });
@@ -60,6 +133,38 @@ test('notifies its desktop parent after successful start and close so the summar
   await waitFor(() => expect(onPracticeChange).toHaveBeenCalledWith(started));
   fireEvent.click(screen.getByText('연습 종료로 기록'));
   await waitFor(() => expect(onPracticeChange).toHaveBeenLastCalledWith({ active: null, check: null, history }));
+});
+
+test.each([
+  [false, 'html'], [true, 'empty'], [true, 'null'], [false, 'detail'], [true, 'array'], [true, 'string'], [true, 'unknown'], [true, 'missing'],
+])('a malformed practice reply stays local and shows a Korean recovery message (%s %s)', async (ok, kind) => {
+  const onPracticeChange = jest.fn();
+  global.fetch = jest.fn(async () => ({ ok, json: async () => {
+    if (kind === 'html' || kind === 'empty') throw new SyntaxError('Unexpected token <private response>');
+    return { detail: { detail: [{ msg: 'private response' }] }, null: null, array: [], string: 'private response',
+      unknown: {}, missing: { practice: {} } }[kind];
+  } }));
+  render(<PracticeCoach apiBase="" filename="a.ibt" practice={null} coach={coach} onPracticeChange={onPracticeChange} />);
+  const button = screen.getByText('이 과제로 연습 시작');
+  fireEvent.click(button);
+  expect(await screen.findByText('처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 현재 상태를 확인해 주세요.')).toBeInTheDocument();
+  expect(screen.queryByText(/private response|object Object/)).not.toBeInTheDocument();
+  expect(button).toBeEnabled();
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+  expect(onPracticeChange).not.toHaveBeenCalled();
+});
+
+test('validation errors tell the driver the command was rejected without disclosing response details', async () => {
+  const onPracticeChange = jest.fn();
+  global.fetch = jest.fn(async () => ({
+    ok: false, status: 422, json: async () => ({ detail: [{ msg: 'private response', input: 'private filename' }] }),
+  }));
+  render(<PracticeCoach apiBase="" filename="a.ibt" practice={null} coach={coach} onPracticeChange={onPracticeChange} />);
+  fireEvent.click(screen.getByText('이 과제로 연습 시작'));
+  expect(await screen.findByText('요청 형식이 맞지 않아 처리하지 못했습니다. 현재 주행 파일과 과제를 다시 확인해 주세요.')).toBeInTheDocument();
+  expect(onPracticeChange).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain('private');
+  expect(global.fetch).toHaveBeenCalledTimes(1);
 });
 
 test('a rejected practice start does not change the parent summary', async () => {

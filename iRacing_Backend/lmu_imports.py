@@ -36,14 +36,18 @@ async def import_recording(request, filename, reader_factory):
                     await run_in_threadpool(handle.write, chunk)
             if not size:
                 raise HTTPException(422, '선택한 파일이 비어 있습니다.')
-            await run_in_threadpool(lambda: reader_factory(pending).summary())
+            summary = await run_in_threadpool(lambda: reader_factory(pending).summary())
+            from lmu_workspace import _eligible
+            count = sum(_eligible(lap) for lap in summary.laps)
             # A unique name preserves existing copies, even for equal source names.
             name = f'{Path(filename).stem[:180]}-{uuid.uuid4().hex[:12]}.duckdb'
             destination = folder / name
             pending.rename(destination)
             from lmu_recordings import file_id
             return {'provider': 'LMU', 'file': {'name': name, 'file_id': file_id(destination),
-                    'file_name': name, 'display_name': name, 'analyzable': True}}
+                    'file_name': name, 'display_name': name, 'analyzable': bool(count),
+                    'detected_laps': len(summary.laps), 'complete_laps': count,
+                    'measurement_laps': count, 'selectable': bool(count)}}
     except LmuTelemetryUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except LmuTelemetryFormatError as exc:

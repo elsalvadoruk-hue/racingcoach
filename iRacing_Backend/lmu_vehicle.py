@@ -124,7 +124,8 @@ def _vehicle_read(reader, lap_number, channel_name="TyresPressure", points=301, 
             table = reader._table(tables, dependency)
             if table is None or not _contiguous_rows(connection, table):
                 return base | {"reason": f"{dependency}의 원본 행 순서가 끊겨 시간·거리 축을 확인할 수 없습니다."}
-        summary = reader._summary(connection, tables)
+        axes = {}
+        summary = reader._summary(connection, tables, axes=axes)
         catalog = _catalog(connection, reader, tables, summary)
         base["catalog"] = catalog
         entry = next(item for item in catalog if item["name"] == name)
@@ -145,11 +146,30 @@ def _vehicle_read(reader, lap_number, channel_name="TyresPressure", points=301, 
         spec = next(spec for spec in summary.channels if spec.name.casefold() == name.casefold())
         base["channel"]["frequency_hz"] = float(spec.frequency_hz)
         gps_table = reader._table(tables, "GPS Time")
-        # _summary already checked this clock's unit and finite first value.
         gps = connection.execute(f"SELECT value FROM {_quote(gps_table)} ORDER BY rowid LIMIT 1").fetchone()
         origin = _number(gps[0]) if gps else math.nan
         if not math.isfinite(origin):
             return base | {"reason": "채널 시간축의 시작 시각을 확인할 수 없습니다."}
+        if lap.distance_m is None or not math.isfinite(lap.distance_m) or lap.distance_m <= 0:
+            return base | {"reason": "요청한 랩의 전체 거리와 GPS 시간 단위를 확인할 수 없습니다."}
+        gps_spec = next(item for item in summary.channels if item.name.casefold() == "gps time")
+        gps_values = axes['gps']
+        if gps_spec.unit != "s":
+            return base | {"reason": "GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다."}
+        try:
+            proof = reader.require_clock_span(gps_values, gps_spec.frequency_hz, (lap,))
+        except LmuTelemetryFormatError as exc:
+            return base | {"reason": str(exc)}
+        dist_spec = next(item for item in summary.channels if item.name.casefold() == "lap dist")
+        dist = axes['distance']
+        dist_times = origin+np.arange(len(dist))/dist_spec.frequency_hz
+        clock_end = gps_values[-1] if proof['status'] == 'VERIFIED' else proof['nominal_storage_end_s']
+        if len(dist_times) and dist_times[-1] > clock_end+1/dist_spec.frequency_hz:
+            return base | {"reason": "거리 채널이 GPS Time 기록 범위를 벗어납니다."}
+        try:
+            dist_times, dist = reader._lap_axis(lap, dist, dist_times)
+        except LmuTelemetryFormatError as exc:
+            return base | {"reason": str(exc)}
         table = reader._table(tables, name)
         row_count = summary.sample_counts[table]
         first_id, last_id = connection.execute(f"SELECT MIN(rowid), MAX(rowid) FROM {_quote(table)}").fetchone()
@@ -180,21 +200,6 @@ def _vehicle_read(reader, lap_number, channel_name="TyresPressure", points=301, 
         with np.errstate(over="ignore", invalid="ignore"):
             scaled = raw*conversions[spec.unit][1]
         if _native_sink is not None:
-            gps_spec = next(item for item in summary.channels if item.name.casefold() == "gps time")
-            gps_values = reader._channel(connection, tables, gps_spec.name)
-            if gps_spec.unit != "s":
-                return base | {"reason": "GPS Time이 채널 주파수와 일치하는 연속 시간 축이 아닙니다."}
-            try:
-                proof = reader.require_clock_span(gps_values, gps_spec.frequency_hz, (lap,))
-            except LmuTelemetryFormatError as exc:
-                return base | {"reason": str(exc)}
-            dist_spec = next(item for item in summary.channels if item.name.casefold() == "lap dist")
-            dist = reader._channel(connection, tables, dist_spec.name)
-            dist_times = origin+np.arange(len(dist))/dist_spec.frequency_hz
-            clock_end = gps_values[-1] if proof['status'] == 'VERIFIED' else proof['nominal_storage_end_s']
-            if len(dist_times) and dist_times[-1] > clock_end+1/dist_spec.frequency_hz:
-                return base | {"reason": "거리 채널이 GPS Time 기록 범위를 벗어납니다."}
-            dist_times, dist = reader._lap_axis(lap, dist, dist_times)
             distance = ChannelTrace(dist_spec.name, "m", dist_spec.frequency_hz, dist_times,
                                     dist, np.ones(len(dist), dtype=bool))
             analysis_channels = {"distance_m": distance}

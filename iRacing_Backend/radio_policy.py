@@ -1,6 +1,9 @@
 """Shared low-workload windows; brief calls tolerate gentle steering."""
 import math
 from collections import deque
+from collections.abc import MutableMapping
+
+LAP_CALL_START_S = 2.  # Reserve the line for the official time, including delayed SDK publication.
 
 
 def quiet_window(sample, brief=False):
@@ -89,6 +92,8 @@ ACTION_REPORTS = frozenset(('last_lap', 'pit_soon', 'pit_two', 'pit_fuel_plan', 
 
 
 def report_speech_budget(report):
+    if report.get('fuel_final_update'):
+        return round(speech_seconds(report['spoken_text']) + .5, 3)
     # Safety reports may preempt a sentence. Do not require a whole-sentence
     # road window, even when the selected report uses a prepared fixed clip.
     if report['priority'] >= 2:
@@ -109,6 +114,46 @@ def information_fits(sample, required, brief=False):
             or type(lead) not in (float, int) or not math.isfinite(lead)
             or (type(hold) in (float, int) and hold < 0)
             or lead >= required)
+
+
+def _complete(lap, bins):
+    return len(lap) == bins and all(
+        cell in lap and len(lap[cell]) == 3
+        and all(type(n) in (int, float) and math.isfinite(n) for n in lap[cell])
+        and lap[cell][0] > 0 for cell in range(bins))
+
+
+class LearnedLap(MutableMapping):
+    """Bound validation to one finished lap. Edits and mutable rows use the full check."""
+    __slots__ = ('_cells', '_checked_bins')
+
+    def __init__(self, cells, bins):
+        self._cells = dict(cells)
+        self._checked_bins = (bins if all(type(row) is tuple for row in self._cells.values())
+                              and _complete(self._cells, bins) else None)
+
+    def __getitem__(self, key):
+        return self._cells[key]
+
+    def get(self, key, default=None):
+        return self._cells.get(key, default)
+
+    def __len__(self):
+        return len(self._cells)
+
+    def __iter__(self):
+        return iter(self._cells)
+
+    def __setitem__(self, key, value):
+        self._checked_bins = None
+        self._cells[key] = value
+
+    def __delitem__(self, key):
+        self._checked_bins = None
+        del self._cells[key]
+
+    def complete(self, bins):
+        return self._checked_bins == bins or _complete(self._cells, bins)
 
 
 class TrackSpeechWindows:
@@ -154,7 +199,7 @@ class TrackSpeechWindows:
             if (self.clean and len(self.cells) >= self.BINS * .94
                     and sample.get('incidents') == p.get('incidents')
                     and 0 < at - p['session_time'] <= .5 and not int(sample.get('session_flags') or 0) & 0xC108):
-                self.laps.append(self.cells)
+                self.laps.append(LearnedLap(self.cells, self.BINS))
                 self._bends.append(self._current_bends)
                 self._bend_mask = bytearray(map(max, zip(*self._bends)))
             self.cells = {}
@@ -221,9 +266,8 @@ class TrackSpeechWindows:
         if (not self.laps or not self._lap_driving(sample, strict=not preparation)
                 or pair != tuple(sample.get(k) for k in ('session_time', 'lap_number', 'distance_pct'))):
             return False
-        return all(len(lap) == self.BINS and all(cell in lap and len(lap[cell]) == 3
-                   and all(type(n) in (int, float) and math.isfinite(n) for n in lap[cell])
-                   and lap[cell][0] > 0 for cell in range(self.BINS)) for lap in self.laps)
+        return all(lap.complete(self.BINS) if isinstance(lap, LearnedLap) else _complete(lap, self.BINS)
+                   for lap in self.laps)
 
     def lap_budget(self, sample):
         """Numeric CLEAR-traffic lap calls only: brief history, STRICT start.

@@ -213,12 +213,12 @@ class PitBoxTests(unittest.TestCase):
 
     def test_checked_motion_distance_countdown_wraps_and_never_replays_passed_box(self):
         for n in range(25): self.tick(n)
-        self.assertEqual(self.calls, [200, 100, 50, 20, 10])
+        self.assertEqual(self.calls, [200, 100, 50, 10])
         self.assertAlmostEqual(self.guide.view()['distance_estimate_m'], 10)
         for n in range(25, 30): self.tick(n)
         self.assertFalse(self.guide.view()['ready'])
         self.assertEqual(self.guide.view()['reason'], '박스 위치 통과')
-        self.assertEqual(self.calls, [200, 100, 50, 20, 10])
+        self.assertEqual(self.calls, [200, 100, 50, 10])
 
     def test_missing_invalid_position_and_tow_never_produce_countdown(self):
         for field, value in [('pit_box_pct', None), ('pit_box_pct', -1), ('track_length_m', None)]:

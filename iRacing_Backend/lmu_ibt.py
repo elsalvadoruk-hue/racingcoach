@@ -381,7 +381,12 @@ class LmuIbtReader:
         lap_support = []
         laps = self._laps(summary, time, channels, length, travelled, verdicts, lap_support, known_edge,
             {'pit': changes['In Pits'], 'lateral': sources['Path Lateral'], 'edge': sources['Track Edge']})
-        lap_numbers = np.zeros(len(time))
+        lap_numbers = step('Lap')
+        if any((lap.timing_provenance or {}).get('method') == 'RACE_INITIAL_RECORDED_TIME_CORROBORATED_V1'
+               for lap in summary.laps):
+            # Preserve the verified race counter offset on the final unfinished lap.
+            lap_numbers[time < summary.laps[0].start_time_s] = np.nan
+            lap_numbers += 1
         lap_start = np.full(len(time), np.nan)
         for lap in laps:
             lap_numbers[lap.start_idx:lap.end_idx + 1] = lap.lap_number
@@ -492,10 +497,17 @@ class LmuIbtReader:
         lat0 = np.nanmedian(latitude)
         x = np.radians(longitude) * 6371000 * math.cos(math.radians(lat0))
         y = np.radians(latitude) * 6371000
-        x, y = _smooth(x, 31), _smooth(y, 31)
         dt = 1 / TICK_RATE
-        heading = np.unwrap(np.arctan2(np.gradient(y, dt), np.gradient(x, dt)))
-        yaw = _smooth(np.gradient(heading, dt), 15)
+        yaw = np.full(len(time), np.nan)
+        valid = np.isfinite(x) & np.isfinite(y)
+        edges = np.flatnonzero(np.diff(np.r_[False, valid, False]))
+        for start, end in edges.reshape(-1, 2):
+            if end-start < 3:
+                continue
+            dx = np.gradient(_smooth(x[start:end], 31), dt)
+            dy = np.gradient(_smooth(y[start:end], 31), dt)
+            heading = np.unwrap(np.arctan2(dy, dx))
+            yaw[start:end] = _smooth(np.gradient(heading, dt), 15)
         moving = speed > 5 if speed is not None else np.zeros(len(time), dtype=bool)
         known = np.isfinite(latitude) & np.isfinite(longitude) & np.isfinite(speed)
         yaw = np.where(known, np.where(moving, yaw, 0.), np.nan)

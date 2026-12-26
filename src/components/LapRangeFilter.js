@@ -1,4 +1,5 @@
 import React from 'react';
+import { lapKeyForRows } from '../analysis/analysisShared';
 import { Button } from './ui/button';
 
 // Pick the laps that count by lap time (RaceStudio 3's lap-time range slider): traffic and mistake laps
@@ -10,9 +11,10 @@ const format = (seconds) => {
 };
 
 export function lapsInRange(laps = [], range) {
+  const key = lapKeyForRows(laps);
   const valid = laps.filter((lap) => (lap.status === 'VALID' || lap.measurement_eligible === true) && Number.isFinite(lap.lap_time_s));
-  if (!range) return new Set(valid.map((lap) => lap.lap_number));
-  return new Set(valid.filter((lap) => lap.lap_time_s >= range[0] - 1e-6 && lap.lap_time_s <= range[1] + 1e-6).map((lap) => lap.lap_number));
+  if (!range) return new Set(valid.map(key));
+  return new Set(valid.filter((lap) => lap.lap_time_s >= range[0] - 1e-6 && lap.lap_time_s <= range[1] + 1e-6).map(key));
 }
 
 export default function LapRangeFilter({ laps = [], value, onChange }) {

@@ -222,23 +222,18 @@ def learned_offset(path, game, track, time_of_day_s):
     """Median of (track - air) on this track within 90 minutes of the time of day, or None."""
     if time_of_day_s is None:
         return None
+    from .recent_observations import TEMPERATURES
+    offsets = []
     try:
         with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)) as db:
-            rows = db.execute('SELECT data FROM tire_observations WHERE game=? AND track=? ORDER BY id DESC LIMIT 20000',
-                              (game, track)).fetchall()
+            for tod, air, surface in db.execute(TEMPERATURES, (game, track)):
+                if tod is None or air is None or surface is None:
+                    continue
+                gap = abs((tod - time_of_day_s + 43200) % 86400 - 43200)
+                if gap <= OFFSET_WINDOW_S and math.isfinite(surface - air):
+                    offsets.append(surface - air)
     except (OSError, sqlite3.Error):
         return None
-    offsets = []
-    for (text,) in rows:
-        try:
-            data = json.loads(text)
-        except ValueError:
-            continue
-        tod, air, surface = data.get('session_time_of_day_s'), data.get('air_temp_c'), data.get('track_temp_c')
-        if all(isinstance(v, (int, float)) for v in (tod, air, surface)):
-            gap = abs((tod - time_of_day_s + 43200) % 86400 - 43200)
-            if gap <= OFFSET_WINDOW_S:
-                offsets.append(surface - air)
     return statistics.median(offsets) if len(offsets) >= OFFSET_MIN_ROWS else None
 
 

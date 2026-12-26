@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { comparisonColors } from '../chartTheme';
+import { lapChoice } from '../analysis/analysisShared';
 
 // Where each lap's time goes (RaceStudio 3's brake / coast / full-throttle / corner lap statistics).
 // The first four split the lap; cornering overlaps them and is shown on its own.
@@ -61,7 +62,7 @@ export default function LapTimeUse({ laps = [], provider = 'iracing' }) {
         {rows.map((lap) => {
           const share = lap.time_use.share_pct;
           return (
-            <div key={lap.lap_number} className="grid grid-cols-[3.5rem_5.5rem_1fr_4.5rem] items-center gap-2 text-sm" data-testid={`time-use-lap-${lap.lap_number}`}>
+            <div key={lapChoice(lap)} className="grid grid-cols-[3.5rem_5.5rem_1fr_4.5rem] items-center gap-2 text-sm" data-testid={`time-use-lap-${lap.lap_number}`}>
               <span className="font-mono text-muted-foreground">랩 {lap.lap_number}</span>
               <span className={`font-mono ${lap === best ? 'font-bold text-warning' : 'text-foreground'}`}>{lap.lap_time || lapTime(lap.lap_time_s)}</span>
               <div className="flex h-4 overflow-hidden rounded-sm bg-muted" title={parts.map((part) => `${part.label} ${pct(share[part.key])}${lmu ? ` · ${lap.pedal_usage.categories.find(c => c.key === part.key)?.duration_s?.toFixed(3)} s` : ''}`).join(' · ')}>

@@ -500,7 +500,7 @@ def analyze_lmu_pass(job):
             lap=job.lap,start_s=entry_frame['occurred_at'],end_s=frames[-1]['occurred_at'],session=job.session,
             scope=digest(job.identity),corner=corner_key(corner,job.window),window=digest([SHARED_VERSION,job.window]),
             geometry=digest(['UNKNOWN_LMU_GEOMETRY']),calibration=digest([VERSION,MEASUREMENT_VERSION,
-                (input_measurements or {}).get('measurement_basis'),'AXIS_UNVERIFIED']),
+                'AXIS_UNVERIFIED']),
             tyre_epoch=digest([job.session,job.lap,'UNKNOWN_TYRE_EPOCH']),setup=setup,
             checks=checks,conditions=conditions,controls=controls,metrics=metrics,
             practical=dict(schema_version=1,run_hash=digest(job.run_id),producer_generation=job.generation,

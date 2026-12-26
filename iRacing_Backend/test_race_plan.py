@@ -33,6 +33,107 @@ def option(name,entry,saving,cost):
 
 
 class StrategyTests(unittest.TestCase):
+    def test_no_release_for_a_positive_deficit_below_the_coasting_threshold(self):
+        from live_telemetry import LiveTelemetry
+        from test_fuel_projection import sample
+        live = LiveTelemetry()
+        live.run_id = live.radio.run_id = 'a'
+        live.radio.latest = sample(600.,5.6,car_left_right=1,workload_in_s=25.)
+        plan = live.race_plan
+        plan.choices['fuel_secured'] = ('finish',600.,'')
+        for mode,need in [('finish',20.001),('reserve',21.001)]:
+            for delta in (-.001,0.,1e-12,.00002,.006,.01,.014,.016,.05):
+                with self.subTest(mode=mode,delta=delta):
+                    v = view(active=True, fuel_save_mode=mode, fuel_goal_required_l=need, fuel_l=need-delta,
+                             fuel_quantity_status='CURRENT',fuel_recommended_l=1)
+                    expected = delta <= 1e-9
+                    self.assertEqual(bool(fuel_plan(v,[],0).get('secured')),expected)
+                    with patch.object(live,'_pit_view',return_value=v):
+                        self.assertEqual(live.radio.plan_valid(('fuel_secured','finish'),600.3),expected)
+
+    def test_queued_pace_release_rechecks_the_new_scoring_line_between_plan_ticks(self):
+        from live_telemetry import LiveTelemetry
+        from test_fuel_projection import scoring, vehicle, sample
+        for fuel, risk in ((36., 'SHORT'), (37.7, 'RESERVE'), (39., None)):
+            with self.subTest(fuel=fuel):
+                live = LiveTelemetry()
+                live.run_id = live.radio.run_id = 'a'
+                live.radio.metadata = dict(session_type='Race', track_length_m=5000.)
+                live.race_options = dict(reserve_laps=.3)
+                live.fuel_history.extend([3.]*5)
+                live.race_plan.was_saving = True
+                wall = live.pit_wall
+
+                def board(t, progress):
+                    race = scoring(t, vehicle(0,progress), time_remaining_s=1733.97-t,
+                                   session_duration_s=1733.97)
+                    wall.ingest(race, 'a', t)
+                    wall.paces[0] = deque([100.]*4)
+                    wall.stints[0] = dict(since=0, stops=0, observed_from_start=True)
+                    return race
+
+                board(599.2,5.592)
+                for tick in range(27):
+                    t = 600. + tick/30
+                    p = 5.6 + .012*(t-600.)
+                    race = board(t,p) if tick==6 else None
+                    s = sample(t,p,fuel_l=fuel-.036*(t-600.), session_time_remaining_s=1733.97-t,
+                               pit_sv_flags=16, car_left_right=1, workload_in_s=25., speed_mps=60.,
+                               fuel_revision=wall.fuel_revision, fuel_approach_revision=wall.fuel_approach_revision)
+                    live.radio.ingest(s,'a',t,race,game='iracing')
+                    live.race_plan.ingest(live,s,race,t)
+                    if tick == 0:
+                        event = next(e['id'] for e in live.radio.pending if e['key']=='fuel_secured')
+                    if tick in (0,6,12,24):
+                        v = live._pit_view(s,3.,5,**live.race_options)
+                        self.assertEqual(v['fuel_recommended_l'], 0)
+                        self.assertEqual(v['fuel_extension_risk'], risk if tick>=6 else None)
+                        expected = tick < 6 or risk is None
+                        self.assertEqual(bool(live.radio.get(event,t)), expected)
+                        self.assertEqual(any(e['id']==event for e in live.radio.view(t)['events']), expected)
+                        self.assertEqual(live.race_plan.view['evaluated_at'], 600.)
+
+    def test_queued_normal_pace_requires_the_same_live_fuel_decision(self):
+        from live_telemetry import LiveTelemetry
+        from test_fuel_projection import sample
+        live = LiveTelemetry()
+        live.run_id = live.radio.run_id = 'a'
+        plan = live.race_plan
+        plan.curves = [(.1, .45, [])]
+        live.radio.latest = sample(600.,5.6, car_left_right=1, workload_in_s=25.)
+        facts = view(active=True, fuel_l=15., fuel_quantity_status='CURRENT', fuel_recommended_l=6)
+        token = ('normal_pace', ())
+        plan.choices['normal_pace'] = (token,600.,'')
+        self.assertEqual(fuel_plan(facts,plan.curves,0)['cue'], 'normal_pace')
+        with patch.object(live,'_pit_view',return_value=facts) as fresh:
+            def check():
+                return live.radio.plan_valid(('normal_pace',token),600.2)
+            self.assertTrue(check())
+            facts.update(fuel_quantity_status='UNAVAILABLE')
+            self.assertFalse(check())
+            facts.update(fuel_quantity_status='CURRENT', fuel_recommended_l=0, finish_may_extend=True,
+                         fuel_extension_risk='SHORT')
+            self.assertFalse(check())
+            fresh.reset_mock()
+            live.radio.latest['car_left_right'] = 2
+            self.assertFalse(check())
+            fresh.assert_not_called()
+
+    def test_zero_order_risk_prevents_a_return_to_normal_pace(self):
+        # The current distance takes 20 L. An additional lap takes 2 L.
+        # Neither a few millilitres short nor using the reserve warrants
+        # the "fuel secured" call after the driver has been saving.
+        current = view(finish_may_extend=True, fuel_recommended_l=0)
+        for mode in ('finish', 'reserve'):
+            for level, risk in ((21.994, 'SHORT'), (22.5, 'RESERVE'), (22.994, 'RESERVE')):
+                with self.subTest(mode=mode, fuel=level):
+                    plan = fuel_plan(dict(current, fuel_l=level, fuel_save_mode=mode,
+                                          fuel_extension_risk=risk), [], 0)
+                    self.assertEqual(plan, {})
+            self.assertTrue(fuel_plan(dict(current, fuel_l=23., fuel_save_mode=mode), [], 0)['secured'])
+            cleared = dict(current, fuel_l=21.994, fuel_save_mode=mode, finish_may_extend=False)
+            self.assertTrue(fuel_plan(cleared, [], 0)['secured'])
+
     def test_busy_finish_clip_cannot_trigger_an_early_pit_call(self):
         from types import SimpleNamespace
         plan, radio = RacePlan(), RaceRadio()
@@ -89,6 +190,55 @@ class StrategyTests(unittest.TestCase):
         self.assertNotEqual(fuel_plan(view(game='lmu',energy_laps=6),routes,0).get('cue'),'save_stop')
         self.assertNotEqual(fuel_plan(view(fuel_save_mode='reserve'),routes,0).get('cue'),'save_stop')
         self.assertNotEqual(fuel_plan(view(finish_may_extend=True),routes,0).get('cue'),'save_stop')
+
+    def test_saving_the_last_stop_must_cover_the_extra_distance(self):
+        routes=[(.15,.06,[option('T1',.4,.15,.06)])]
+        base=view(fuel_l=34.5,fuel_l_per_lap=3.,remaining_laps=11.95,
+                  fuel_goal_distance_laps=12.95,fuel_no_stop_laps=12.95,
+                  fuel_no_stop_longer=True,fuel_save_feasible=False,pit_tyres_ordered=False)
+        self.assertNotEqual(fuel_plan(base,routes,0).get('cue'),'save_stop')
+        self.assertNotEqual(fuel_plan(base,[(.4,.11,routes[0][2])],0).get('cue'),'save_stop')
+        base.update(fuel_l=36.,fuel_save_feasible=True)
+        self.assertFalse(fuel_plan(base,routes,0).get('secured'))
+        self.assertNotEqual(fuel_plan(base,routes,0).get('cue'),'save_stop')
+        # Twelve complete laps allow 3 L saving. No credit for a possible 13th opportunity.
+        routes=[(.25,.06,[option('T1',.4,.25,.06)])]
+        for extend in (False,True):
+            plan=fuel_plan(dict(base,finish_may_extend=extend),routes,0)
+            self.assertEqual((plan['cue'],plan['remaining_laps'],plan['driving_cost_s']),
+                             ('save_stop',12.95,.78))
+        self.assertNotEqual(fuel_plan(dict(base,fuel_l=35.8),routes,0).get('cue'),'save_stop')
+        self.assertTrue(fuel_plan(dict(base,fuel_l=39.),routes,0)['secured'])
+        self.assertNotEqual(fuel_plan(base,routes,1).get('cue'),'save_stop')
+        self.assertNotEqual(fuel_plan(base,routes,None).get('cue'),'save_stop')
+        self.assertNotEqual(fuel_plan(dict(base,pit_tyres_ordered=True),routes,0).get('cue'),'save_stop')
+
+    def test_saving_route_prices_an_actual_stop_and_counts_reserve_once(self):
+        routes=[(.25,.06,[option('T1',.4,.25,.06)])]
+        base=view(fuel_l=36.85,fuel_l_per_lap=3.,remaining_laps=11.95,
+                  fuel_goal_distance_laps=13.25,fuel_no_stop_laps=12.95,
+                  fuel_no_stop_longer=True,fuel_save_feasible=True,pit_tyres_ordered=False,
+                  fuel_save_mode='reserve',fuel_reserve_l=.9,reserve_laps=.3)
+        plan=fuel_plan(base,routes,0)
+        self.assertEqual((plan['cue'],plan['remaining_laps']),('save_stop',12.95))
+        self.assertNotEqual(fuel_plan(dict(base,fuel_l=36.65),routes,0).get('cue'),'save_stop')
+        # Saving a partial fill retains the original stop and its shorter race.
+        plan=fuel_plan(dict(base,fuel_l=26.,fuel_rate_lps=1.,fuel_save_feasible=False),routes,1)
+        self.assertEqual((plan['cue'],plan['remaining_laps'],plan['pit_gain_s']),('save_fill',11.95,2.75))
+
+    def test_actual_tyre_order_and_course_flow_control_the_time_credit(self):
+        routes=[(.11,.06,[option('T1',.4,.11,.06)])]
+        # Saving 1.1 L saves no time while the crew is still changing tyres.
+        base = view(fuel_l=12., tyre_decision='keep', pit_tyres_ordered=True,
+                    fuel_rate_lps=.5, pit_rule='CONCURRENT')
+        self.assertEqual(fuel_plan(base,routes,1)['pit_gain_s'], 0.)
+        self.assertNotEqual(fuel_plan(base,routes,0).get('cue'), 'save_fill')
+        base.update(pit_rule=None)
+        self.assertFalse(fuel_plan(base,routes,1))
+        base.update(pit_tyres_ordered=False, tyre_decision='change', fuel_seconds_per_litre=1.5)
+        self.assertEqual(fuel_plan(base,routes,1)['pit_gain_s'],1.65)
+        base.update(pit_tyres_ordered=None)
+        self.assertFalse(fuel_plan(base,routes,1))
 
     def test_shorter_fill_cannot_save_time_under_longer_concurrent_service(self):
         routes=[(.11,.06,[option('T1',.4,.11,.06)])]

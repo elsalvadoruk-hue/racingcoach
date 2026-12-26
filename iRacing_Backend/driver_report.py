@@ -424,16 +424,34 @@ def _stats(laps):
     return center, median(abs(value - center) for value in values) / center * 100. if len(values) >= 2 else None
 
 
+# Fuel burns each lap. Compare session medians within the A/B fuel and track limits, with a tighter air limit.
+_CONDITION_LIMITS = (3., 3., 2.)
+
+
 def _condition_key(laps):
-    keys = set()
-    for lap in laps:
-        conditions = lap.get('conditions', {})
-        if any(key not in conditions or conditions[key] is None for key in _REQUIRED_CONDITIONS):
+    rows = [lap.get('conditions', {}) for lap in laps]
+    if not rows or any(row.get(key) is None for row in rows for key in _REQUIRED_CONDITIONS):
+        return None
+    exact = {tuple(row[key] for key in _REQUIRED_CONDITIONS[3:]) for row in rows}
+    if len(exact) != 1:
+        return None
+    centers = []
+    for i, limit in enumerate(_CONDITION_LIMITS):
+        values = [row[_REQUIRED_CONDITIONS[i]] for row in rows]
+        if not all(_finite(value) for value in values):
             return None
-        keys.add(json.dumps([conditions[key] for key in _REQUIRED_CONDITIONS], separators=(',', ':')))
-    # Exact observed conditions are deliberately conservative for this first
-    # report. Missing fields or a moving fuel/weather range cannot prove parity.
-    return next(iter(keys)) if len(keys) == 1 else None
+        if i and max(values) - min(values) > limit:
+            return None
+        if not i and any(b > a + limit for a, b in zip(values, values[1:])):
+            return None  # Refuelling splits the comparison window.
+        centers.append(median(values))
+    return next(iter(exact)), tuple(centers)
+
+
+def _matched_conditions(keys):
+    return (bool(keys) and all(key is not None and key[0] == keys[0][0] for key in keys)
+            and all(max(values) - min(values) <= limit for values, limit in
+                    zip(zip(*(key[1] for key in keys)), _CONDITION_LIMITS)))
 
 
 def _scope(drive):
@@ -535,12 +553,12 @@ def _pace(drives, cutoff, now, lap_selections=None):
         if condition is not None and drive['identity_status'] == 'NATIVE'
         and _date(drive['recorded_at']) is not None
         and drive['session_type'] != 'UNKNOWN' and _scope(drive) == _scope(latest)
-        and len(laps) >= 3 and _condition_key(laps) == condition
+        and len(laps) >= 3 and _matched_conditions([condition, _condition_key(laps)])
         and (drive['game'] != 'iracing' or all(lap['replay_status'] == 'CONFIRMED_NON_REPLAY' for lap in laps))]
     comparable.sort(key=lambda item: (item[0]['recorded_at'], item[0]['drive_id']))
     if len(comparable) < 4 or len({drive['recorded_at'][:10] for drive, _ in comparable}) < 2:
         result['trend_reason_codes'] = ['INSUFFICIENT_COMPARABLE_SESSIONS']
-        result['reason'] += f' 같은 차량·코스·세션 종류와 동일한 관측 조건의 독립 세션 {len(comparable)}개를 확인했습니다. 2일 이상에 걸친 4개 세션이 필요합니다.'
+        result['reason'] += f' 같은 차량·코스·세션 종류와 유사한 관측 조건의 독립 세션 {len(comparable)}개를 확인했습니다. 2일 이상에 걸친 4개 세션이 필요합니다.'
         return result
     split = len(comparable) // 2
     before, after = comparable[:split], comparable[split:]
@@ -691,7 +709,7 @@ def _growth(drives, cutoff, now, lap_selections, period_days):
     missing = [key for key in _REQUIRED_CONDITIONS
                if any(lap.get('conditions', {}).get(key) is None for _, laps in combined for lap in laps)]
     condition_keys = [_condition_key(laps) for _, laps in combined]
-    matched = (not missing and all(key is not None and key == condition_keys[0] for key in condition_keys)
+    matched = (not missing and _matched_conditions(condition_keys)
                and all(drive['identity_status'] == 'NATIVE' and drive['session_type'] != 'UNKNOWN'
                        and len(laps) >= 3 and (drive['game'] != 'iracing'
                             or all(lap['replay_status'] == 'CONFIRMED_NON_REPLAY' for lap in laps))
@@ -700,7 +718,7 @@ def _growth(drives, cutoff, now, lap_selections, period_days):
     if missing:
         codes.append('CONDITIONS_MISSING')
         notes.append('미확인 조건: ' + '·'.join(_CONDITION_LABELS[key] for key in missing) + '.')
-    if any(key is None for key in condition_keys) or len(set(condition_keys)) > 1:
+    if not _matched_conditions(condition_keys):
         codes.append('CONDITIONS_NOT_MATCHED')
         notes.append('연료·날씨·타이어·셋업 차이가 포함된 관측 비교입니다.')
     if any(drive['identity_status'] != 'NATIVE' for drive, _ in combined):

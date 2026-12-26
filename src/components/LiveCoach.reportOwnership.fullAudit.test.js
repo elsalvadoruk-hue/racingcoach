@@ -2437,7 +2437,7 @@ test('an ACK issued while current cannot publish its late note into a new select
 
 test.each(['mute', 'speak-off', 'muted-pending-selection', 'audio-unavailable-pending-selection'])('current text-only reports do not require voice readiness: %s', async control => {
   await setup();
-  if (control === 'speak-off') act(() => host.setSpeak(false));
+  if (control === 'speak-off') act(() => host.setWallSpeak(false));
   else if (control !== 'audio-unavailable-pending-selection') await act(async () => host.audioOutput.toggleMute());
   await flush();
   if (control.endsWith('pending-selection')) await beginPendingSelection();
@@ -2478,6 +2478,27 @@ test('current failed start retains existing backoff and a completed retry acknow
   await pump(10000); expect(accepted()).toHaveLength(1); expect(acknowledgements()).toHaveLength(1);
   expect(diagnostics().some(e => e.status === 'failed')).toBe(true);
   results.push(observe('current-failed-start-backoff'));
+});
+
+test('automatic report resume budget follows the note when its spoken text changes', async () => {
+  await setup();
+  const bodies = [0, 1, 2, 3].map(index => {
+    const body = freshBody();
+    body.report.spoken_text = `${body.report.spoken_text} variant-${index}`;
+    return body;
+  });
+  await issue('current', bodies.shift());
+  expect(accepted()).toHaveLength(1);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await act(async () => host.audioOutput.stop('nearby_car'));
+    await flush();
+    queue('current', bodies[attempt]);
+    await pump(2200);
+  }
+  expect(accepted()).toHaveLength(1 + 2);
+  expect(acknowledgements()).toHaveLength(0);
+  expect(diagnostics().filter(event => event.status === 'interrupted')).toHaveLength(3);
+  results.push(observe('automatic-report-resume-budget'));
 });
 
 test('missing current run cannot authorize audio or ACK; a known-run fresh request succeeds', async () => {

@@ -70,6 +70,165 @@ class AnalysisStateTests(BackToBackLaps, unittest.TestCase):
         self.refresh.assert_called_once()
         self.assertIn("practice", response.json())
 
+    def test_cache_limits_and_source_signature_do_not_block_async_routes(self):
+        import threading
+
+        async def exercise():
+            caller = threading.get_ident()
+            observed = []
+
+            def traced(label, function):
+                def call(*args, **kwargs):
+                    observed.append((label, threading.get_ident() == caller))
+                    return function(*args, **kwargs)
+                return call
+            with patch.object(api, 'file_signature', traced('stat', api.file_signature)), \
+                    patch.object(api.repository, 'select', traced('selection', api.repository.select)):
+                await api.load_analysis(api.AnalyzeRequest(filename='baseline.ibt', persist_memory=False, include_ai=False))
+            self.assertEqual({field for field, _ in observed}, {'stat', 'selection'})
+            self.assertFalse([field for field, blocked in observed if blocked])
+
+        asyncio.run(exercise())
+
+    def test_late_analysis_cannot_displace_a_newer_successful_request(self):
+        async def exercise():
+            ready = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def pause_first(result, request):
+                if request.filename == 'baseline.ibt':
+                    ready.set()
+                    await finish.wait()
+                return result
+
+            def request(filename):
+                return api.AnalyzeRequest(filename=filename, persist_memory=False, include_ai=False)
+
+            with patch.object(api, 'add_ai_briefing', pause_first), \
+                    patch.object(api.repository, 'select', wraps=api.repository.select) as selection:
+                older = asyncio.create_task(api.load_analysis(request('baseline.ibt')))
+                try:
+                    await asyncio.wait_for(ready.wait(), 8)
+                    newer = await api.load_analysis(request('candidate.ibt'))
+                finally:
+                    finish.set()
+                self.assertEqual((await older)['file']['name'], 'baseline.ibt')
+                self.assertIs(self.state['analysis_result'], newer)
+                self.assertEqual(self.state['file_signature'], self.sources['candidate.ibt'].signature)
+                self.assertIs(selection.call_args.args[0], self.sources['candidate.ibt'])
+                self.record.assert_called_once()
+                self.assertEqual(self.record.call_args.args[0]['file']['name'], 'candidate.ibt')
+                self.refresh.assert_called_once()
+
+        asyncio.run(exercise())
+
+    def test_practice_start_rechecks_the_displayed_analysis_in_the_worker(self):
+        # A request can be waiting in the pool when a different analysis is accepted.
+        to_thread = asyncio.to_thread
+
+        async def switch_on_submit(fn, *args, **kwargs):
+            self.state['analysis_result'] = run('candidate.ibt')
+            return await to_thread(fn, *args, **kwargs)
+
+        with patch.object(asyncio, 'to_thread', switch_on_submit):
+            result = self.client.post('/api/practice/start', json={'filename': 'displayed.ibt', 'focus_index': 0})
+        self.assertEqual(result.status_code, 409)
+        self.record.assert_not_called()
+        self.refresh.assert_not_called()
+        self.assertFalse(self.store.path.exists())
+
+    def test_change_during_cache_trim_rejects_the_display_and_skips_grading(self):
+        from telemetry_repository import TelemetryRepository, TelemetryFileChanged
+        from types import SimpleNamespace
+        repo = TelemetryRepository(reader_factory=lambda path: SimpleNamespace(parse=lambda: self.sources[path.name]),
+                                   max_bytes=1)
+        previous = repo.load(self.sources['baseline.ibt'].path)
+        repo.select(previous)
+        following = repo.load(self.sources['candidate.ibt'].path)
+        selected = repo._selected
+        trim = repo._trim
+
+        def replace_while_trimming():
+            trim()
+            following.path.write_bytes(b'new recording while trimming')
+
+        result = {'file': {'name': 'candidate.ibt'}}
+        with patch.object(api, 'repository', repo), patch.object(repo, '_trim', replace_while_trimming):
+            with self.assertRaises(TelemetryFileChanged):
+                asyncio.run(api.begin_display()(result, following, practice_result=result))
+        self.assertIs(self.state['analysis_result'], self.current)
+        self.assertEqual(repo._selected, selected)
+        self.assertEqual(list(repo._cache), [previous.signature])
+        self.record.assert_not_called()
+        self.refresh.assert_not_called()
+
+    def test_practice_grading_is_outside_the_cache_lock(self):
+        import threading
+        free = threading.Event()
+        observed = []
+
+        def check(_result):
+            def probe():
+                with api.repository._lock:
+                    free.set()
+            worker = threading.Thread(target=probe)
+            worker.start()
+            observed.append(free.wait(2))
+            worker.join(.5)
+            return {'active': None, 'history': {}}
+
+        self.record.side_effect = check
+        result = {'file': {'name': 'baseline.ibt'}}
+        asyncio.run(api.begin_display()(result, self.sources['baseline.ibt'], practice_result=result))
+        self.assertEqual(observed, [True])
+        self.assertEqual(result['practice'], {'active': None, 'history': {}})
+
+    def test_cancel_during_cache_trim_restores_both_file_and_pinned_arrays(self):
+        from telemetry_repository import TelemetryRepository
+        from types import SimpleNamespace
+        import threading
+        repo = TelemetryRepository(reader_factory=lambda path: SimpleNamespace(parse=lambda: self.sources[path.name]),
+                                   max_bytes=1)
+        previous = repo.load(self.sources['baseline.ibt'].path)
+        repo.select(previous)
+        following = repo.load(self.sources['candidate.ibt'].path)
+        selected = repo._selected
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        trim, select = repo._trim, repo.select
+
+        def slow_trim(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            trim(*args, **kwargs)
+
+        def wait_for_select(*args, **kwargs):
+            try:
+                return select(*args, **kwargs)
+            finally:
+                returned.set()
+
+        async def exercise():
+            result = {'file': {'name': 'candidate.ibt'}}
+            pending = asyncio.create_task(api.begin_display()(result, following, practice_result=result))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+            finally:
+                release.set()
+            self.assertTrue(await asyncio.to_thread(returned.wait, 3))
+            self.assertIs(self.state['analysis_result'], self.current)
+            self.assertEqual(repo._selected, selected)
+            self.assertEqual(list(repo._cache), [previous.signature])
+            self.record.assert_not_called()
+            self.refresh.assert_not_called()
+
+        with patch.object(api, 'repository', repo), patch.object(repo, '_trim', slow_trim), \
+                patch.object(repo, 'select', wait_for_select):
+            asyncio.run(exercise())
+
     def test_request_keeps_parsed_recording_after_repository_eviction(self):
         from telemetry_repository import TelemetryRepository
         from types import SimpleNamespace

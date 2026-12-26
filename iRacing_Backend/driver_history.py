@@ -209,10 +209,10 @@ def _metrics(value):
         _fail()
     version = {}
     if 'calculation_version' in value:
-        version['calculation_version'] = _choice(value['calculation_version'], {'observed-metrics-v2', 'observed-metrics-v3', 'observed-metrics-v4', 'observed-metrics-v5'})
+        version['calculation_version'] = _choice(value['calculation_version'], {'observed-metrics-v2', 'observed-metrics-v3', 'observed-metrics-v4', 'observed-metrics-v5', 'observed-metrics-v6'})
     if 'input_version' in value:
         version['input_version'] = _choice(value['input_version'], {'driver-inputs-v2','driver-inputs-v3'})
-    current=version.get('calculation_version')=='observed-metrics-v5'
+    current=version.get('calculation_version') in {'observed-metrics-v5','observed-metrics-v6'}
     version.update(_observation_support_fields(value,current=current))
     replay_options = {'CONFIRMED_NON_REPLAY', 'UNKNOWN', 'MIXED', 'CONFIRMED_REPLAY', 'INVALID'}
 
@@ -277,7 +277,7 @@ def _metrics(value):
             'conditions': _conditions(lap.get('conditions', {})),
             'official_validity': _choice(lap.get('official_validity'), {'UNKNOWN'})})
     extra={}
-    if version.get('calculation_version') in {'observed-metrics-v4','observed-metrics-v5'} and not {'lap_quality','incidents'}.issubset(value):
+    if version.get('calculation_version') in {'observed-metrics-v4','observed-metrics-v5','observed-metrics-v6'} and not {'lap_quality','incidents'}.issubset(value):
         _fail()
     if 'lap_quality' in value:
         quality=value['lap_quality']

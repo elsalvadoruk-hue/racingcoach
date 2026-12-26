@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from radio_policy import TrackSpeechWindows
@@ -55,6 +56,34 @@ def train(laps=1, start=0, change=None):
 
 
 class FirstLapBudgetTests(unittest.TestCase):
+    def test_complete_history_is_validated_once_but_driving_conditions_are_live(self):
+        model, sample = train(laps=3)
+        self.assertTrue(model.lap_ready(sample))
+        with patch('radio_policy.math.isfinite', wraps=math.isfinite) as finite:
+            self.assertTrue(model.lap_ready(sample, preparation=True))
+            self.assertLess(finite.call_count, 20)  # not the 1,800 historical values
+        for change in ({'car_left_right': 2}, {'session_flags': 8}, {'is_replay': True},
+                       {'speed_mps': 1.}, {'session_time': 0.}, {'on_pit_road': True}):
+            self.assertFalse(model.lap_ready(dict(sample, **change), preparation=True))
+        self.assertFalse(model.lap_ready(dict(sample, brake=.5)))
+        model.reset()
+        self.assertFalse(model.lap_ready(sample, preparation=True))
+
+    def test_no_edit_to_a_finished_lap_can_reuse_an_earlier_validation(self):
+        model, sample = train()
+        lap = model.laps[0]
+        self.assertTrue(model.lap_ready(sample))
+        saved = lap.pop(190)
+        self.assertFalse(model.lap_ready(sample))
+        lap[190] = saved
+        self.assertTrue(model.lap_ready(sample))
+        lap.update({190: (True, 1., 1.)})
+        self.assertFalse(model.lap_ready(sample))
+        lap[190] = list(saved)
+        self.assertTrue(model.lap_ready(sample))
+        lap[190][0] = math.nan
+        self.assertIsNone(model.lap_budget(sample))
+
     def test_real_stream_one_lap_and_general_outputs_are_independent(self):
         model, sample = train()
         before = copy.deepcopy((model.laps, model.cells, model.rates, model.previous, model.view(sample)))

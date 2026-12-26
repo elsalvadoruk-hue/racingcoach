@@ -270,3 +270,38 @@ test('the stretched chart follows its visible pixel dimensions and cleans up its
     expect(disconnect).toHaveBeenCalledTimes(1);
   } finally { global.ResizeObserver = previous; }
 });
+
+test('clearing the last lap while loading releases the spinner even after the late reply', async () => {
+  let release;
+  const load = () => new Promise(resolve => { release = resolve; });
+  render(<LapOverlay laps={laps.slice(0, 1)} load={load} />);
+  fireEvent.click(screen.getByText('랩 1'));
+  await act(async () => release({}));
+  expect(screen.queryByText('불러오는 중…')).toBeNull();
+});
+
+test('same-number lap segments stay separately selectable in overlay requests and base keys', () => {
+  const rows = [2, 3, 2].map((lap_number, i) => ({ lap_number, lap_time_s: 90 + i * 5, status: 'VALID', sample_range: [i * 6000, i * 6000 + 5999] }));
+  const load = jest.fn(() => new Promise(() => {}));
+  render(<LapOverlay laps={rows} load={load} />);
+  expect(load.mock.calls.at(-1)[0]).toMatchObject({ laps: [2, 3, 2], lap_ranges: [[0, 5999], null, [12000, 17999]] });
+  fireEvent.click(screen.getAllByText('랩 2')[0]);
+  expect(load.mock.calls.at(-1)[0]).toMatchObject({ laps: [3, 2], lap_ranges: [null, [12000, 17999]] });
+  fireEvent.click(screen.getByLabelText('랩 2을 기준으로'));
+  expect(load.mock.calls.at(-1)[0].base_key).toBe('2@12000:17999');
+});
+
+test('another recording can contribute two different spans of the same lap number', async () => {
+  const load = jest.fn(() => new Promise(() => {}));
+  const spans = [[0, 5999], [12000, 17999]];
+  const loadLaps = async () => ({ laps: spans.map((sample_range, i) => ({ lap_number: 1, lap_time_s: 90+i, sample_range, valid: true })) });
+  render(<LapOverlay laps={laps} otherFiles={[{ name: 'other.ibt' }]} load={load} loadLaps={loadLaps} />);
+  fireEvent.change(screen.getByLabelText('다른 주행 파일'), { target: { value: 'other.ibt' } });
+  const options = await screen.findAllByRole('option', { name: /랩 1 ·/ });
+  expect(options).toHaveLength(2);
+  for (const option of options) {
+    fireEvent.change(screen.getByLabelText('그 파일의 랩'), { target: { value: option.value } });
+    fireEvent.click(screen.getByText('이 랩 더하기'));
+  }
+  expect(load.mock.calls.at(-1)[0].extra).toEqual(spans.map(sample_range => ({ source: 'IBT', filename: 'other.ibt', lap: 1, sample_range })));
+});

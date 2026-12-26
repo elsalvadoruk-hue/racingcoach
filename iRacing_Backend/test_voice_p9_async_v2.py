@@ -113,6 +113,7 @@ class AsyncBriefTests(unittest.TestCase):
             if event is None: event = self.pulse(session_time_remaining_s=None)
             self.assertNotIn('lose_rate', self.live.radio.spoken_counts)
             self.assertNotIn('caught_in', self.live.radio.spoken_counts)
+            self.assertNotIn('gap_behind_closing', self.live.radio.spoken_counts)
             if event: self.completed(event)
 
     def test_cache_is_not_refreshed_by_timers_and_actual_file_disappearance_is_rejected(self):
@@ -174,7 +175,7 @@ class AsyncBriefTests(unittest.TestCase):
         self.assertIsNone(self.coach.brief_audio_timing('spotter', ['label']))
         self.drain()
 
-    def test_actual_catch_defend_options_keep_closing_groups(self):
+    def test_actual_catch_keeps_prediction_and_defend_reports_only_current_gap_and_direction(self):
         from live_reporting import LiveReporting
         for side in ('ahead', 'behind'):
             self.live._briefed.clear(); self.live._brief_attempts.clear()
@@ -189,9 +190,15 @@ class AsyncBriefTests(unittest.TestCase):
             event = self.pulse(session_time_remaining_s=None)
             if event is None: event = self.pulse(session_time_remaining_s=None)
             self.assertIsNotNone(event)
-            self.assertEqual(len(event.get('speech_parts', [])), 3, (side, event['speech_text']))
-            expected = 'catch_rate' if side == 'ahead' else 'lose_rate'
-            self.assertIn(expected, self.live.radio.spoken_counts)
+            if side == 'ahead':
+                self.assertEqual(len(event.get('speech_parts', [])), 3, event['speech_text'])
+                self.assertIn('catch_rate', self.live.radio.spoken_counts)
+                self.assertIn('catch_in', self.live.radio.spoken_counts)
+            else:
+                self.assertEqual(event['speech_text'], '뒤차 3.0초. 가까워지고 있습니다.')
+                self.assertIn('gap_behind_closing', self.live.radio.spoken_counts)
+                self.assertNotIn('lose_rate', self.live.radio.spoken_counts)
+                self.assertNotIn('caught_in', self.live.radio.spoken_counts)
             self.completed(event)
 
 

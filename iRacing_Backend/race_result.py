@@ -119,3 +119,24 @@ class RaceResultTracker:
             class_name=own.get('class_name'),multiclass=len({c.get('class_id') for c in cars if c.get('class_id') is not None})>1)
 
     def view(self): return dict(self.result) if self.result else None
+
+
+def next_incident_limit(metadata, points):
+    """The next incident total that costs something: the first penalty, then the disqualification.
+
+    Measured in the driver's own iRacing files: with 25/17 the black flag comes as the count reaches 17.
+    How the penalties repeat after the first is not verified, so nothing is claimed about them.
+    """
+    found = [value for value in incident_rules(metadata).values()
+             if value is not None and value > (finite(points) or 0)]
+    return min(found, default=None)
+
+
+def incident_rules(metadata):
+    """The incident facts for a briefing: one limit, or the penalty and the disqualification apart."""
+    # Counts are whole points; anything else is not a rule that can be said.
+    penalty, limit = (value if value is not None and value == int(value) else None
+                      for value in (finite(metadata.get(key)) for key in ('incident_penalty', 'incident_limit')))
+    if penalty is None or limit is not None and penalty >= limit:
+        return {'incident_limit': limit}
+    return {'incident_penalty': penalty, **({'incident_dq': limit} if limit is not None else {})}

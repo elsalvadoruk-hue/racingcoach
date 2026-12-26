@@ -120,6 +120,7 @@ class StageAndApplyTests(unittest.TestCase):
         self.assertEqual((self.root / "src" / "App.js").read_text(encoding="utf-8"), "new screen\n")
         self.assertEqual((self.root / "data" / "settings.json").read_text(encoding="utf-8"), "mine")
         self.assertEqual(unchanged.stat().st_mtime, 1000)                   # identical files are not rewritten
+        app_update.finish_staged(self.root)                                 # the launcher does this after the packages
         self.assertIsNone(app_update.read_pending(self.root))
         self.assertIsNone(app_update.apply_staged(self.root))
 

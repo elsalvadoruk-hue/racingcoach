@@ -203,12 +203,29 @@ def make_directional_adjustment(
     }
 
 
+def arb_adjustment(identity, direction, **args):
+    """Blade numbers need not follow stiffness order."""
+    from setup_capabilities import profile_for
+    key = args["setting"].removesuffix("_blades")
+    order = profile_for(identity or {}).get(key, {}).get("soft_to_stiff")
+    current = args["original"]
+    if order:
+        if current not in order or not 0 <= (index := order.index(current) + direction) < len(order):
+            return None
+        return make_adjustment(**args, value=order[index])
+    if current < 1 or current == 1 and direction < 0:
+        return None
+    return make_directional_adjustment(**args, direction="STIFFER" if direction > 0 else "SOFTER",
+        step_text="Garage에서 한 단계만 " + ("단단하게" if direction > 0 else "부드럽게"))
+
+
 def setup_exploration_candidate(
     request: Optional[AnalyzeRequest],
     setup: dict[str, Any],
     feedback: dict[str, Any],
     valid_laps: int,
     occupied_settings: set[str],
+    identity=None,
 ) -> dict[str, Any]:
     """Offer one reversible comfort hypothesis without claiming a setup diagnosis."""
     result: dict[str, Any] = {"status": "DISABLED", "minimum_valid_laps": 1,
@@ -275,7 +292,9 @@ def setup_exploration_candidate(
             validation="현재 값을 기록하고 한 항목만 변경해 평소 페이스로 1~2랩 달리세요. 체감·조향 수정·문제 코너를 비교하고 더 불안하면 원복하세요. 속도 효과는 별도 A/B로 확인합니다.",
         )
         if numeric_click:
-            candidate = make_adjustment(**adjustment_args, value=float(current) + direction * float(rule["step"]))
+            candidate = arb_adjustment(identity, direction, **adjustment_args)
+            if candidate is None:
+                continue
         else:
             candidate = make_directional_adjustment(**adjustment_args, direction="INCREASE" if direction > 0 else "DECREASE",
                 step_text="Garage에서 한 클릭만 " + ("올리기" if direction > 0 else "내리기"))

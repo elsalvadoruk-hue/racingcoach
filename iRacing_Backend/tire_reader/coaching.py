@@ -22,7 +22,9 @@ def live_context(live, snapshot):
         keys=('session_time','lap_number','distance_pct','speed_mps','steering_rad','steering_lock_ratio',
               'yaw_rate','brake','throttle','incidents','session_flags','session_state','workload_in_s','car_left_right',
               'on_track','on_pit_road','is_replay','abs_active','abs_setting','tc_setting','brake_bias',
-              'lat_accel_mps2','long_accel_mps2','vert_accel_mps2')
+              'lat_accel_mps2','long_accel_mps2','vert_accel_mps2','track_surface',
+              'lmu_scoring_sample_time','lmu_telemetry_sample_time','lmu_scoring_held','lmu_parts_detached',
+              'lmu_overheating','lmu_lap_invalidated','lmu_count_lap_flag','lmu_last_impact_et','lmu_last_impact_magnitude')
         rows=[{k:r.get(k) for k in keys} for r in islice(reversed(live.samples),96)
               if r.get('run_id')==run and 0<=snapshot.t-r['session_time']<3.2]
         definitions=getattr(getattr(live,'corners',None),'definitions',())
@@ -35,10 +37,10 @@ def live_context(live, snapshot):
     finally:live.lock.release()
 
 
-def comparable(a,b):
+def comparable(a,b,*,fuel_limit=3):
     return (a['kind']==b['kind'] and a['session_type']==b['session_type']
         and all(finite(a[k]) is not None and finite(b[k]) is not None and abs(a[k]-b[k])<=limit
-                for k,limit in (('air',2),('track',2),('fuel',3)))
+                for k,limit in (('air',2),('track',2),('fuel',fuel_limit)))
         and a['wet'] is not None and a['wet']==b['wet']
         and a['compound'] is not None and a['compound']==b['compound'])
 
@@ -54,7 +56,7 @@ class TireCoaching:
 
     def _new(self,s):
         self.lap=s.lap
-        self.row={'lap':s.lap,'temps':deque(maxlen=1800),'kind':None,'cells':{},'sites':set(),'counter_run':0.,
+        self.row={'lap':s.lap,'game':s.game,'temps':deque(maxlen=1800),'kind':None,'cells':{},'sites':set(),'counter_run':0.,
             'clean':True,'samples':0,'start':s.t,'end':s.t,'incidents':None,'pace':None,
             'air':s.air_temp_c,'track':s.track_temp_c,'fuel':s.fuel_l,
             'compound':s.tire_compound_index,'wet':s.track_wetness_iracing if s.game=='iracing' else s.track_wetness_fraction_lmu,
@@ -105,12 +107,19 @@ class TireCoaching:
         prev=self.last_sample;self.last_sample=s
         r=self.row
         if s.get('lap_number')!=self.lap:return
+        if r['game']=='lmu':
+            from lmu_frame import comparison_evidence
+            impact=finite(s.get('lmu_last_impact_et'))
+            known=(comparison_evidence(s) and s.get('track_surface')==3 and s.get('car_left_right')==1
+                   and s.get('session_state')==4 and (impact is None or impact<=0 or impact<r['start']-1))
+        else:
+            known=s.get('incidents') is not None
         if (s.get('on_track') is not True or s.get('on_pit_road') is not False or s.get('is_replay') is not False
-            or s.get('incidents') is None or s.get('session_flags') is None or int(s['session_flags'])&0xC108
+            or not known or s.get('session_flags') is None or int(s['session_flags'])&0xC108
             or s.get('car_left_right') not in (0,1)):
             r['clean']=False;return
-        if r['incidents'] is not None and s['incidents']!=r['incidents']:r['clean']=False
-        r['incidents']=s['incidents']
+        if r['incidents'] is not None and s.get('incidents')!=r['incidents']:r['clean']=False
+        r['incidents']=s.get('incidents')
         if not prev:return
         dt=at-prev['session_time']
         if not 0<dt<=.5:r['clean']=False;return
@@ -140,20 +149,26 @@ class TireCoaching:
         r.pop('temps');self.laps.append(r)
         if len(self.laps)<4:return
         base=list(self.laps)[:2];recent=list(self.laps)[-2:]
-        if not all(comparable(a,b) for a in base for b in recent):
+        matched=all(comparable(a,b) for a in base for b in recent)
+        # A continuous burn permits a temperature observation only, never a pace or input diagnosis.
+        laps=list(self.laps)
+        if not matched and not (all(comparable(a,b,fuel_limit=float('inf')) for a in base for b in recent)
+                and all(comparable(a,b,fuel_limit=8) and 0<=a['fuel']-b['fuel']<=8
+                        for a,b in zip(laps,laps[1:]))):
             self.candidate=None;self.view={'ready':False,'reason':'conditions_changed'};return
         baseline=tuple(median(a['temperature'][i] for a in base) for i in (0,1))
         delta=tuple(min(a['temperature'][i] for a in recent)-baseline[i] for i in (0,1))
         self.baseline=baseline;self.candidate=None
         front=delta[0]>=5 and delta[0]-delta[1]>=3
         rear=delta[1]>=5 and delta[1]-delta[0]>=3
-        if front:self.candidate='input_front' if self._front(base,recent) else 'trend_front'
-        elif rear:self.candidate='input_rear' if self._rear(base,recent) else 'trend_rear'
+        if front:self.candidate='input_front' if matched and self._front(base,recent) else 'trend_front'
+        elif rear:self.candidate='input_rear' if matched and self._rear(base,recent) else 'trend_rear'
         elif self.thermal_spoken and not self.recovered and all(abs(r['temperature'][i]-baseline[i])<=3 for r in recent for i in (0,1)):
             self.candidate='temperature_recovered'
         before=[r['pace'] for r in base];after=[r['pace'] for r in recent]
-        pace=(median(after)-median(before)) if all(finite(v) is not None for v in before+after) else None
-        self.view={'ready':True,'reason':'own_matched_laps','baseline_laps':[r['lap'] for r in base],
+        pace=(median(after)-median(before)) if matched and all(finite(v) is not None for v in before+after) else None
+        self.view={'ready':True,'reason':'own_matched_laps' if matched else 'temperature_trend_only',
+            'fuel_change_l':round(recent[-1]['fuel']-base[0]['fuel'],2),'baseline_laps':[r['lap'] for r in base],
             'recent_laps':[r['lap'] for r in recent],'front_change_c':round(delta[0],2),
             'rear_change_c':round(delta[1],2),'pace_change_s':round(pace,3) if pace is not None else None,
             'candidate':self.candidate,'wear_or_grip_confirmed':False}

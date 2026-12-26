@@ -36,6 +36,7 @@ NEEDED_OK = 4                          # of those, how many must reach the input
 BRAKE_SPREAD_M = 6.0                   # braking start of those attempts within this many metres
 TIME_SPREAD_S = 0.20                   # and their times within this
 MAX_GAP_S = 0.5
+CUE_MS = {'brake_beep': 250, 'throttle_beep': 250, 'save_hint': 600, 'end_beep': 600, 'done': 600}
 # Warm-up (the driver's rule, 2026-10-17): the tyres are warm after about two minutes. A lap under 80 s
 # takes two crossings of the line counting the lap out of the pits; a longer lap takes the first one.
 SHORT_LAP_S = 80.0
@@ -114,7 +115,8 @@ def _num(value: Any) -> Optional[float]:
 
 
 class CornerDrill:
-    def __init__(self):
+    def __init__(self, clock=wall_time.time):
+        self.clock = clock
         self.history = DrillHistory()
         self.record_id = None
         self.ended = False
@@ -122,6 +124,8 @@ class CornerDrill:
         self.reset()
 
     def reset(self) -> None:
+        # A stop, even while idle, revokes a start still preparing its fuel.
+        self.start_token = object()
         self.attempts: list[dict[str, Any]] = []
         self.current: Optional[dict[str, Any]] = None
         self.prev: Optional[dict[str, Any]] = None
@@ -129,6 +133,7 @@ class CornerDrill:
         self.saved_conditions = None
         self.series = 0
         self.events: list[dict[str, Any]] = []
+        self.cue = None
         self.serial = getattr(self, 'serial', 0)
         self.done = False
         self.baseline_s: Optional[float] = None
@@ -178,6 +183,23 @@ class CornerDrill:
         self.serial += 1
         self.events.append({'serial': self.serial, 'kind': kind, **values})
         self.events = self.events[-20:]
+        if kind in CUE_MS:
+            self.cue = (self.events[-1], self.clock())
+
+    def fast_view(self, now):
+        """Only the current cue can travel on the live socket. Keep history for the panel."""
+        view = {'active': self.plan is not None, 'serial': self.serial, 'cue_serial': None, 'events': []}
+        if self.cue:
+            event, issued = self.cue
+            age = now - issued
+            limit = CUE_MS[event['kind']]
+            if not 0 <= age < limit / 1000:
+                self.cue = None
+            else:
+                remaining = limit - math.ceil(age * 1000)
+                if remaining > 0:
+                    view.update(cue_serial=event['serial'], events=[dict(event, expires_in_ms=remaining)])
+        return view
 
     def _ahead(self, pct: float, target: float) -> float:
         """Lap fraction from pct forward to target (0..1)."""
@@ -191,20 +213,21 @@ class CornerDrill:
         if (pct is None or time is None or sample.get('on_track') is not True or sample.get('is_replay') is not False
                 or sample.get('on_pit_road') is not False or sample.get('car_left_right') in (2, 3, 4, 5, 6)
                 or int(sample.get('session_flags') or 0) & 0xC108):
-            self.prev = self.current = None
+            self.prev = self.current = self.cue = None
             return
         length = _num(track_length_m) or _num(plan.get('track_length_m'))
         if not length:
+            self.cue = None
             return
         owner = tuple(sample.get(k) for k in ('game', 'run_id', 'session_num', 'car_id', 'track_id'))
         prev, self.prev = self.prev, {'pct': pct, 'time': time, 'speed': speed,
                                      'incidents': sample.get('incidents'), 'owner': owner}
         if prev is not None and (not 0 <= time - prev['time'] <= MAX_GAP_S or prev.get('owner') != owner):
             # Prime from this row; neither crossing can span unobserved time.
-            self.current = None
+            self.current = self.cue = None
             return
         if prev and prev.get('incidents') != sample.get('incidents'):
-            self.current = None
+            self.current = self.cue = None
             return
         if self.phase == 'WARMUP':
             if prev is not None and prev['pct'] > 0.9 and pct < 0.1 and 0 <= time - prev['time'] <= MAX_GAP_S:
@@ -259,6 +282,7 @@ class CornerDrill:
         return prev['time'] + (time - prev['time']) * share
 
     def _begin(self, pct: float, time: float, from_reset: bool = False) -> None:
+        self.cue = None
         self.current = {'start_time': time, 'start_pct': pct, 'from_reset': from_reset, 'brake_pct': None, 'release_pct': None, 'min_kph': None,
                         'full_pct': None, 'coast_s': 0.0, 'last_time': time, 'beeps': set(), 'braking': False, 'samples': []}
 
@@ -268,7 +292,7 @@ class CornerDrill:
         brake, throttle = _num(sample.get('brake')), _num(sample.get('throttle'))
         dt = max(0.0, time - attempt['last_time'])
         attempt['last_time'] = time
-        before_apex = self._ahead(plan['start_pct'], pct) <= self._ahead(plan['start_pct'], plan['apex_pct'])
+        before_apex = self._ahead(attempt['start_pct'], pct) <= self._ahead(attempt['start_pct'], plan['apex_pct'])
         if brake is not None and brake > BRAKE_ON:
             if attempt['brake_pct'] is None and before_apex:
                 attempt['brake_pct'] = pct
@@ -308,7 +332,7 @@ class CornerDrill:
         seconds = end_time - attempt['start_time']
         if not 0 < seconds < 120:
             return
-        values = measured_inputs(attempt['samples'], plan, length)
+        values = measured_inputs(attempt['samples'], {**plan, 'start_pct': attempt['start_pct']}, length)
         result = {'n': len(self.attempts) + 1, 'time_s': round(seconds, 3),
                   'series': self.series,
                   'brake_start_m': self._metres(attempt['brake_pct'], length),
@@ -362,11 +386,16 @@ class CornerDrill:
         if self.plan is None:
             return {'active': False}
         length = _num(self.plan.get('track_length_m')) or 1.0
-        recent = self._comparable(length)[-RECENT:]
+        comparable = self._comparable(length)
+        recent = comparable[-RECENT:]
+        shown = self.attempts[-30:]
+        # Both drill and ordinary-lap filters preserve order, so the last
+        # thirty attempts can only match the last thirty comparable rows.
+        eligible = {id(a) for a in comparable[-30:]}
         target = LIVE_TARGETS.get(self.plan.get('cause') or '')
         return {'active': True, 'done': self.done, 'plan': self.plan, 'saved': self.saved_pct is not None,
                 'phase': 'DONE' if self.done else self.phase, 'warm_laps': self.warm_laps, 'warmup_laps': self._needed(),
-                'attempts': [{**a, 'comparable': a in self._comparable(length)} for a in self.attempts[-30:]], 'baseline_s': self.baseline_s,
+                'attempts': [{**a, 'comparable': id(a) in eligible} for a in shown], 'baseline_s': self.baseline_s,
                 'recent_ok': sum(1 for a in recent if a.get('goal_ok') is True), 'recent_count': len(recent),
                 'result': 'INPUT_ACHIEVED' if self.done else 'MEASURING', 'pace_verified': False,
                 'history_error': self.history.error,

@@ -108,6 +108,20 @@ class SettingsRouteTests(unittest.TestCase):
         self.assertTrue(self.client.put(url, json={"recording_memory_saver": True}).json()["recording_memory_saver"])
         self.assertEqual(api.repository.max_bytes, api.RECORDING_CACHE_BUDGET_BYTES)
 
+    def test_a_damaged_settings_file_is_named_instead_of_an_internal_error(self):
+        path = _root / "settings.json"
+        before = path.read_bytes() if path.exists() else None
+        try:
+            path.write_bytes(b'{"telemetry_dirs": [')
+            for url, body in (("/api/settings/performance", {"recording_memory_saver": True}), ("/api/settings", {}),
+                              ("/api/garage61/collector/preferences", {"selection_mode": "MATCHED"})):
+                got = self.client.put(url, json=body)
+                self.assertEqual(got.status_code, 422, url)
+                self.assertIn("settings.json", got.json()["detail"])
+            self.assertEqual(path.read_bytes(), b'{"telemetry_dirs": [')
+        finally:
+            path.unlink() if before is None else path.write_bytes(before)
+
     def test_telemetry_folders_are_checked_saved_and_used_at_once(self):
         view = self.client.get("/api/settings").json()
         self.assertEqual((view["data_dir"], view["settings"]["telemetry_dirs"]), (str(_root), []))

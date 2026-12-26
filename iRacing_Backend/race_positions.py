@@ -305,9 +305,17 @@ def _timing(telemetry, folder, database):
     cars = {str(c['idx']): c for c in entries if isinstance(c, dict) and 'idx' in c}
     step = max(1., (last - first) / MAX_FRAMES)
     previous = None
+    truncated = False
     with gzip.open(path, 'rt', encoding='utf-8') as handle:
         next(handle, None)
-        for line in handle:
+        while True:
+            try:
+                line = handle.readline()
+            except EOFError:
+                truncated = True
+                break
+            if not line:
+                break
             item = json.loads(line)
             if not isinstance(item, dict):
                 raise ValueError('경기 타이밍 기록의 표본 형식이 올바르지 않습니다.')
@@ -349,7 +357,10 @@ def _timing(telemetry, folder, database):
                 observe_events(row, at, car.get('lap_completed'), distance=car.get('distance_pct'),
                                pit=car.get('on_pit_road'), gap=gap or class_rank is None)
             previous = at
-    return _result(series, 'LOCAL_TIMING', step)
+    result = _result(series, 'LOCAL_TIMING', step)
+    if truncated:
+        result['_timing_truncated'] = True
+    return result
 
 
 def _supplement(native, timing):
@@ -374,6 +385,8 @@ def _supplement(native, timing):
         return native
     result = _result(rows, 'IBT+LOCAL_TIMING', max(native['sample_interval_s'], timing['sample_interval_s']))
     result['_event_start_index'] = native.get('_event_start_index', 0)
+    if timing.get('_timing_truncated'):
+        result['_timing_truncated'] = True
     result['reason'] += ' 다른 차량은 앱이 기록한 구간만 표시합니다.'
     return result
 
@@ -401,4 +414,8 @@ def read_history(telemetry, *, timing_folder=None, voice_database=None):
         result = _supplement(result, timing)
     if file_signature(telemetry.path) != before:
         raise ValueError('주행 기록이 바뀌었습니다. 파일을 다시 선택하세요.')
-    return _lap_result(finalize_events(result, telemetry)) or _empty('순위 이력이 저장되지 않은 기록입니다. 앱을 켜고 기록한 다음 경기부터 확인할 수 있습니다.')
+    partial = result and result.pop('_timing_truncated', False)
+    output = _lap_result(finalize_events(result, telemetry)) or _empty('순위 이력이 저장되지 않은 기록입니다. 앱을 켜고 기록한 다음 경기부터 확인할 수 있습니다.')
+    if partial:
+        output['reason'] += ' 타이밍 기록 끝이 잘려 일부 구간만 표시합니다.'
+    return output

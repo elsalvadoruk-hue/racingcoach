@@ -76,7 +76,7 @@ class TireOverlayController:
         self.lmu_record = game == 'lmu'
         self.logged_status = None
         from tire_reader.advisor import TireAdvisor
-        self.advisor = TireAdvisor()
+        self.advisor = TireAdvisor(prepared=self._prepared)
         self.snapshot = None
         self.history = None
         self.appearance = {'background_opacity': 85, 'content_opacity': 100, 'radius': 12}
@@ -504,16 +504,34 @@ class TireOverlayController:
             self._last_source_t = self._source_received_at = self._source_scope = None
         self._send_advice(None)
 
+    @staticmethod
+    def _forecast_for_advice(s):
+        from tire_reader.sdk import finite
+        view = s.weather_forecast
+        if (not isinstance(view, dict) or not view.get('entries') or not s.weather_owner
+                or view.get('owner') != s.weather_owner or finite(s.session_time_of_day_s) is None):
+            return None
+        forecast_t, source_t = finite(view.get('source_time')), finite(s.t)
+        if forecast_t is None or source_t is None or not 0 <= source_t - forecast_t < 2.5:
+            return None
+        return view
+
     def _dependency_key(self, s, kind):
         # Source time and host receive time are not dependency identity. Advancing
         # observations of the same setup must not starve an asynchronous job.
         owner = (*s.identity, s.native_session_ref, self.run_link(s))
+        usable = self._forecast_for_advice(s) is not None
+        # Only the forecast fallback uses air temperature. Its output has 0.1 C
+        # precision. Do not restart history work for every tiny sensor change.
+        # The calculation itself uses the snapshot's full precision.
+        air = round(s.air_temp_c, 1) if usable and s.air_temp_c is not None else None
         dependencies = dict(kind=kind, setup=s.cold_pressure_kpa, installed=s.installed_cold_kpa,
             installed_source=s.installed_cold_source, installed_lap=s.installed_lap,
             stop=(s.pit_snapshot or {}).get('stop'), fixed_setup=self._fixed_setup(s),
             targets=self._targets().get(s.car),
             forecast={k:v for k,v in (s.weather_forecast or {}).items() if k != 'source_time'},
-            forecast_owner=s.weather_owner, track_temp=s.track_temp_c, air_temp=s.air_temp_c)
+            forecast_owner=s.weather_owner, forecast_usable=usable,
+            track_temp=s.track_temp_c, air_temp=air)
         digest = hashlib.sha256(json.dumps(dependencies, sort_keys=True, separators=(',', ':'),
                                           allow_nan=False).encode()).hexdigest()
         return owner, digest
@@ -582,12 +600,8 @@ class TireOverlayController:
     def _expected_track(self, s, kind, laps):
         """Track temperature for the middle of the stint the advice is for, and how it was found."""
         from tire_reader.weather_panel import Forecast, expected_track, learned_offset
-        from tire_reader.sdk import finite
-        forecast_t = finite((s.weather_forecast or {}).get('source_time'))
-        source_t = finite(s.t)
-        forecast = (Forecast.from_view(s.weather_forecast) if s.weather_forecast and s.weather_owner
-                    and s.weather_forecast.get('owner') == s.weather_owner and forecast_t is not None
-                    and source_t is not None and 0 <= source_t-forecast_t < 2.5 else None)
+        view = self._forecast_for_advice(s)
+        forecast = Forecast.from_view(view) if view is not None else None
         now = s.session_time_of_day_s
         if forecast is None or not forecast.entries or now is None:
             return s.track_temp_c, {'basis': 'current', 'track_now_c': s.track_temp_c}
@@ -595,9 +609,11 @@ class TireOverlayController:
         if kind == 'next_pit' and isinstance(laps, (int, float)) and isinstance(s.lap_last_s, (int, float)):
             ahead = laps * s.lap_last_s  # until the stop, then half of a typical stint
         at = now + ahead + STINT_MIDDLE_S
-        learned = learned_offset(self._path().with_name('tires-history.sqlite3'), s.game, s.track, at)
+        air = forecast.air_at(at)
+        learned = (learned_offset(self._path().with_name('tires-history.sqlite3'), s.game, s.track, at)
+                   if air is not None else None)
         value, basis = expected_track(forecast, at_s=at, air_now=s.air_temp_c, track_now=s.track_temp_c, learned=learned)
-        return value, {'basis': basis or 'current', 'minutes_ahead': round((at - now) / 60), 'air_c': forecast.air_at(at),
+        return value, {'basis': basis or 'current', 'minutes_ahead': round((at - now) / 60), 'air_c': air,
                        'track_c': value, 'track_now_c': s.track_temp_c, 'recent_misses_c': forecast.misses[-4:]}
 
     def _compute_advice(self, s, kind, ticket=None):
@@ -706,6 +722,12 @@ class TireOverlayController:
                 raise ValueError('측정 중인 차량이 없습니다.')
             self._command('reset_digits', car=car)
             return self.status()
+
+    def _prepared(self, text):
+        try:
+            return bool(self.audio.available(text))
+        except (AttributeError, OSError, ValueError, KeyError):
+            return False  # observing the tires goes on; every wheel is then named by itself
 
     def render_voice(self, identifier):
         with self.operation_lock, self.condition:

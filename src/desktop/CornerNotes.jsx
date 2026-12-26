@@ -4,10 +4,25 @@ import { Button } from '../components/ui/button';
 import { requestJson } from '../analysis/analysisClient';
 
 const bucket = pct => Number.isFinite(pct) && pct >= 0 && pct <= 1 ? Math.floor(pct * 200 + .5) : null;
-export const noteAt = (notes, pct) => bucket(pct) == null ? undefined : notes.find(note => bucket(note.pct) === bucket(pct));
+export function noteAt(notes, pct, corner) {
+  if (bucket(pct) == null) return undefined;
+  const entry = corner?.entry_pct, exit = corner?.exit_pct;
+  if (bucket(entry) == null || bucket(exit) == null || entry > pct || exit < pct) {
+    return notes.find(note => bucket(note.pct) === bucket(pct));
+  }
+  let nearest, distance = Infinity;
+  for (const note of notes) {
+    const at = note.apex_pct ?? note.pct;
+    if (bucket(at) == null || at < entry || at > exit) continue;
+    if (Math.abs(at - pct) < distance) {
+      nearest = note; distance = Math.abs(at - pct);
+    }
+  }
+  return nearest;
+}
 
-export function NoteIcon({ notes = [], pct }) {
-  return noteAt(notes, pct)?.text ? <StickyNote size={14} role="img" aria-label="내 메모 있음" /> : null;
+export function NoteIcon({ notes = [], pct, corner }) {
+  return noteAt(notes, pct, corner)?.text ? <StickyNote size={14} role="img" aria-label="내 메모 있음" /> : null;
 }
 
 export function useCornerNotes(session, game, enabled = true) {
@@ -43,11 +58,11 @@ export function useCornerNotes(session, game, enabled = true) {
 }
 
 export default function CornerNote({ corner, store }) {
-  return corner ? <NoteEditor key={`${store.scope}:${bucket(corner.apex_pct)}`} corner={corner} store={store} /> : null;
+  return corner ? <NoteEditor key={`${store.scope}:${corner.id}:${corner.apex_pct}`} corner={corner} store={store} /> : null;
 }
 
 function NoteEditor({ corner, store }) {
-  const note = noteAt(store.notes, corner.apex_pct);
+  const note = noteAt(store.notes, corner.apex_pct, corner);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(note?.text || '');
   const [busy, setBusy] = useState(false);
@@ -60,7 +75,7 @@ function NoteEditor({ corner, store }) {
   const save = async () => {
     setBusy(true); setError(''); setMessage('');
     try {
-      await store.save(corner.apex_pct, draft);
+      await store.save(note?.apex_pct ?? note?.pct ?? corner.apex_pct, draft);
       if (active.current) { setEditing(false); setMessage(draft ? '메모를 저장했습니다.' : '메모를 삭제했습니다.'); }
     } catch (failure) { if (active.current) setError(failure.message); }
     finally { if (active.current) setBusy(false); }

@@ -59,6 +59,35 @@ class AutoSendTests(unittest.TestCase):
         self.assertEqual(uploader.run_once(), 1)
         self.assertEqual(self.sent[0][1], 'log-drive-a.zip')
 
+    def test_disabling_during_export_stops_send_and_keeps_consent_revoked(self):
+        session_log_auto.set_enabled(True, CONSENT_VERSION, now=1000.)
+        self.runs = [run('drive-a', 2000., 3000.)]
+        def revoke(*args, **kwargs):
+            session_log_auto.set_enabled(False)
+            return self._export(*args, **kwargs)
+        with mock.patch.object(session_log, 'export', side_effect=revoke):
+            self.assertEqual(self.uploader.run_once(), 0)
+        self.assertEqual(self.exported, [False])
+        self.assertEqual(self.sent, [])
+        self.assertIsNone(session_log_auto.load()['consent'])
+
+    def test_old_attachment_receipts_stay_on_disk_but_do_not_describe_new_uploads(self):
+        old = {'engineer_included': True, 'engineer_omitted': 3}
+        session_log_auto.save({'consent': {'version': CONSENT_VERSION, 'given_at': 1000.},
+                               'runs': {'sent': {**old, 'sent_at': 4000., 'ended_at': 3900.},
+                                        'retry': {**old, 'attempts': 1, 'tried_at': 4000.}}})
+        before = session_log_auto.path().read_bytes()
+        status = session_log_auto.status()
+        self.assertEqual(status['sent'], 1)
+        self.assertEqual(session_log_auto.path().read_bytes(), before)
+        self.assertFalse(any(old.keys() & entry.keys() for entry in status['recent']))
+        self.runs = [run('retry', 2000., 3000.)]
+        self.assertEqual(self.uploader.run_once(), 1)
+        saved = session_log_auto.load()['runs']
+        self.assertEqual(saved['retry']['attempts'], 2)
+        self.assertFalse(old.keys() & saved['retry'].keys())
+        self.assertTrue(saved['sent']['engineer_included'])
+
     def test_the_new_notice_with_oval_practice_invalidates_previous_consent(self):
         self.assertEqual(CONSENT_VERSION, 7)
         with mock.patch.object(session_log_auto, 'CONSENT_VERSION', 4):

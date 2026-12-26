@@ -60,3 +60,13 @@ test('new install never starts and only confirmed playback remembers radio',asyn
  view.rerender(p);await waitFor(()=>expect(JSON.parse(localStorage.getItem(key)).spotter).toBe(false));
  expect(JSON.parse(localStorage.getItem(key)).local).toBe(false);
 });
+
+test('page-scoped group changes still restore the same resolved microphone and speaker', async () => {
+  saved();
+  devices = devices.map(device => ({ ...device, groupId: 'reload-' + device.groupId }));
+  const p = props();
+  renderHook(() => useVoiceAutoResume(p));
+  await act(async () => {});
+  expect(p.spotter.toggle).toHaveBeenCalledTimes(1);
+  expect(p.localRadio.prepare).toHaveBeenCalledTimes(1);
+});

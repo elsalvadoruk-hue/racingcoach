@@ -220,10 +220,10 @@ def _shadow_select(rows, now, *, kind='corner'):
     return models,audits
 
 
-def _comparable(a, b):
+def _comparable(a, b, *, fuel_limit=6.):
     if _group(a) != _group(b) or not _same_settings(a,b):
         return False
-    for key, limit in (('fuel',6.),('temp',3.),('wet',0.)):
+    for key, limit in (('fuel',fuel_limit),('temp',3.),('wet',0.)):
         x,y=a['conditions'][key],b['conditions'][key]
         if x is not None and y is not None and abs(x-y)>limit:
             return False
@@ -788,15 +788,24 @@ class PracticalSlipCoaching(SlipCoaching):
                 continue
             assessment['_seen'].add(row['physical_id'])
             metrics=row['metrics']
-            if (row['validity']!='VALID' or (row['session'],row['lap']) in invalid or not _comparable(row,baseline)
+            # Follow driver inputs through consecutive burn, without declaring a fuel-biased time gain.
+            previous=assessment.get('_last_input_pass',baseline)
+            fuel,old=row['conditions']['fuel'],previous['conditions']['fuel']
+            continuous=(row['lap']==previous['lap']+1 and None not in (old,fuel) and 0<=old-fuel<=6)
+            limit=float('inf') if continuous else 6.
+            if (row['validity']!='VALID' or (row['session'],row['lap']) in invalid
+                    or not _comparable(row,baseline,fuel_limit=limit)
                     or row['practical'].get('traffic_clear') is not True
                     or any(metrics.get(key) is None for key in ('time_s','time_error_s',feature))
-                    or outcome['validity']!='VALID' or not _comparable(outcome,outcome_baseline)
+                    or outcome['validity']!='VALID' or not _comparable(outcome,outcome_baseline,fuel_limit=limit)
                     or outcome['practical'].get('traffic_clear') is not True
                     or not all(_body_evidence_usable(value) for value in
                                (row,baseline,outcome,outcome_baseline))
                     or any(outcome['metrics'].get(key) is None for key in ('time_s','time_error_s'))):
                 assessment['excluded_passes']+=1;continue
+            assessment['_last_input_pass']=row
+            if not _comparable(row,baseline) or not _comparable(outcome,outcome_baseline):
+                assessment['_fuel_changed']=True
             assessment['_deltas'].append(outcome['metrics']['time_s']-outcome_baseline['metrics']['time_s'])
             direction=model.get('direction',-1)
             assessment['_followed'].append((metrics[feature]-baseline['metrics'][feature])*direction>=CONTRAST[feature]/2)
@@ -814,6 +823,10 @@ class PracticalSlipCoaching(SlipCoaching):
             assessment.setdefault('_slip_compared_laps',[]).append((row['session'],row['lap']))
             assessment['compared_passes']=len(assessment['_deltas'])
             if assessment['compared_passes']>=3:
+                if assessment.get('_fuel_changed'):
+                    assessment['state']='INSUFFICIENT_COMPARISONS'
+                    assessment['missing_reasons']=['FUEL_CHANGED']
+                    return
                 measured=median(assessment['_deltas'])
                 assessment['delta_s']=round(measured,3)
                 if not all(assessment['_slip_exit_supported']):

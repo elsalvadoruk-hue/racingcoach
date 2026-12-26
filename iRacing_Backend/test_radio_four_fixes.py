@@ -17,6 +17,6 @@ class PreparedCoverageTests(unittest.TestCase):
                     self.assertIsNotNone(number_splice.plan(text), text)
 
     def test_near_pit_distances_use_one_short_wording(self):
-        for distance in (50, 20, 10):
+        for distance in (50, 10):
             self.assertEqual(STATIC_CALLS[f'pit_box_{distance}'], (f'{distance}미터.',))
         self.assertGreater(len(STATIC_CALLS['pit_box_100']), 1)

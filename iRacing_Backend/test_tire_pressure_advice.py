@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tire_reader import pressure_advice as advice
 from tire_reader.advisor import ADVICE_PHRASES, TireAdvisor
@@ -149,6 +149,53 @@ class AdviceTests(unittest.TestCase):
         self.assertEqual(result['target_kpa'], 185.)
         low, high, _ = advice.learned_window(self.db.path, CAR)
         self.assertEqual((low, high), (175., 195.))
+
+    def test_observation_queries_keep_exact_recent_scope_and_skip_invalid_rows(self):
+        from tire_reader.weather_panel import learned_offset
+        store = TireHistoryStore(self.db.path)
+        sql = ("INSERT INTO tire_observations(created,run,game,car,track,data) "
+               "VALUES(0,'r',?,?,?,?)")
+
+        def sample(pressure, cold, surface):
+            return json.dumps(dict(wheels={'FL': {'pressure_state': 'ok', 'pressure_kpa': pressure}},
+                                   cold_pressure_kpa={'FR': cold, 'RR': 401.},
+                                   installed_cold_kpa={'FL': 161., 'RL': cold},
+                                   session_time_of_day_s=86399., air_temp_c=20., track_temp_c=surface))
+
+        try:
+            # The oldest low pressure is just outside the 20,000-row window.
+            other = sample(80., 80., 45.)
+            key = ('iracing', CAR, TRACK)
+            store.db.execute(sql, (*key, other))
+            store.db.executemany(sql, ((*key, '{}') for _ in range(19936)))
+            store.db.executemany(sql, ((*key, sample(180.+i%2*10, 159.+i%2, 29.)) for i in range(60)))
+            for bad in ('{', 'null', sample(True, '120', '20'), sample('190', False, False)):
+                store.db.execute(sql, (*key, bad))
+            store.db.executemany(sql, (('lmu', CAR, TRACK, other) for _ in range(80)))
+            store.db.executemany(sql, (('iracing', 'other', 'other', other) for _ in range(80)))
+            store.db.commit()
+        finally:
+            store.close()
+        self.assertEqual(advice.learned_window(self.db.path, CAR), (180., 190., 185.))
+        self.assertEqual(advice.lowest_used(self.db.path, 'iracing', CAR),
+                         {'FL': 161., 'FR': 159., 'RL': 159., 'RR': None})
+        self.assertEqual(learned_offset(self.db.path, 'iracing', TRACK, 5399.), 9.)
+        self.assertIsNone(learned_offset(self.db.path, 'iracing', TRACK, 5400.))
+
+    def test_driver_range_and_minimum_skip_both_observation_scans(self):
+        self.db.stints(stint(160., 185., 30.))
+        targets = dict(pressure_low_bar=1.8, pressure_high_bar=1.9, pressure_min_cold_bar=1.59)
+        with patch.object(advice, 'learned_window') as learned, patch.object(advice, 'lowest_used') as lowest:
+            value = ask(self.db, targets=targets)
+        learned.assert_not_called()
+        lowest.assert_not_called()
+        self.assertEqual(value['target_kpa'], 185.)
+        self.assertEqual(value['wheels']['FL']['floor_kpa'], 159.)
+
+    def test_no_evidence_skips_floor_scan(self):
+        with patch.object(advice, 'lowest_used') as lowest:
+            self.assertEqual(ask(self.db)['reason'], 'no_evidence')
+        lowest.assert_not_called()
 
     def test_next_pit_puts_the_current_tire_set_first(self):
         self.db.stints(stint(160., 200., 20.))  # an old, colder session

@@ -1,5 +1,6 @@
 """Small, independently testable helpers for file discovery and partial coaching."""
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -76,7 +77,7 @@ def legacy_observation_view(value):
 class FileMetadataIndex:
     """Signature-keyed metadata, separate from personal learning records."""
 
-    VERSION = 6  # Recheck iRacing metadata decoded before the 2027 S1 UTF-8 change.
+    VERSION = 7  # Recheck stale transient errors and nested WeekendOptions in IBT headers.
     LMU_VERSION = 7  # Declared units and independently observed pit/track validity.
 
     def __init__(self, path):
@@ -178,8 +179,12 @@ class CornerDefinitionStore:
         self.path = Path(path)
         self._items = None
         self._tracks = {}
+        self._automatic = self._live_automatic = {}
+        self._carried = {}
         self._lock = threading.RLock()
         self._live = ({}, {})
+        self.names_version = 0  # one more each time the driver settles the numbers of a track
+        self._releases = {}
 
     def prepare_live(self):
         """Warm the read-only view before starting the SDK reader."""
@@ -197,7 +202,77 @@ class CornerDefinitionStore:
                     index[str(identity[0]), str(identity[3]), str(identity[6] or '')] = definitions
             except (TypeError, ValueError):
                 continue
-        self._live = index, self._tracks.copy()
+        self._carried = self._carry_names()
+        self._releases = self._same_circuits()
+        self._live = index, {**self._carried, **self._tracks}
+        self._live_automatic = self._automatic
+
+    def _same_circuits(self):
+        """Every other id under which exactly this circuit and layout has been driven, newest first."""
+        layouts = {}
+        for key, definitions in self._items.items():
+            try:
+                _, _, _, track_id, _, name, config, _, length = json.loads(key)
+                length = float(length)
+                if name and str(track_id).isdigit() and math.isfinite(length) and length > 0:
+                    layouts.setdefault((name, str(config or '')), {}).setdefault(str(track_id), []).append((length, definitions))
+            except (TypeError, ValueError):
+                continue
+        found = {}
+        for (_, config), releases in layouts.items():
+            for here, rows in releases.items():
+                same = [there for there, others in releases.items() if there != here and any(
+                    abs(a - b) <= .001 * a and self._same_corners(mine, {'points': [{'pct': d['apex_pct']} for d in theirs or ()]})
+                    for a, mine in rows for b, theirs in others)]
+                if same:
+                    found[here, config] = tuple(sorted(same, key=int, reverse=True))
+        return found
+
+    def releases(self, track_id, track_config):
+        """No file access: published together with the live view."""
+        return self._releases.get((str(track_id or ''), str(track_config or '')), ())
+
+    def _carry_names(self):
+        """Numbers the driver confirmed on an earlier release of exactly the same circuit.
+
+        iRacing gives a rescanned track a new id. Its name, layout and length
+        stay, and so does every corner. All of that must agree, and any number
+        the driver confirms on the new release itself comes first.
+        """
+        layouts = {}
+        for key, definitions in self._items.items():
+            try:
+                _, _, _, track_id, _, name, config, _, length = json.loads(key)
+                length = float(length)
+                if name and str(track_id).isdigit() and math.isfinite(length) and length > 0:
+                    layouts.setdefault(self._track_key(track_id, config), []).append(
+                        ((name, str(config or '')), length, definitions))
+            except (TypeError, ValueError):
+                continue
+        carried = {}
+        for key, cars in layouts.items():
+            if key in self._tracks:
+                continue
+            found = []
+            for other, saved in self._tracks.items():
+                lengths = [abs(there[1] - here[1]) / here[1] for there in layouts.get(other, ()) for here in cars
+                           if there[0] == here[0]]
+                if (saved.get('confirmed') and lengths and max(lengths) <= .001
+                        and any(self._same_corners(definitions, saved) for _, _, definitions in cars)):
+                    found.append((max(lengths), other, saved))
+            if len(found) == 1:  # two earlier releases with their own numbers leave no single answer
+                carried[key] = {**found[0][2], 'carried_from': found[0][1]}
+        return carried
+
+    @staticmethod
+    def _same_corners(definitions, saved):
+        """Nearly every confirmed corner is still there, and its slowest point has not moved."""
+        points = [p['pct'] for p in saved.get('points') or []]
+        if len(points) < 5 or not definitions:
+            return False
+        inside = sum(any(d['entry_pct'] - .004 <= p <= d['exit_pct'] + .004 for d in definitions) for p in points)
+        moved = sorted(min(abs(d['apex_pct'] - p) for d in definitions) for p in points)
+        return inside >= .8 * len(points) and moved[len(moved) // 2] <= .004
 
     def live_segments(self, car_id, track_id, track_config):
         """No file access or writer lock while telemetry owns the live lock."""
@@ -223,21 +298,31 @@ class CornerDefinitionStore:
     def _key(identity):
         return json.dumps(list(identity), ensure_ascii=False)
 
-    def _load(self):
+    def _load(self, *, for_update=False):
         if self._items is None:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-                self._items = dict(data["items"]) if data.get("version") == self.VERSION else {}
-                self._tracks = dict(data.get("tracks") or {}) if data.get("version") == self.VERSION else {}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if data.get("version") != self.VERSION:
+                    raise ValueError("코너 정의 파일 버전을 확인하세요.")
+                self._items, self._tracks = dict(data["items"]), dict(data.get("tracks") or {})
+                automatic = data.get("automatic")
+                self._automatic = dict(automatic) if isinstance(automatic, dict) else {}
+            except FileNotFoundError:
                 self._items, self._tracks = {}, {}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                if for_update:
+                    raise
+                return {}  # Retry the original on the next read, especially before a write.
             self._publish_live()
         return self._items
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"version": self.VERSION, "items": self._items, "tracks": self._tracks}, ensure_ascii=False), encoding="utf-8")
+        data = {"version": self.VERSION, "items": self._items, "tracks": self._tracks}
+        if self._automatic:
+            data["automatic"] = self._automatic
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         temporary.replace(self.path)
         self._publish_live()
 
@@ -250,20 +335,43 @@ class CornerDefinitionStore:
     def track_names(self, track_id, track_config):
         with self._lock:
             self._load()
-            return self._tracks.get(self._track_key(track_id, track_config)) if track_id else None
+            key = self._track_key(track_id, track_config)
+            return (self._tracks.get(key) or self._carried.get(key)) if track_id else None
 
-    def set_track_names(self, track_id, track_config, points):
+    def set_track_names(self, track_id, track_config, points, *, only_new=False):
         if not track_id:
             raise ValueError("트랙 ID가 없어 코너 번호를 저장할 수 없습니다.")
         with self._lock:
-            self._load()
+            self._load(for_update=True)
             previous = self._tracks
+            if only_new and self._track_key(track_id, track_config) in {**self._carried, **previous}:
+                return False
             self._tracks = previous.copy()
             self._tracks[self._track_key(track_id, track_config)] = {"confirmed": True, "points": points}
             try:
                 self._save()
             except Exception:
                 self._tracks = previous
+                raise
+            self.names_version += 1
+
+    def automatic_points(self, track_id, track_config):
+        """Numbers read off the official map without the driver. No file access; never shown as confirmed."""
+        return self._live_automatic.get(self._track_key(track_id, track_config)) or []
+
+    def confirmed(self, track_id, track_config):
+        """Has the driver settled the numbers of this layout, be it by leaving them empty? No file access."""
+        return bool((self._live[1].get(self._track_key(track_id, track_config)) or {}).get("confirmed"))
+
+    def set_automatic(self, track_id, track_config, points):
+        with self._lock:
+            self._load(for_update=True)
+            previous = self._automatic
+            self._automatic = {**previous, self._track_key(track_id, track_config): points}
+            try:
+                self._save()
+            except Exception:
+                self._automatic = previous
                 raise
 
     def names_for(self, definitions, track_id, track_config):
@@ -288,7 +396,7 @@ class CornerDefinitionStore:
 
     def put(self, identity, definitions):
         with self._lock:
-            items = self._load()
+            items = self._load(for_update=True)
             if self._key(identity) in items:
                 return
             key = self._key(identity)

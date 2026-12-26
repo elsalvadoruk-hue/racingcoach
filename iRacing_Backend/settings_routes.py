@@ -29,6 +29,15 @@ class SettingsRoutesServices:
     apply_recording_memory_saver: Callable[[bool], None] = lambda enabled: None
 
 
+def save_settings(values):
+    try:
+        return app_settings.save(values)
+    except ValueError as exc:
+        path = app_settings.settings_path()
+        raise HTTPException(status_code=422, detail=f"설정 파일이 손상되어 저장하지 못했습니다. {path} 파일의 이름을 바꾼 뒤 "
+                                                    "다시 저장하면 기본 설정에서 시작합니다.") from exc
+
+
 def register_routes(app, services: SettingsRoutesServices):
     performance_lock = threading.Lock()
 
@@ -39,7 +48,7 @@ def register_routes(app, services: SettingsRoutesServices):
     @app.put("/api/settings/performance")
     def put_performance(body: PerformanceSettingsBody):
         with performance_lock:
-            enabled = app_settings.save(body.model_dump())["recording_memory_saver"]
+            enabled = save_settings(body.model_dump())["recording_memory_saver"]
             services.apply_recording_memory_saver(enabled)
         return {"recording_memory_saver": enabled}
 
@@ -71,7 +80,7 @@ def register_routes(app, services: SettingsRoutesServices):
         for name, fallback in (("gcp_location", "global"), ("speech_region", "us")):
             if name in values and not values[name]:
                 values[name] = fallback
-        app_settings.save(values)
+        save_settings(values)
         services._reload_settings()
         return services.app_settings_view()
 

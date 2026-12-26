@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { practiceCommand } from '../lib/practiceCommand';
 import { Button } from './ui/button';
 import FocusMiniMap from './FocusMiniMap';
 import CornerDrillPanel from './CornerDrillPanel';
@@ -50,7 +51,16 @@ export default function PracticeCoach({ apiBase, filename, practice, coach, visu
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [choice, setChoice] = useState(0);
-  useEffect(() => { setView(practice); setError(''); }, [practice]);
+  const pending = useRef(null);
+  useEffect(() => {
+    setView(practice);
+    setError('');
+    setBusy(false);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [practice, filename, apiBase, selectedGame]);
   const hasGarage61 = (focusSets?.GARAGE61 || []).length > 0;
   const [sourcePick, setSourcePick] = useState(() => storedSource(selectedGame));
   useEffect(() => { setSourcePick(storedSource(selectedGame)); }, [selectedGame]);
@@ -64,13 +74,25 @@ export default function PracticeCoach({ apiBase, filename, practice, coach, visu
   }, [coach, focusSets, pickedSource]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const call = async (path, body) => {
-    setBusy(true); setError('');
+    if (pending.current) return null;
+    const token = new AbortController();
+    pending.current = token;
+    setBusy(true);
+    setError('');
     try {
-      const response = await fetch(`${apiBase}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || '요청을 처리하지 못했습니다.');
-      return data;
-    } catch (failure) { setError(failure.message); return null; } finally { setBusy(false); }
+      const data = await practiceCommand(token, `${apiBase}${path}`, 'POST', body);
+      return pending.current === token ? data : null;
+    } catch (failure) {
+      if (pending.current === token) setError(token.signal.aborted
+        ? '과제 변경 여부를 확인하지 못했습니다. 다시 시도하기 전에 이 파일을 다시 열어 과제를 확인해 주세요.'
+        : failure.message);
+      return null;
+    } finally {
+      if (pending.current === token) {
+        pending.current = null;
+        setBusy(false);
+      }
+    }
   };
   const start = async () => {
     const data = await call('/api/practice/start', focusSets ? { filename, focus_index: choice, source: pickedSource } : { filename, focus_index: choice });
@@ -221,7 +243,7 @@ export default function PracticeCoach({ apiBase, filename, practice, coach, visu
       ) : (
         <p className="text-sm text-muted-foreground">이번 주행에서는 고칠 만한 반복 손실을 찾지 못했습니다. 유효 랩을 몇 개 더 달려 보세요.</p>
       )}
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {(error || view?.error) && <p role="alert" className="text-sm text-destructive">{error || view.error}</p>}
       {(view?.followups || []).map((item) => <div key={item.task_id} className="flex flex-col gap-1 text-sm" data-testid="practice-followup">
         <p className="font-semibold">종료한 과제 재확인: {item.title}</p>
         <p>{item.check.summary}</p>

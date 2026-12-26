@@ -10,6 +10,38 @@ from precision_audio import LINES, wording
 
 
 class PrecisionAudioTests(unittest.TestCase):
+    def test_a_zero_fill_uses_the_existing_warning_only_if_a_longer_race_can_run_dry(self):
+        from test_local_question_details import sample, buttons
+        from local_question_answers import render
+        context = sample()
+        pit = context['pit_wall']
+        pit.update(fuel_next_stop_l=0., fuel_recommended_l=0, fuel_finish_shortfall_l=0.,
+                   finish_may_extend=True, fuel_extension_risk='SHORT',
+                   fuel_evidence={'state':'OBSERVED','verdict':'SUFFICIENT_IN_OBSERVED_RANGE'})
+        warning = wording('fuel_borderline')[1]
+        for topic in ('fuel_add', 'fuel_finish', 'fuel_save'):
+            self.assertEqual(render(topic, context, buttons())['spoken'][0], warning)
+        self.assertEqual(render('fuel_add', context, buttons())['spoken'][1].count('0리터'), 1)
+        self.assertNotIn(warning, render('fuel', context, buttons())['spoken'])
+        incomplete = buttons(Mock(side_effect=[FileNotFoundError(), 'clip']))
+        self.assertEqual(render('fuel_add', context, incomplete)['spoken'], [])
+        # The standard pack starts at 1 L. A built-in clip says zero instead.
+        spare = buttons(Mock(side_effect=['warning', FileNotFoundError(), 'zero']))
+        result = render('fuel_add', context, spare)
+        self.assertEqual((result['spoken'], result['parts']),
+                         ([warning, '추가 급유량은 0리터입니다.'], ['warning', 'zero']))
+        # Keep the caution on its own when that is missing too, and keep the exact amount on screen.
+        for detail in ('short', 'default'):
+            incomplete = buttons(Mock(side_effect=['warning', FileNotFoundError(), FileNotFoundError()]))
+            result = render('fuel_add', context, incomplete, detail=detail)
+            self.assertEqual(result['spoken'], [warning])
+            self.assertEqual(result['parts'], ['warning'])
+            self.assertIn('0리터', result['display'][1])
+            self.assertTrue(result['missing_audio'])
+            self.assertEqual(result['answer_evidence']['fuel_extension_risk'], 'SHORT')
+        pit['fuel_extension_risk'] = 'RESERVE'
+        self.assertNotIn(warning, render('fuel_add', context, buttons())['spoken'])
+
     def test_catalog_has_approved_short_words_in_both_styles(self):
         from radio_audio import fixed_catalog
         from race_radio import STATIC_CALLS

@@ -26,6 +26,16 @@ def context(run=RUN, **extra):
 
 
 class SessionLogTests(unittest.TestCase):
+    def test_old_optional_diagnostics_are_still_readable_with_the_session(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as archive:
+            archive.writestr('engineer/summary.json', '{"level":3}')
+            archive.writestr('engineer/events.jsonl', '{"stage":"start"}\n')
+            archive.writestr('session-health.json', '{"ticks":42}')
+        parts = session_log.read_extras(data.getvalue())
+        self.assertEqual(parts['session_health'], {'ticks': 42})
+        self.assertEqual(parts['engineer'], {'summary': {'level': 3}, 'events': [{'stage': 'start'}]})
+
     def test_timeout_links_only_later_progress_or_output_test_on_same_route(self):
         def row(status, t, attempt, route='default', **p):
             return dict(key='yellow', status=status, at=t, reason='playback_start_timeout' if status=='failed' else '',

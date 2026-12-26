@@ -346,17 +346,24 @@ class LongTermMemoryStore:
             schema_row = connection.execute(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()
-        database_bytes = self.path.stat().st_size if self.path.exists() else 0
-        wal_path = Path(f"{self.path}-wal")
-        shm_path = Path(f"{self.path}-shm")
-        wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
-        shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
+        # SQLite may unlink the WAL and shared-memory files as the last
+        # connection closes. Take one snapshot per file without an exists/stat race.
+        def file_size(path: Path) -> Optional[int]:
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return None
+
+        database_size = file_size(self.path)
+        database_bytes = database_size or 0
+        wal_bytes = file_size(Path(f"{self.path}-wal")) or 0
+        shm_bytes = file_size(Path(f"{self.path}-shm")) or 0
         return {
             "enabled": True,
             "provider": "LOCAL_SQLITE",
             "path": str(self.path),
             "directory": str(self.path.parent),
-            "exists": self.path.exists(),
+            "exists": database_size is not None,
             "size_bytes": database_bytes + wal_bytes + shm_bytes,
             "database_file_bytes": database_bytes,
             "wal_file_bytes": wal_bytes,

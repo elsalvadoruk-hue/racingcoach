@@ -48,6 +48,16 @@ def reports_enabled(reports, selections):
                 text = ' '.join(parts)
                 report = {**report, 'speech_parts': parts, 'speech_text': text, 'spoken_text': text,
                           'text': text, 'speech_specs': [report['speech_specs'][i] for i in keep]}
+                if report.get('fuel_guard'):
+                    guard = report['fuel_guard'].copy()
+                    phrases = {spec[1] for spec in report['speech_specs']}
+                    if not phrases.intersection(('pit_fuel_full', 'pit_fuel_add')):
+                        guard['litres'] = None
+                    if (guard.get('notice') == 'pit_two' and 'pit_two' in phrases
+                            and 'pit_rejoin' not in phrases and guard.get('detail', '').startswith('REJOIN:')):
+                        guard.update(notice='pit_countdown', detail='TWO')
+                        guard.pop('wheels', None)
+                    report['fuel_guard'] = guard
             report = {**report, 'alert_categories': list(dict.fromkeys(names[i] for i in keep))}
         elif not allowed(category(report['key']), pitwall=selections):
             continue

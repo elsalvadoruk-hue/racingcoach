@@ -105,6 +105,20 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIsNone(result["reference_throttle"])
         self.assertIsNone(api.comparison_input_channels({}, None, 0)["target_gear"])
 
+    def test_scan_preserves_mixed_case_recent_files_and_literal_directory_names(self):
+        recorded = self.directory / 'session [2]'
+        recorded.mkdir()
+        mixed, older = recorded / 'last.IbT', recorded / 'before.ibt'
+        for i, path in enumerate((older, mixed, recorded / '.incomplete.ibt', recorded / 'notes.ibt.log')):
+            path.write_bytes(b'ibt')
+            os.utime(path, (1700000000 + i,) * 2)
+        (recorded / 'folder.ibt').mkdir()
+        with patch.object(api, 'TELEMETRY_DIRS', [recorded, recorded / 'gone', recorded]):
+            self.assertEqual(api.list_ibt_files(None), [mixed, older])
+            self.assertEqual(api.list_ibt_files(1), [mixed])
+            self.assertEqual(api.list_ibt_files(0), [])
+            self.assertEqual(api.resolve_telemetry_file('before.ibt'), older)
+
     def test_single_valid_lap_visible_and_partial(self):
         path = self.directory / "single.ibt"
         path.write_bytes(b"dummy")
@@ -183,6 +197,40 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(evidence["canonical_setup_changes"][0]["candidate_value"], 6)
         self.assertEqual(evidence["conditions"]["differences"]["track_temp_c"], {"baseline": 25, "candidate": 27})
 
+    def test_disappearing_sqlite_sidecars_do_not_disable_memory_status(self):
+        store = api.LongTermMemoryStore(self.directory / 'memory.sqlite3')
+        stat = Path.stat
+        exists = Path.exists
+        sidecars = {Path(f'{store.path}{suffix}') for suffix in ('-wal', '-shm')}
+
+        def vanished(path, *args, **kwargs):
+            if path in sidecars:
+                raise FileNotFoundError(path)
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, 'exists', lambda p: p in sidecars or exists(p)), \
+                patch.object(Path, 'stat', vanished), patch.object(api, 'memory_store', store):
+            info = api.memory_runtime_info()
+        self.assertTrue(info['enabled'])
+        self.assertTrue(info['exists'])
+        self.assertGreater(info['database_file_bytes'], 0)
+        self.assertEqual(info['size_bytes'], info['database_file_bytes'])
+
+    def test_disappearing_reference_does_not_lose_remaining_csv_files(self):
+        present, gone = self.directory / 'present.csv', self.directory / 'gone.csv'
+        for path in (present, gone):
+            path.write_text('x', encoding='utf-8')
+        original_stat = Path.stat
+
+        def vanish(path, *args, **kwargs):
+            if path == gone:
+                raise FileNotFoundError(path)
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(api, 'EXTERNAL_REFERENCE_DIR', self.directory), \
+                patch.object(Path, 'is_file', lambda p: True), patch.object(Path, 'stat', vanish):
+            self.assertEqual(api._external_reference_paths(), [present])
+
     def test_database_context_closes_connection_and_rolls_back_failures(self):
         store = api.LongTermMemoryStore(self.directory / "isolated.sqlite3")
         with store._connect() as connection:
@@ -198,7 +246,8 @@ class ReliabilityTests(unittest.TestCase):
 
     def exploration_fixture(self):
         analyzer = api.TelemetryAnalyzer.__new__(api.TelemetryAnalyzer)
-        analyzer.telemetry = type("Telemetry", (), {"setup": {"Chassis": {"Rear": {"ArbBlades": "3"}}}})()
+        analyzer.telemetry = type("Telemetry", (), {"setup": {"Chassis": {"Rear": {"ArbBlades": "3"}}},
+            "metadata": {"game": "iracing", "car_path": "porsche9922cup"}})()
         analyzer.valid_laps = [object()]
         request = api.AnalyzeRequest(feedback_phase="ENTRY", feedback_speed="HIGH", feedback_symptom="UNDERSTEER")
         corners = [{"id": "C1", "label": "Corner 1", "target": {"min_speed_kph": 180, "peak_brake": .4}}]
@@ -246,7 +295,8 @@ class ReliabilityTests(unittest.TestCase):
     def test_stability_exploration_respects_boundaries_and_existing_evidence(self):
         _, request, feedback = self.exploration_fixture()
         request = request.model_copy(update={"feedback_symptom": "OVERSTEER", "feedback_speed": "LOW"})
-        result = api.setup_exploration_candidate(request, {"rear_arb_blades": 3}, feedback, 1, set())
+        result = api.setup_exploration_candidate(request, {"rear_arb_blades": 3}, feedback, 1, set(),
+            identity={"game": "iracing", "car_path": "porsche9922cup"})
         self.assertEqual(result["candidate"]["value"], 2)
         self.assertTrue(result["candidate"]["validator"]["passed"])
         result = api.setup_exploration_candidate(request, {"rear_arb_blades": 1}, feedback, 1, set())

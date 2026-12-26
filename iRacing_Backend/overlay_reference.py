@@ -64,7 +64,8 @@ def finite(value):
 def live_request(view):
     identity, sample = view.get('identity') or {}, view.get('snapshot') or {}
     wetness = finite(sample.get('track_wetness'))
-    wet = None if wetness is None or not 1 <= wetness <= 7 else wetness > 1
+    from reference_conditions import observed_weather
+    wet = observed_weather({'track_wetness_code': wetness}) if wetness in range(1, 8) else None
     tire = finite(sample.get('tire_compound'))
     best = finite(sample.get('lap_best_s'))
     game = identity.get('game') or 'iracing'
@@ -603,16 +604,25 @@ class OverlayReference:
             return None, {'state': 'DISABLED', 'message': 'Garage61 자동 수집 꺼짐'}
         if self.clock() < self.network_retry_at:
             return None, {'state': 'RATE_LIMIT', 'message': 'Garage61 요청 제한 · 대기 중'}
-        cache = (g61.load_json(self.directory/'garage61_api_content_cache.json') or
-                 g61.load_json(self.directory/'live/content-cache.json'))
-        cars = cache.get('cars') or self._json('cars', token).get('items', [])
+        shared = g61.load_json(self.directory/'garage61_api_content_cache.json')
+        path = self.directory/'live/content-cache.json'
+        cache = g61.load_json(path)
+        def lookup(name, platform_id):
+            for source in (shared, cache):
+                for item in source.get(name) or []:
+                    if str(item.get('platform_id')) == platform_id:
+                        return item
+            if not self._active(key):
+                return None
+            items = self._json(name, token).get('items', [])
+            if items and self._active(key):
+                cache[name] = items
+                g61.atomic_json_write(path, cache)
+            return next((item for item in items if str(item.get('platform_id')) == platform_id), None)
+        car = lookup('cars', context['car_platform_id'])
         if not self._active(key):
             return None, {}
-        tracks = cache.get('tracks') or self._json('tracks', token).get('items', [])
-        if not cache and self._active(key):
-            g61.atomic_json_write(self.directory/'live/content-cache.json', {'cars': cars, 'tracks': tracks})
-        car = next((item for item in cars if str(item.get('platform_id')) == context['car_platform_id']), None)
-        track = next((item for item in tracks if str(item.get('platform_id')) == context['track_platform_id']), None)
+        track = lookup('tracks', context['track_platform_id'])
         if not car or not track:
             return None, {'state': 'UNAVAILABLE', 'message': 'Garage61 차량·레이아웃 매칭 없음'}
         merged = {}

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import UserManual from './IracingManual';
+import LmuManual from './LmuManual';
 import { LMU_SECTIONS } from './helpLmu';
 import LmuWorkspacePanel from '../desktop/LmuWorkspacePanel';
 
@@ -65,9 +66,21 @@ test('energy explains the pit-wall values and that its voice is still off, witho
 test('the default iRacing manual retains its heading, twenty-one chapters and empty hint', () => {
   render(<UserManual onNavigate={jest.fn()} />);
   expect(screen.getByRole('heading', { name: '기능별 사용법' })).toBeVisible();
-  expect(screen.getByText(/2.0.3 데스크톱 화면 기준입니다/)).toBeVisible();
+  expect(screen.getByText(/2\.9\.1 데스크톱 화면 기준입니다/)).toBeVisible();
   expect(screen.getByText(/기능을 사용하려면 IBT 파일을 선택하세요/)).toBeVisible();
   expect(within(screen.getByRole('navigation', { name: '매뉴얼 목차' })).getAllByRole('link')).toHaveLength(21);
   expect(screen.getByRole('heading', { name: '20. 실시간 오버레이: 게임 위 페달 그래프' })).toBeVisible();
   expect(screen.queryByRole('heading', { name: titles[0] })).not.toBeInTheDocument();
 });
+
+test.each([['iRacing', UserManual], ['LMU', LmuManual]])(
+  '%s help keeps the pit wall available without a recording', (game, Manual) => {
+    const onNavigate = jest.fn();
+    render(<Manual hasAnalysis={false} onNavigate={onNavigate} />);
+    expect(screen.queryByText(/개인 엔지니어/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: '사용 가이드 검색' }), { target: { value: '경기 중 레이스 피트월' } });
+    const section = screen.getByRole('article', { name: '사용 매뉴얼' });
+    expect(within(section).getByRole('heading', { name: /경기 중 레이스 피트월/ })).toBeVisible();
+    fireEvent.click(within(section).getByRole('button', { name: '레이스 피트월 열기' }));
+    expect(onNavigate).toHaveBeenCalledWith('live-coach');
+  });

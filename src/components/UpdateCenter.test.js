@@ -171,3 +171,46 @@ test('voice progress is shown while downloading and can be stopped', async () =>
     expect(fetcher).toHaveBeenLastCalledWith('http://api/api/update/voice/stop', { method: 'POST' });
   } finally { jest.useRealTimers(); }
 });
+
+test.each(['offline', 'hung'])('restart releases the dialog after 30 seconds when %s', async failure => {
+  jest.useFakeTimers();
+  try {
+    const fetcher = jest.fn().mockImplementationOnce(() => reply({ app: app({ available: true, latest: newer, staged: '1.5.0' }), voice: voice() }))
+      .mockImplementationOnce(() => reply({ restarting: true }))
+      .mockImplementation(() => failure === 'offline' ? Promise.reject(new Error('offline')) : new Promise(() => {}));
+    render(<UpdateCenter apiBase="" fetcher={fetcher} />);
+    await settle();
+    await act(async () => screen.getByRole('button', { name: '지금 다시 시작해서 적용' }).click());
+    expect(screen.getByRole('button', { name: '나중에' })).toBeDisabled();
+    for (let i = 0; i < 21; i++) await act(async () => { jest.advanceTimersByTime(1500); });
+    expect(screen.getByRole('button', { name: '나중에' })).toBeEnabled();
+    expect(screen.getByText(failure === 'offline' ? /아직 업데이트를 적용하는 중/ : /아직 꺼지지 않았습니다/)).toBeVisible();
+    expect(screen.queryByText(/창을 닫고 다시 실행/)).toBeNull();   // closing it would stop a running installation
+    await act(async () => screen.getByRole('button', { name: '나중에' }).click());
+    expect(screen.queryByRole('dialog')).toBeNull();
+  } finally { jest.useRealTimers(); }
+});
+
+test.each([[20, ''], [45, ''], [150, ''], [45, 'while one request hangs']])('the page still follows a restart that takes %s seconds %s', async (seconds, hangs) => {
+  jest.useFakeTimers();
+  try {
+    let asked = 0, down = false, hung = false;
+    const started = { app: app({ available: true, latest: newer, staged: '1.5.0' }), voice: voice() };
+    const fetcher = jest.fn((url, { method } = {}) => {
+      if (method === 'POST') { down = true; return reply({ restarting: true }); }
+      if (!down) return reply(started);
+      asked += 1;
+      if (hangs && Date.now() - began > 31000 && !hung) { hung = true; return new Promise(() => {}); }
+      return Date.now() - began < seconds * 1000 ? Promise.reject(new Error('offline')) : reply({ ...started, app: app() });
+    });
+    const { result } = renderHook(() => useUpdateStatus('', fetcher));
+    await settle();
+    const began = Date.now();
+    await act(() => result.current.startRestart());
+    for (let i = 0; i < seconds + 6; i++) await act(async () => { jest.advanceTimersByTime(1000); });
+    // Same version after the restart: this answer proves that the check was still going on.
+    expect(result.current.error).toMatch(/업데이트가 적용되지 않았습니다/);
+    expect(result.current.restarting).toBe(false);
+    expect(asked).toBeGreaterThan((seconds - (hangs ? 10 : 0)) / 2);
+  } finally { jest.useRealTimers(); }
+});

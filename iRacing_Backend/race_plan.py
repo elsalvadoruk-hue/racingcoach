@@ -6,8 +6,10 @@ from statistics import median
 from race_call_audio import BY_WORDING, CALLS, FUEL_TARGETS
 from race_corner_cost import CornerCosts, coast_combinations, num
 from race_encounters import RaceEncounters
+from race_result import next_incident_limit
 from pit_cycle import PitCycles
 from fuel_defence import FuelDefence
+from fuel_projection import no_stop_laps, pending_refill
 from race_strategy_clips import pit_cycle_words
 from radio_policy import quiet_window, speech_seconds
 from live_pit import stall_estimate
@@ -16,16 +18,53 @@ from live_pit import stall_estimate
 def fuel_plan(view, combinations, mandatory):
     use, fuel, remaining, tank = (num(view.get(k)) for k in
                                   ('fuel_l_per_lap','fuel_l','remaining_laps','tank_capacity_l'))
-    if (not use or fuel is None or not remaining or remaining<=.3 or not tank
+    uninterrupted = num(no_stop_laps(view))
+    if (not use or fuel is None or not remaining or remaining<=.3 or not tank or not uninterrupted
+            or pending_refill(view) and not mandatory
+            or view.get('fuel_quantity_status', 'CURRENT') != 'CURRENT'
             or (view.get('fuel_observed_laps') or 0)<2 or view.get('fuel_save_mode')=='off'):
         return {}
     if view.get('finish_may_extend'):
+        # The zero-litre warning uses the unrounded demand. Do not tell a
+        # driver who has been saving to resume normal pace while it applies.
+        if view.get('fuel_extension_risk') in ('SHORT', 'RESERVE'):
+            return {}
         remaining += 1
     reserve = (view.get('fuel_reserve_l') or 0) if view.get('fuel_save_mode')=='reserve' else 0
-    required = max(0.,use*remaining+reserve-fuel)
-    if required < .015:
+    # A route eliminating the last stop must also cover any distance
+    # previously lost to service. An uncertain extra crossing can be
+    # that same lap. The measured goal already includes the chosen reserve.
+    distance = max(remaining, uninterrupted)
+    need = num(view.get('fuel_goal_required_l'))
+    if need is None:
+        goal = num(view.get('fuel_goal_distance_laps'))
+        need = use * goal if goal else use * uninterrupted + reserve
+    deficit = need + use * (distance - uninterrupted) - fuel
+    # The live goal already uses the unrounded fuel profile. Even a small
+    # positive deficit cannot release a driver who has been saving.
+    if deficit <= 1e-9:
         return {'secured':True}
-    stops = max(ceil(required/tank), mandatory or 0)
+    if deficit < .015:
+        return {}
+    if view.get('finish_may_extend') and view.get('fuel_recommended_l') == 0:
+        # The possible extra lap rules out a guarantee. Pricing a fuel
+        # service that is not on the plan would also give a false pace cue.
+        return {}
+    required = max(0.,use*remaining+reserve-fuel)
+    stops = max(1, ceil(required/tank), mandatory or 0)
+    rate,rule = view.get('fuel_rate_lps'),view.get('pit_rule')
+    seconds = num(view.get('fuel_seconds_per_litre'))
+    if seconds and 1/6 - .000001 <= seconds <= 5.:
+        rate = 1 / seconds
+    wait = num(view.get('pit_fuel_wait_s'))
+    tires = view.get('tyre_decision')
+    if view.get('game') == 'iracing' and 'pit_tyres_ordered' in view:
+        # The user's actual selection controls the stop. A suggestion to
+        # keep tyres does not cancel an existing order to replace them.
+        order = view['pit_tyres_ordered']
+        if type(order) is not bool:
+            return {}
+        tires = 'change' if order else 'keep'
     best = None
     for saving,cost,route in combinations:
         # Use only the opportunities that remain on this lap.
@@ -33,11 +72,16 @@ def fuel_plan(view, combinations, mandatory):
         reduced = max(0.,required-saving*laps)
         future = max(ceil(reduced/tank),mandatory or 0)
         eliminated = stops-future
-        if (saving>=use or cost<=0 or laps==0 or eliminated and (mandatory is None or
-                view.get('game')=='lmu' and (future or (view.get('energy_laps') or 0)<remaining))):
+        driven = remaining if future else distance
+        if not future and (view.get('fuel_save_feasible') is False
+                           or 'fuel_save_target_l_per_lap' in view and not view['fuel_save_target_l_per_lap']
+                           or saving * int(driven) + 1e-9 < deficit):
             continue
-        rate,rule = view.get('fuel_rate_lps'),view.get('pit_rule')
-        tires = view.get('tyre_decision')
+        if future and required < .015:
+            continue
+        if (saving>=use or cost<=0 or laps==0 or eliminated and (mandatory is None or
+                view.get('game')=='lmu' and (future or (view.get('energy_laps') or 0)<driven))):
+            continue
         earned = 0.
         if eliminated:
             # A manual total or automatic total already includes the service. Don't count it twice.
@@ -50,7 +94,7 @@ def fuel_plan(view, combinations, mandatory):
                 transit = num(view.get('pit_transit_loss_s'))
                 if future!=1 or not transit or not rate or tires!='keep':
                     continue
-                earned = transit+required/rate-stall_estimate(reduced,rate,False,rule)
+                earned = transit+required/rate-stall_estimate(reduced,rate,False,rule,wait)
             elif loss:
                 earned = loss
             else:
@@ -59,16 +103,16 @@ def fuel_plan(view, combinations, mandatory):
             if (view.get('game')=='lmu' or not rate or stops!=1 or tires not in ('keep','change')
                     or tires=='change' and rule not in ('CONCURRENT','SEQUENTIAL')):
                 continue
-            before = stall_estimate(required,rate,tires=='change',rule)
-            after = stall_estimate(reduced,rate,tires=='change',rule)
+            before = stall_estimate(required,rate,tires=='change',rule,wait)
+            after = stall_estimate(reduced,rate,tires=='change',rule,wait)
             earned = before-after
-        driving_cost = cost*ceil(remaining)
+        driving_cost = cost*ceil(driven)
         net = earned-driving_cost
         if best is None or net>best['net_s']:
             best = dict(cue='save_stop' if eliminated else 'save_fill', route=route,
                         saving_lap_l=round(saving,3), target_lap_l=round(use-saving,3),
                         pit_gain_s=round(earned,2), driving_cost_s=round(driving_cost,2),
-                        net_s=round(net,2),remaining_laps=round(remaining,2),stops_saved=eliminated)
+                        net_s=round(net,2),remaining_laps=round(driven,2),stops_saved=eliminated)
     if best and best['net_s'] <= 1.:
         best.update(cue='normal_pace',route=[])
     return best or {}
@@ -191,6 +235,16 @@ class RacePlan:
         self.previous_brake=b
         return self.auto_zones
 
+    def _pit_goals(self, live):
+        options = live.plan_options if live.plan_options.get('run') == live.run_id else {}
+        floor = options.get('mandatory')
+        official = num(live.radio.metadata.get('mandatory_pit_stops'))
+        if official is not None:
+            floor = max(floor or 0, official)
+        if floor is not None:
+            floor = max(0, floor - self.confirmed_stops)
+        return options.get('pit_lap'), floor
+
     def ingest(self,live,s,race,now):
         self.audio_seconds = getattr(live.radio,'prepared_seconds',None)
         t,p,lap = (num(s.get(k)) for k in ('session_time','distance_pct','lap_number'))
@@ -251,14 +305,9 @@ class RacePlan:
         self.next_evaluation = t+ .95
         pit = live._pit_view(s,max(live.fuel_history) if live.fuel_history else None,
                              len(live.fuel_history),**live.race_options)
-        configured = live.plan_options
-        target = configured.get('pit_lap') if configured.get('run')==live.run_id else None
-        floor = configured.get('mandatory') if configured.get('run')==live.run_id else None
-        official = num(meta.get('mandatory_pit_stops'))
-        if official is not None:
-            floor = max(floor or 0,official)
-        if floor is not None:
-            floor=max(0,floor-self.confirmed_stops)
+        if 'fuel_quantity_status' in pit:
+            live.pit_wall.observe_fuel_plan(pit, s)
+        target, floor = self._pit_goals(live)
         history_stamp = (lap,getattr(live,'race_profile_key',None),self.corners.geometry,
                          s.get('track_wetness'),s.get('tire_compound'),round(s.get('track_temp_c') or 0))
         signature = (history_stamp,self.corners.revision,self.historical.revision)
@@ -276,7 +325,9 @@ class RacePlan:
         remaining = num(pit.get('remaining_laps'))
         distance = self.distance_to_planned_stop(target, lap, p, remaining)
         target_active = distance is not None
-        urgent_fuel = reach is not None and (pit.get('fuel_finish_shortfall_l') or 0)>.1 and reach-(1-p)<1+live.pit_wall.BOX_MARGIN_LAPS
+        tail, rate = num(pit.get('fuel_remaining_lap_l')), num(pit.get('fuel_l_per_lap'))
+        to_line = tail/rate if tail is not None and rate and rate > 0 else 1-p
+        urgent_fuel = reach is not None and (pit.get('fuel_finish_shortfall_l') or 0)>.1 and reach-to_line<1+live.pit_wall.BOX_MARGIN_LAPS
         saving_percent = live.pit_wall.finish_save_percent(pit, s, live.fuel_feedback)
         saving_to_flag = saving_percent is not None
         if urgent_fuel and saving_to_flag and (ready := getattr(live, 'finish_save_audio_ready', None)):
@@ -321,7 +372,7 @@ class RacePlan:
                 choices.insert(0,(opt['cue'],(lap,opt['zone']),opt['label']))
         planned_now = target_active and target==lap
         automatic = not target_active and not saving_to_flag and pit.get('stops_needed') and reach is not None and reach<=2.3
-        if (not fuel_pending and not override and (planned_now or automatic) and reach is not None
+        if (not pit.get('pit_entry_passed') and not fuel_pending and not override and (planned_now or automatic) and reach is not None
                 and reach>=1+(location-p)%1+.15 and (live.game!='lmu' or ve is not None and ve>=1+(location-p)%1+.15)
                 and (planned_now or plan.get('cue')!='save_stop') and (num(pit.get('remaining_laps')) or 0)>1+(location-p)%1):
             decision=self.traffic.rejoin(pit,s,self.corners.zones)
@@ -330,7 +381,7 @@ class RacePlan:
                 choices.insert(0,(key,lap,f'지금 복귀 간격 {a:.1f}초 · 다음 랩 {b:.1f}초'))
                 result.update(rejoin_call=key,rejoin_now_s=a,rejoin_later_s=b)
         pace=num(pit.get('pace_s'))
-        limit,points=num(meta.get('incident_limit')),num(s.get('incidents'))
+        points=num(s.get('incidents')); limit=next_incident_limit(meta,points)
         if pace:
             for zone,row in self.corners.limits.items():
                 if 4<=(row['entry']-p)%1*pace<=12:
@@ -347,7 +398,7 @@ class RacePlan:
                     choices.insert(0,(key,(zone,key),f"{row['label']} · 최근 이득 {row['gain']:.2f}초" if 'gain' in row else row['label']))
         if has_traffic and live.radio.traffic_enabled:
             choices=[(key,token,'') for key,token in self.traffic.calls]+choices
-        plan_known = configured.get('run') == live.run_id
+        plan_known = live.plan_options.get('run') == live.run_id
         defence = self.fuel_defence.choice(s, pit, live.fuel_feedback, floor,
                                            plan_known and not (target_active or urgent_fuel or urgent_energy), now)
         if defence:
@@ -408,6 +459,31 @@ class RacePlan:
         if override in delivered:
             return [*countdown, 've_need_stop', 've_save', 've_lap'] if live.game == 'lmu' else countdown
         return countdown if result.get('rejoin_call') in delivered else []
+
+    def pending_valid(self, live, item, now):
+        """Recheck a release from fuel saving against the latest scoring clock."""
+        key, token = item
+        s = live.radio.latest
+        if not self.valid(key, token, now, s):
+            return False
+        if key not in ('fuel_secured', 'normal_pace'):
+            return True
+        # Scoring and plan selection are each about 1 Hz but need not be
+        # in phase. A new crossing can change risk even at the same 0 L.
+        if s.get('fuel_recheck'):
+            return False
+        pit = live._pit_view(s, max(live.fuel_history, default=None), len(live.fuel_history),
+                             include_class_cars=False, **live.race_options)
+        if not pit.get('active') or pit.get('fuel_quantity_status') != 'CURRENT':
+            return False
+        _, floor = self._pit_goals(live)
+        if pit.get('planned_stop_before_finish'):
+            floor = max(1, floor or 0)
+        plan = fuel_plan(pit, self.curves, floor)
+        if key == 'fuel_secured':
+            return bool(plan.get('secured'))
+        return (plan.get('cue') == key and
+                live.pit_wall.finish_save_percent(pit, s, live.fuel_feedback) is None)
 
     def valid(self,key,token,now,s):
         choice=self.choices.get(key)

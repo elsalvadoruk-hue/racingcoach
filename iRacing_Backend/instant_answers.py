@@ -114,6 +114,9 @@ def instant_answer(text, context, live=None):
         left, laps = number(snapshot.get('session_time_remaining_s')), number(snapshot.get('session_laps_remaining'))
         if laps is not None and 1 <= laps <= 200 and '랩' in compact:
             return 'spotter', [sentence('laps_left', laps=laps)]
+        if left is not None and 0 < left < 60:
+            from radio_audio import SHORT_TIME
+            return 'spotter', [SHORT_TIME]
         if left is not None and 60 <= left < 86400 and left // 60 < 600:
             return 'spotter', [sentence('time_left', min=left // 60)]
         return None

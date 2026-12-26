@@ -28,6 +28,8 @@ def fuel_caveat(topic, view):
     """Only derived fuel answers need a consumption caveat, never tank litres."""
     if topic not in ('fuel_range', 'fuel_average', 'fuel_finish', 'fuel_add', 'fuel_save'):
         return None
+    if topic in ('fuel_finish', 'fuel_add', 'fuel_save') and view.get('fuel_extension_risk') == 'SHORT':
+        return wording('fuel_borderline')
     evidence = view.get('fuel_evidence') or {}
     if evidence.get('state') == 'PROVISIONAL':
         return wording('fuel_provisional')

@@ -39,12 +39,99 @@ def buttons(read=None):
 
 
 class RichQuestionAnswersTests(unittest.TestCase):
-    def test_shortage_and_recommended_fill_are_distinct_without_adding_reserve_twice(self):
+    def test_different_finish_distances_only_speak_the_service_quantity(self):
+        context = sample()
+        context['pit_wall'].update(fuel_no_stop_longer=True, fuel_no_stop_laps=12.95,
+                                   remaining_laps=11.95, fuel_finish_shortfall_l=4.35,
+                                   fuel_next_stop_l=2.25, fuel_recommended_l=3)
+        for detail in ('default', 'short', 'explain', 'short_explain'):
+            with self.subTest(detail=detail):
+                result = render('fuel_finish', context, buttons(), detail=detail)
+                self.assertIn('부족', result['spoken'][0])
+                for surface in ('display', 'spoken'):
+                    words = ' '.join(result[surface])
+                    self.assertNotRegex(words, r'(?<![\d.])5리터')
+                    self.assertEqual(words.count('3리터'), 1)
+                self.assertEqual(result['answer_evidence']['remaining_laps'], 12.95)
+        # A missing recording must not turn the larger, no-stop shortage
+        # into an order or remove the fixed warning.
+        result = render('fuel_finish', context, buttons(Mock(side_effect=['warning', FileNotFoundError()])))
+        self.assertEqual(result['parts'], ['warning'])
+        self.assertNotIn('리터', result['spoken'][0])
+        self.assertIn('3리터', result['display'][-1])
+        context['pit_wall'].update(fuel_evidence={'verdict':'BORDERLINE'})
+        self.assertEqual(render('fuel_finish', context, buttons())['spoken'][0].count('부족 가능'), 1)
+
+    def test_only_the_recommended_fill_is_spoken_when_the_shortage_excludes_reserve(self):
         result = render('fuel_finish', sample(), buttons())
         self.assertEqual(len(result['spoken']), 2)
-        self.assertIn('2리터', result['spoken'][0])
+        self.assertIn('부족', result['spoken'][0])
+        self.assertNotIn('리터', result['spoken'][0])
         self.assertIn('4리터', result['spoken'][1])
+        self.assertEqual(result['answer_evidence']['fuel_finish_shortfall_l'], 2)
         self.assertEqual(result['answer_evidence']['fuel_next_stop_l'], 3.25)
+
+    def test_borderline_no_stop_range_is_never_paired_with_the_shorter_serviced_distance(self):
+        context = sample()
+        context['pit_wall'].update(fuel_no_stop_longer=True, fuel_no_stop_laps=12.95,
+            remaining_laps=11.95, finish_laps_to_go=12, fuel_laps=12.13, fuel_finish_shortfall_l=2.45,
+            fuel_next_stop_l=.35, fuel_recommended_l=1, fuel_evidence={'verdict':'BORDERLINE'})
+        for detail in ('default', 'short', 'explain', 'short_explain'):
+            result = render('fuel_finish', context, buttons(), detail=detail)
+            self.assertIn('부족 가능', result['spoken'][0])
+            self.assertIn('1리터', result['spoken'][1])
+            self.assertEqual(' '.join(result['spoken']).count('부족 가능'), 1)
+            if detail in ('default', 'short'):
+                self.assertEqual(len(result['spoken']), 2)
+            self.assertNotIn('12랩 남', ' '.join(result['display']))
+            self.assertEqual(result['answer_evidence']['remaining_laps'], 12.95)
+        context['pit_wall']['fuel_next_stop_l'] = None
+        warning = render('fuel_finish', context, buttons())['spoken']
+        self.assertEqual(len(warning), 1)
+        self.assertIn('부족 가능', warning[0])
+
+    def test_a_missing_standard_warning_must_not_leave_only_the_order(self):
+        def read(item, role, text):
+            if '부족' in text:
+                raise FileNotFoundError()
+            return 'clip'
+        for longer in (False, True):
+            context = sample()
+            context['pit_wall'].update(fuel_evidence={'verdict':'SHORT'}, fuel_no_stop_longer=longer)
+            for detail in ('default', 'short'):
+                with self.subTest(longer=longer, detail=detail):
+                    result = render('fuel_finish', context, buttons(read), detail=detail)
+                    self.assertTrue(result['missing_audio'])
+                    self.assertIn('4리터', ' '.join(result['display']))
+                    self.assertFalse(result['spoken'])
+                    self.assertFalse(result['parts'])
+
+    def test_named_fill_cannot_outlive_a_missing_caveat(self):
+        context = sample()
+        def read(item, role, text):
+            if '부족 가능' in text or '잠정' in text:
+                raise FileNotFoundError()
+            return 'clip'
+        for evidence in ({'verdict':'BORDERLINE'}, {'state':'PROVISIONAL'}):
+            context['pit_wall']['fuel_evidence'] = evidence
+            answer = render('fuel_finish', context, buttons(read))
+            self.assertTrue(answer['missing_audio'])
+            self.assertFalse(answer['spoken'])
+            self.assertIn('4리터', ' '.join(answer['display']))
+
+    def test_each_caveat_is_loaded_once_and_a_missing_order_keeps_the_warning(self):
+        for evidence, count in (({'verdict':'BORDERLINE'}, 2), ({'state':'PROVISIONAL'}, 3)):
+            context = sample()
+            context['pit_wall']['fuel_evidence'] = evidence
+            read = Mock(return_value='clip')
+            answer = render('fuel_finish', context, buttons(read))
+            self.assertEqual(len(answer['spoken']), count)
+            self.assertEqual(read.call_count, count)
+            read = Mock(side_effect=['clip'] * (count-1) + [FileNotFoundError()])
+            missing = render('fuel_finish', context, buttons(read))
+            self.assertEqual(missing['display'], answer['display'])
+            self.assertEqual(missing['spoken'], answer['spoken'][:-1])
+            self.assertIn('부족', missing['spoken'][-1])
 
     def test_missing_recommended_audio_does_not_silence_known_shortage(self):
         result = render('fuel_finish', sample(), buttons(Mock(side_effect=['short', FileNotFoundError()])))
@@ -137,6 +224,19 @@ class RichQuestionAnswersTests(unittest.TestCase):
         self.assertIn('2.5리터', result['spoken'][1])
         self.assertEqual(result['answer_evidence']['feasibility'], 'not_guaranteed')
         self.assertIn(SHORT_LINES['fuel_target_only'], result['display'])
+
+    def test_saving_and_finish_evidence_use_the_distance_without_the_stop(self):
+        from local_question_details import evidence
+        context = sample()
+        context['pit_wall'].update(remaining_laps=11.95, fuel_no_stop_longer=True,
+                                   fuel_no_stop_laps=12.95, fuel_finish_shortfall_l=3.85,
+                                   fuel_l_per_lap=3., fuel_target_l_per_lap=2.702)
+        context['snapshot']['fuel_l'] = 35.
+        for topic in ('fuel_finish', 'fuel_save'):
+            self.assertEqual(evidence(topic, context)['remaining_laps'], 12.95)
+        fill = evidence('fuel_add', context)
+        self.assertEqual(fill['remaining_laps'], 11.95)
+        self.assertEqual(fill['fuel_no_stop_laps'], 12.95)
 
     def test_target_is_floored_without_increasing_a_marginal_fuel_goal(self):
         context = sample()

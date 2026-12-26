@@ -9,7 +9,7 @@ from analysis_models import AnalyzeRequest, SessionMode, session_policy
 
 from analysis_config import EXTERNAL_REFERENCE_MIN_DECISION, VISUAL_GRID_POINTS
 from analysis_numeric import comparison_input_channels, contiguous_groups, nearest_index, round_or_none, visualization_indices
-from setup_analysis import comparison_items, extract_setup_summary, make_adjustment, ride_aero_items, setup_decision_items, setup_exploration_candidate
+from setup_analysis import arb_adjustment, comparison_items, extract_setup_summary, make_adjustment, ride_aero_items, setup_decision_items, setup_exploration_candidate
 from closed_loop_coach import session_objective_items
 from racing_geometry import gps_path
 
@@ -151,6 +151,7 @@ class SetupAnalysis:
         feedback: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         setup = extract_setup_summary(self.telemetry.setup)
+        identity = getattr(self.telemetry, "metadata", {})
         label = classification["label"]
         confirmed: list[dict[str, Any]] = []
         experimental: list[dict[str, Any]] = []
@@ -192,18 +193,17 @@ class SetupAnalysis:
         elif repeated_patterns:
             rear_arb = setup.get("rear_arb_blades")
             if rear_arb is not None:
-                adjustment = make_adjustment(
+                adjustment = arb_adjustment(identity, 1,
                     setting="rear_arb_blades",
                     label="Rear ARB blades",
                     original=float(rear_arb),
-                    value=float(rear_arb) + 1.0,
                     unit="blade",
                     confidence=min(0.68, float(policy["setup_confidence_cap"])),
                     evidence="복수 유효 랩에서 조향량 증가 대비 요 응답 저하가 같은 코너에 반복됨",
                     tradeoff="저속 탈출 트랙션과 연석 순응성이 감소할 수 있음",
                     validation="리어 ARB를 1단계만 올리고 동일 코너의 조향효율·최저속도·스로틀 복귀를 A/B 비교",
                 )
-                if adjustment.get("validator", {}).get("passed"):
+                if adjustment and adjustment.get("validator", {}).get("passed"):
                     adjustment.update(
                         {
                             "tier": "CONFIRMED_TEST",
@@ -229,11 +229,10 @@ class SetupAnalysis:
             if rear_arb is not None and mean_loss >= 0.03:
                 confidence = 0.38 + 0.16 * min(1.0, ratio) + min(0.06, mean_loss * 0.35)
                 confidence = min(float(policy["setup_confidence_cap"]), confidence, 0.60)
-                adjustment = make_adjustment(
+                adjustment = arb_adjustment(identity, 1,
                     setting="rear_arb_blades",
                     label="Rear ARB blades",
                     original=float(rear_arb),
-                    value=float(rear_arb) + 1.0,
                     unit="blade",
                     confidence=confidence,
                     evidence=(
@@ -243,7 +242,7 @@ class SetupAnalysis:
                     tradeoff="회전성이 좋아질 수 있으나 저속 탈출 트랙션과 연석 순응성이 감소할 수 있음",
                     validation="확정 변경이 아니라 실험 후보입니다. 리어 ARB를 1단계만 올려 같은 코너와 전체 랩을 A/B 비교",
                 )
-                if adjustment.get("validator", {}).get("passed"):
+                if adjustment and adjustment.get("validator", {}).get("passed"):
                     adjustment.update(
                         {
                             "tier": "EXPERIMENTAL",
@@ -291,7 +290,7 @@ class SetupAnalysis:
         experimental.extend(external_candidates)
 
         exploration = setup_exploration_candidate(
-            request, setup, feedback or {}, len(self.valid_laps),
+            request, setup, feedback or {}, len(self.valid_laps), identity=identity,
             occupied_settings={str(item.get("setting")) for item in confirmed + experimental},
         )
         if exploration.get("candidate"):

@@ -96,6 +96,7 @@ function RuntimeBridge({ host, children }) {
     else if (key === 'armed' && value !== host.armed && (!value || speech.available)) await host.prepare();
     else if (key === 'mode' && host.phase === 'idle') host.setMode(value);
     else if (key === 'speak') host.setSpeak(value);
+    else if (key === 'wallSpeak') host.setWallSpeak(value);
     else if (key === 'volume') audio.changeVolume(value / 100);
     else if (key === 'muted' && value !== audio.muted) audio.toggleMute();
     else if (key === 'rate') audio.changeRate(value);

@@ -1,5 +1,3 @@
-// LMU manual content. Energy examples stay absent until the measured unit and
-// backend phrases are ready; the current raw-capture stage does not enable calls.
 export const LMU_SECTIONS = [
   { id: 'differences', title: '1. iRacing과 다른 점', blocks: [
     '2.6.5 안정성 개선: 견인은 준비된 음성으로 알리고 남은 시간은 화면에서 확인합니다. 빠진 음성 받기는 손상된 공개 음원도 검사·복구하며 취소할 수 있습니다. 질문의 주어·부정이나 피트 수량이 모호하면 추측하지 않고 전체 문장을 다시 말하도록 안내합니다. 같은 주행 파일의 동시 분석은 읽은 내용을 공유하고, 기록 중 바뀐 파일은 종료 뒤 다시 열어 주세요. 설정 → 업데이트에서 2.6.5를 받은 뒤 다시 시작해서 적용하세요.',

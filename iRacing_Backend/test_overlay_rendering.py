@@ -169,5 +169,70 @@ class FooterRenderingTests(unittest.TestCase):
         self.assertEqual(app.text.call_args.args[2], '앞차 접근 · 1.8 → 0.7초')
 
 
+class DrivingControlFooterTests(unittest.TestCase):
+    def render(self, item, scale=1.):
+        from scripts.overlay_rendering import OverlayRendering
+        app = OverlayRendering()
+        app.scale_x = app.scale_y = app.scale = scale
+        app.live_labels = {}
+        app.canvas = Mock()
+        app.background_canvas = Mock()
+        app.text = Mock()
+        app.font = lambda size, bold=False: Mock(measure=lambda s: round(len(s)*size*scale))
+        app.draw_control_recommendation(dict(id='advice', shown_at=0, **item))
+        return ' '.join(c.args[2] for c in app.text.call_args_list)
+
+    def test_abs_observation_never_looks_like_a_target(self):
+        from control_recommendations import ControlRecommendations
+        item = ControlRecommendations().choose(
+            [dict(control='abs', action='observe', screen_only=True)],
+            dict(abs_setting=4), {}, 10.)
+        line = self.render(item)
+        self.assertIn('ABS 현재 4', line)
+        self.assertIn('변경 권장 없음', line)
+        self.assertNotIn('→', line)
+        self.assertNotIn('관측 근거', line)
+        line = self.render(dict(item, current=None))
+        self.assertNotIn('현재 4', line)
+        self.assertNotIn('→', line)
+
+    def test_corner_trial_keeps_target_and_return_value_ahead_of_long_corner(self):
+        for scale in (.7, 1., 2.):
+            for key, name, now, value, unit in [('abs','ABS',4,5,''), ('tc','TC',7,6,''),
+                                                ('brake_bias','BB',51.25,51.5,'%')]:
+                corner = '아주 긴 코너 이름 ' * 10
+                card = dict(control=key, timing='corner', initial=now, target=value, call=corner,
+                            action=key, text=corner+' 시험', level='B', return_if_worse=now)
+                line = self.render(card, scale)
+                self.assertIn(name, line)
+                self.assertIn(f'{now:g}{unit} → {value:g}{unit}', line)
+                self.assertIn('시험', line)
+                self.assertIn(f'{now:g}{unit} 복귀', line)
+                self.assertNotIn(corner, line)
+
+    def test_corner_observation_and_aborted_trial_have_distinct_labels(self):
+        item = dict(control='abs', timing='corner', initial=4, call='6번 코너',
+                    text='6번 코너 제동 때 반대 조향이 반복됐습니다.', target=None, action='observe', level='A')
+        line = self.render(item)
+        self.assertIn('변경 권장 없음', line)
+        self.assertIn('반대 조향', line)
+        self.assertNotIn('→', line)
+        line = self.render(dict(item, action='stop', target=3, level='B'))
+        self.assertIn('시험 중단', line)
+        self.assertIn('4 → 3', line)
+        self.assertIn('복귀', line)
+
+    def test_reserved_pit_value_and_direction_only_setup_are_not_observations(self):
+        item = dict(name='좌전 공기압', control='pressure_lf', timing='pit', setup=True, state='reserved',
+                    unit='kPa', current=158, target=160)
+        line = self.render(item)
+        self.assertIn('예약 완료', line)
+        self.assertIn('158kPa → 160kPa', line)
+        line = self.render(dict(item, timing='live', name='앞 ARB', target=None, direction='부드럽게'))
+        self.assertIn('부드럽게', line)
+        self.assertNotIn('변경 권장 없음', line)
+        self.assertNotIn('→', line)
+
+
 if __name__ == '__main__':
     unittest.main()

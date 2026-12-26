@@ -10,6 +10,20 @@ from telemetry_repository import TelemetryRepository
 
 
 class RepositoryRetentionTests(unittest.TestCase):
+    def test_nested_shared_arrays_cycles_and_growth_are_counted_once(self):
+        root = np.zeros(120, dtype=np.uint8)
+        other = np.arange(40, dtype=np.int64)
+        derived = {'parts': [{'raw': root[10:40]}, (root[1:], other[4:15])], 'scalar': 1.0}
+        derived['cycle'] = derived
+        cache = {'channels_alias': root[2:4], 'derived': derived}
+        parsed = SimpleNamespace(channels={'speed': root}, _analysis_cache=cache)
+        expected = root.nbytes + other.nbytes
+        self.assertEqual(TelemetryRepository._array_bytes(parsed), expected)
+        derived['parts'].append({'metrics': np.zeros(13, dtype=np.uint8)})
+        self.assertEqual(TelemetryRepository._array_bytes(parsed), expected + 13)
+        del derived['parts'][1]
+        self.assertEqual(TelemetryRepository._array_bytes(parsed), root.nbytes + 13)
+
     def test_byte_budget_pins_target_and_reference_then_releases_old_selection(self):
         with TemporaryDirectory() as directory:
             def parse(path):

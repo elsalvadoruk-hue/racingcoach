@@ -31,6 +31,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from audit_git import BUNDLED_RADIO, private_asset
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "iRacing_Backend"))
 import app_update  # noqa: E402
@@ -106,18 +108,21 @@ def make_app(root: Path, out: Path, allow_dirty: bool = False) -> Path:
                            capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     if dirty and not allow_dirty:
         raise ValueError("커밋하지 않은 변경이 있습니다. 릴리스 태그와 같은 내용이 되도록 커밋한 뒤 만드세요.")
-    from make_share_copy import bundled_bridge_files, is_race_audio, tire_reader_files, validate_source_file
+    from make_share_copy import bundled_bridge_files, exclude_program_file, tire_reader_files, validate_source_file
     bridges = bundled_bridge_files(root) + tire_reader_files(root)
-    committed = git_files(root)
+    committed = [name for name in git_files(root) if not exclude_program_file(name)]
     check_local_python_dependencies(root, committed)
     missing = sorted(set(bridges) - set(committed))
     if missing:
         raise ValueError("LMU 사전 빌드·타이어 오버레이 파일을 먼저 Git에 추가하세요: " + ", ".join(missing))
-    names = [name for name in committed if not name.replace('\\', '/').lower().startswith('runtime/')] + sorted(path.relative_to(root).as_posix() for path in (root / "build").rglob("*") if path.is_file())
+    built = (path.relative_to(root).as_posix() for path in (root / "build").rglob("*") if path.is_file())
+    sources = {name for name in committed if not name.replace('\\', '/').lower().startswith('runtime/')}
+    names = sorted(sources.union(name for name in built if not exclude_program_file(name)))
     target = out / app_update.APP_ASSET.format(version=version)
-    names = sorted({name for name in names if not is_race_audio(name)})
     for name in names:
         validate_source_file(root / name, root)
+        if name in BUNDLED_RADIO and make_patch.digest(root / name) != BUNDLED_RADIO[name]:
+            raise ValueError(f'내장 안내 음원이 승인한 파일과 다릅니다: {name}')
     out.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
     with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -252,10 +257,15 @@ def make_voice(version: str, files: dict[str, str], read, out: Path, previous: d
     old_files, old_chunks = (previous or {}).get("files", {}), (previous or {}).get("chunks", {})
     entries, chunks, fresh = {}, {}, []
     for path in sorted(files):
+        if private_asset(path):
+            raise ValueError('배포할 수 없는 개인 파일 또는 모델이 음성 경로에 있습니다.')
         entry = old_files.get(path)
         if entry and entry[0] == files[path] and entry[2] in old_chunks:
             entries[path] = entry
             chunks[entry[2]] = old_chunks[entry[2]]
+        elif (path.startswith("iRacing_Backend/spotter_audio/") and
+              files.get(path.replace("iRacing_Backend/", "data/", 1)) == files[path]):
+            continue  # Legacy alias duplicated in the installable public list.
         else:
             if not path.startswith(app_update.VOICE_PREFIXES) or '..' in path.split('/'):
                 raise ValueError(f"앱이 설치할 수 없는 새 음성 경로입니다: {path}")
@@ -293,7 +303,7 @@ def make_voice(version: str, files: dict[str, str], read, out: Path, previous: d
     for name in (app_update.VOICE_LIST.format(version=version), app_update.VOICE_LATEST):
         (out / name).write_text(json.dumps(listing, separators=(",", ":")), encoding="utf-8")
     used = sum(entry[1] for entry in entries.values())
-    return {"new_pieces": [path.name for path in written], "new_clips": len(fresh), "reused_clips": len(files) - len(fresh),
+    return {"new_pieces": [path.name for path in written], "new_clips": len(fresh), "reused_clips": len(entries) - len(fresh),
             "pieces": len(chunks), "piece_bytes": sum(item["bytes"] for item in chunks.values()), "clip_bytes": used}
 
 

@@ -30,6 +30,8 @@ import sys
 import tempfile
 import zipfile
 
+from audit_git import BUNDLED_RADIO, FALLBACK_FOLDER, forbidden_path, private_asset
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "iRacing_Backend"))
 import app_settings  # noqa: E402
@@ -41,7 +43,7 @@ ROOT_FOLDERS = ("src", "public", "build", "manual")
 BACKEND_SKIP = ("gcp-key.json", "garage61_api_token.txt")
 SCRIPTS = ("launch_app.py", "install_ui.py", "serve_ui.py", "prepare_radio_audio.py", "test_launch_app.py", "make_share_copy.py", "make_patch.py", "read_coach_log.py", "read_timing_log.py",
            # 설치.bat and 실행.bat pick a supported Python through this.
-           "find_python.bat",
+           "find_python.bat", "audit_git.py",
            "review_short_radio.py", "short-radio-review.html", "open_short_radio_review.bat",
            # The web settings tab and the driving overlay run this window process.
            "tire_overlay.py", "overlay_sample.py", "overlay_trace.py", "overlay_celebration.py", "overlay_demo_data.py",
@@ -85,6 +87,31 @@ def bundled_bridge_files(root: Path) -> list[str]:
             for path in (bundle / "manifest.json", bundle / "lmu_native_bridge.dll")]
 
 
+def retired_program_file(name: str) -> bool:
+    path = name.replace('\\', '/').casefold()
+    # Existing radio tests import the shared lap fixtures in this module.
+    if path == 'iracing_backend/test_engineer_variation.py':
+        return False
+    return path in {
+        'iracing_backend/requirements_engineer.txt', 'iracing_backend/test_corner_mark_button.py',
+        'scripts/engineer_previews.py', 'scripts/drive_audit/engineer.py',
+        'src/components/radiobuttonsettings.mark.test.jsx',
+        'src/lib/radioonset.js', 'src/lib/radioonset.test.js', 'src/lib/radiousage.js', 'src/lib/radiousage.test.js',
+        'manual/개인-엔지니어.md', 'manual/개인-무전-확장-기획.md',
+    } or path.startswith(('iracing_backend/engineer_', 'iracing_backend/test_engineer_',
+                          'src/components/engineer/', 'src/components/personalengineer.',
+                          'src/usepersonalengineer.', 'src/lib/engineerplayer.', 'src/lib/engineerreview.'))
+
+
+def exclude_program_file(name: str) -> bool:
+    """Old installations can retain files after an in-place update.
+
+    Apply the same exclusions to the share, built UI, app ZIP and manual patch.
+    Published voice caches are selected separately by their manifest.
+    """
+    return retired_program_file(name) or (name not in BUNDLED_RADIO and forbidden_path(name))
+
+
 def backend_files(root: Path) -> list[str]:
     """Plan the explicit backend files, including verified runtime resources."""
     bridges = bundled_bridge_files(root)
@@ -93,14 +120,19 @@ def backend_files(root: Path) -> list[str]:
     for path in sorted(backend.iterdir()) if backend.is_dir() else []:
         if path.is_file() and path.name not in BACKEND_SKIP and (
                 path.suffix == ".py" or path.name.startswith("requirements") or path.name in ("lmu_native_bridge.cpp", "sensevoice_model.json")):
-            names.append(path.relative_to(root).as_posix())
+            name = path.relative_to(root).as_posix()
+            if not exclude_program_file(name):
+                names.append(name)
     names += bridges + tire_reader_files(root)
     for name in names:
         validate_source_file(root / name, root)
     if (backend / 'live_damage.py').is_file():
-        from live_damage import DAMAGE_AUDIO_FALLBACKS
-        for key in DAMAGE_AUDIO_FALLBACKS:
-            names.append(f'iRacing_Backend/radio_fallbacks/{key}.ogg')
+        for name, sha in BUNDLED_RADIO.items():
+            if name.startswith(FALLBACK_FOLDER):
+                validate_source_file(root / name, root)
+                if hashlib.sha256((root / name).read_bytes()).hexdigest() != sha:
+                    raise ValueError(f'내장 안내 음원이 승인한 파일과 다릅니다: {name}')
+                names.append(name)
     for name in names:
         validate_source_file(root / name, root)
     return names
@@ -125,7 +157,7 @@ def tire_reader_files(root: Path) -> list[str]:
         'dash_locator', 'multi_dash_locator', 'vehicle_dash', 'window_visibility',
         'snapshot', 'lmu_source', 'advisor', 'coaching', 'performance', 'color_state', 'voice_audio', 'targets', 'history', 'log_export',
         'glyphs', 'digit_model', 'installed', 'pressure_advice', 'weather_panel', 'stint_wear',
-        'pressure_floor', 'pressure_jump')]
+        'pressure_floor', 'pressure_jump', 'recent_observations')]
     manifest = package / 'samples/gt3_dash/sources.json'
     listing = json.loads(manifest.read_text(encoding='utf-8'))
     if len(listing.get('vehicles', [])) != 13:
@@ -251,12 +283,6 @@ iRacing 기본 위치(문서\\iRacing\\telemetry)의 주행 파일은 자동으�
 """
 
 
-def is_race_audio(name: str) -> bool:
-    path = Path(name.replace('\\', '/').lower())
-    return path.parts[:2] in (('public', 'race-radio'), ('build', 'race-radio')) and path.suffix in (
-        '.mp3', '.wav', '.ogg', '.opus', '.m4a', '.flac')
-
-
 def validate_tree_target(source: Path, target: Path) -> None:
     source, target = source.resolve(), target.resolve()
     if target.is_relative_to(source) or source.is_relative_to(target):
@@ -297,6 +323,16 @@ def tree_files(source: Path, skip=lambda path: False) -> list[Path]:
     return files
 
 
+def share_files(folder: Path) -> list[Path]:
+    """Check an existing share before reading it for a ZIP, patch or public file list."""
+    files = sorted(tree_files(folder))
+    for path in files:
+        name = path.relative_to(folder).as_posix()
+        if private_asset(name) or retired_program_file(name):
+            raise ValueError('공유본에 배포할 수 없는 개인 파일, 모델 또는 이전 버전 전용 파일이 있습니다.')
+    return files
+
+
 def copy_tree(source: Path, target: Path, skip=lambda path: False) -> int:
     validate_tree_target(source, target)
     count = 0
@@ -323,6 +359,8 @@ def copy_public_voice_assets(root: Path, out: Path, folders: dict[str, Path]) ->
     _, files = source.required()
     clips = 0
     for name, expected in files.items():
+        if private_asset(name):
+            raise ValueError('공개 음성 목록에 배포할 수 없는 개인 파일 또는 모델이 있습니다.')
         origin, target = source.target(name), destination.target(name)
         if origin is None or target is None:
             raise ValueError('공유본에 연결되지 않은 음성 경로입니다: ' + name)
@@ -446,7 +484,7 @@ def zip_share(out: Path) -> Path:
     import make_patch
     target = out.with_name(out.name + ".zip")
     partial = target.with_name(target.name + ".part")
-    files = sorted(tree_files(out))
+    files = share_files(out)
     with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in files:
             stored = path.suffix.lower() in make_patch.STORED   # already compressed: mp3, png, fonts
@@ -463,7 +501,7 @@ def share_source_state(root: Path, include_audio: bool = False) -> tuple[dict, d
     names = {name for name in ROOT_FILES if (root / name).exists()}
     for name in ROOT_FOLDERS:
         names.update(path.relative_to(root).as_posix() for path in tree_files(root / name)
-                     if not is_race_audio(path.relative_to(root).as_posix()))
+                     if not exclude_program_file(path.relative_to(root).as_posix()))
     names.update(backend_files(root))
     names.update('scripts/' + name for name in SCRIPTS)
     names.add('scripts/assets/podium-trophies.png')
@@ -515,7 +553,7 @@ def main() -> int:
             if (ROOT / name).exists() or (ROOT / name).is_symlink():
                 validate_source_file(ROOT / name, ROOT)
         for name in ROOT_FOLDERS:
-            tree_files(ROOT / name, skip=lambda path: is_race_audio(path.relative_to(ROOT).as_posix()))
+            tree_files(ROOT / name, skip=lambda path: exclude_program_file(path.relative_to(ROOT).as_posix()))
         backend_files(ROOT)
         for name in SCRIPTS:
             validate_source_file(ROOT / 'scripts' / name, ROOT)
@@ -548,7 +586,7 @@ def prepare_share(out: Path, published: Path, stage: Path, args, initial: tuple)
             shutil.copy2(ROOT / name, out / name)
     for name in ROOT_FOLDERS:
         print(f"{name}/ 복사 중...", flush=True)
-        copy_tree(ROOT / name, out / name, skip=lambda path: is_race_audio(path.relative_to(ROOT).as_posix()))
+        copy_tree(ROOT / name, out / name, skip=lambda path: exclude_program_file(path.relative_to(ROOT).as_posix()))
     copy_backend(ROOT, out)
     (out / "scripts").mkdir()
     for name in SCRIPTS:

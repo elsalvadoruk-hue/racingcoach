@@ -12,6 +12,10 @@ import { useAnalysisProgress } from '../desktop/AnalysisProgress';
 import { LAST_SESSION_KEY, readDesktopReferenceSource } from './desktopSelection';
 import { isSelectableRecording } from '../lib/recordingFiles';
 
+// /api/files normally returns size and mtime rather than the SSE signature.
+const recordingStamp = file => JSON.stringify(file?.file_signature || file?.signature ||
+  (file ? [file.size_bytes, file.modified_at] : null));
+
 export function useAnalysisWorkspace() {
   const game = 'iracing';
   const ownerEpochRef = useRef(0);
@@ -91,6 +95,9 @@ export function useAnalysisWorkspace() {
     if (selectedIdentityRef.current !== filename) {
       ownerEpochRef.current += 1; promptRef.current = null; intentRef.current = null; setModeChangePrompt(null);
       waitingFileRef.current = '';
+      setPendingReferences(null);
+      setExternalReferences([]);
+      setExternalReferenceStatus(null);
       selectedIdentityRef.current = filename;
     }
     selectedFileRef.current = filename; setSelectedFileState(filename);
@@ -174,8 +181,11 @@ export function useAnalysisWorkspace() {
     if (!owner() || (current && !current()) || ticket !== filesRequestRef.current) return nextFiles;
     const previousFile = filesRef.current.find(file => file.name === selectedFileRef.current);
     const nextFile = nextFiles.find(file => file.name === selectedFileRef.current);
-    if (previousFile && JSON.stringify(previousFile.file_signature || previousFile.signature || null) !== JSON.stringify(nextFile?.file_signature || nextFile?.signature || null)) {
-      ownerEpochRef.current += 1; analysisRequestRef.current.controller?.abort(); adopt?.();
+    if (previousFile && recordingStamp(previousFile) !== recordingStamp(nextFile)) {
+      setPendingReferences(null);
+      setExternalReferences([]);
+      setExternalReferenceStatus(null);
+      ownerEpochRef.current += 1; analysisRequestRef.current.controller?.abort(); setLoading(false); adopt?.();
     }
     filesRef.current = nextFiles;
     if (promptRef.current && !promptRef.current.current()) { promptRef.current = null; setModeChangePrompt(null); }
@@ -333,12 +343,14 @@ export function useAnalysisWorkspace() {
     }
   }, [captureOwner]);
 
+  const collectorStartRef = useRef(0);
   const startGarage61Collection = useCallback(async (filename = null, force = false, issuedOwner = null) => {
     if (!workspaceMounted.current) return null;
     const effectiveFilename = filename || selectedFileRef.current || '';
     const owner = issuedOwner || captureOwner();
-    const current = () => owner() && selectedFileRef.current === effectiveFilename;
-    if (!effectiveFilename || !current()) return null;
+    if (!effectiveFilename || !owner() || selectedFileRef.current !== effectiveFilename) return null;
+    const ticket = ++collectorStartRef.current;
+    const current = () => owner() && selectedFileRef.current === effectiveFilename && ticket === collectorStartRef.current;
     setGarage61CollectorLoading(true);
     try {
       const payload = await requestJson('/api/garage61/collector/start', {
@@ -364,7 +376,7 @@ export function useAnalysisWorkspace() {
       }));
       return null;
     } finally {
-      if (current()) setGarage61CollectorLoading(false);
+      if (workspaceMounted.current && ticket === collectorStartRef.current) setGarage61CollectorLoading(false);
     }
   }, [captureOwner]);
 
@@ -420,6 +432,7 @@ export function useAnalysisWorkspace() {
       referenceSelectionOverride = undefined,
       onFailure = null,
       authorize = null,
+      approveReplacement = null,
     } = {}) => {
       if (authorize && !authorize()) return null;
       const owner = captureOwner();
@@ -459,7 +472,7 @@ export function useAnalysisWorkspace() {
           ? 'AGGREGATE' : chosenReferenceMode;
         const effectiveMode = automaticMode !== 'LOCAL' && requestedReferences.length ? automaticMode : 'LOCAL';
         const effectiveExternalReferences = effectiveMode === 'LOCAL' ? [] : effectiveMode === 'SINGLE' ? requestedReferences.slice(0, 1) : requestedReferences;
-        if (chosenReferenceMode !== effectiveMode) setReferenceMode(effectiveMode);
+        if (chosenReferenceMode !== effectiveMode || referenceModeOverride) setReferenceMode(effectiveMode);
         const fileEntry = filesRef.current.find((item) => item.name === effectiveFilename);
         const storedModes = storedModesForFile(fileEntry);
         const shouldPersist = persistMemory === null
@@ -511,7 +524,7 @@ export function useAnalysisWorkspace() {
           ...(requestIntent.referenceRange ? { reference_sample_range: requestIntent.referenceRange } : {}),
           ...(pipeline === 'workspace/comparison' ? { reference_selection: referenceSelection, reference_mode: effectiveMode,
             ...(referenceSelection !== 'AUTO' && referenceFilename ? { reference_filename: referenceFilename } : {}) } : {}) };
-        if (!isCurrent() || (authorize && !authorize())) return null;
+        if (!isCurrent() || (approveReplacement && !approveReplacement())) return null;
         const response = await requestJson(pipeline === 'workspace/comparison' ? '/api/workspace/comparison' : '/api/analyze', {
           signal: controller.signal, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         const payload = pipeline === 'workspace/comparison' ? response.analysisResult : response;
@@ -710,7 +723,7 @@ export function useAnalysisWorkspace() {
     setSessionMode(nextMode); setPitRule(nextPitRule);
     setTargetLap(''); setReferenceLap(''); setTargetLapManual(false); setReferenceLapManual(false);
     await runAnalysis({ filename: approvedFilename, sessionModeOverride: nextMode, pitRuleOverride: nextPitRule,
-      persistMemory: true, replaceMemoryMode: replaceExistingMode, forceAutoLaps: true, authorize: approval });
+      persistMemory: true, replaceMemoryMode: replaceExistingMode, forceAutoLaps: true, approveReplacement: approval });
   };
   const handleSessionModeChange = async nextMode => {
     if (!selectedFileRef.current || loading) return;
@@ -756,7 +769,7 @@ export function useAnalysisWorkspace() {
       return payload;
     }
     const recommended = (payload.recommended_selection || []).slice(0, payload.display_limit || payload.max_selection || 9);
-    if (filename && recommended.length) setPendingReferences(recommended);
+    setPendingReferences(filename && recommended.length ? recommended : null);
     return payload;
   };
 
@@ -769,9 +782,17 @@ export function useAnalysisWorkspace() {
     await loadGarage61CollectorStatus(filename, owner);
   }, !initialLoading);
 
+  const applyOwner = captureOwner();
   const applyExternalReferences = async () => {
+    if (!applyOwner() || activeTrialRef.current) return;
+    const available = new Set(externalReferences.filter(file => file.usable !== false && file.compatible !== false).map(file => file.name));
+    if (selectedExternalReferences.some(name => !available.has(name))) {
+      setError('현재 주행과 맞는 Garage61 랩을 다시 선택해 주세요.');
+      return;
+    }
     await runAnalysis({
       includeAI: false,
+      referenceModeOverride: selectedExternalReferences.length > 1 ? 'AGGREGATE' : selectedExternalReferences.length ? 'SINGLE' : 'LOCAL',
       externalReferencesOverride: selectedExternalReferences,
     });
   };

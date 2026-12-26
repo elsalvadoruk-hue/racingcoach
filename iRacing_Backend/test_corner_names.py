@@ -1,5 +1,6 @@
 """Official turn numbers: map fitting, suggestions, confirmation, and their use in analysis and on the radio."""
 from dataclasses import replace
+import json
 import math
 import tempfile
 import unittest
@@ -157,6 +158,44 @@ class ConfirmationTests(unittest.TestCase):
             writer.result()
             self.assertTrue(api.live_corner_definitions(identity)[0]['call'])
             self.assertIsNone(api.live_corner_definitions(dict(identity, track_config='GP')))
+
+    CORNERS = .1, .2, .35, .5, .7, .9
+
+    def release(self, track_id, *, name='Road', config='Full', length=6414, corners=CORNERS, car='car'):
+        self.store.put((car, 'p', 'n', track_id, 'tp', name, config, 'v1', length), segments(*corners))
+
+    def test_a_new_release_of_the_same_circuit_keeps_the_confirmed_numbers(self):
+        points = [dict(pct=p + .001, number=str(i)) for i, p in enumerate(self.CORNERS, 1)]
+        self.release('18')
+        self.store.set_track_names('18', 'Full', points)
+        self.release('596', length=6412, car='other')
+        for store in (self.store, CornerDefinitionStore(self.path)):
+            store.prepare_live()
+            definitions, names = store.live_segments('other', '596', 'Full')
+            self.assertEqual([names[d['id']]['number'] for d in definitions], list('123456'))
+            self.assertEqual(store.names_for(definitions, '596', 'Full'), names)
+            self.assertTrue(store.track_names('596', 'Full')['confirmed'])
+        saved = json.loads(self.path.read_text('utf8'))
+        self.assertEqual(list(saved['tracks']), ['["18", "Full"]'])  # worked out, never written as confirmed
+        # The driver's own numbers on the new release come first.
+        self.store.set_track_names('596', 'Full', [dict(pct=.1, number='9')])
+        self.assertEqual([n['number'] for n in self.store.live_segments('other', '596', 'Full')[1].values()], ['9'])
+
+    def test_any_real_difference_leaves_a_circuit_without_numbers(self):
+        self.release('18')
+        self.store.set_track_names('18', 'Full', [dict(pct=p, number='1') for p in self.CORNERS])
+        moved = tuple(p + .02 for p in self.CORNERS)
+        for i, other in enumerate((dict(name='Other'), dict(config='Short'), dict(length=6380), dict(corners=moved),
+                                   dict(corners=self.CORNERS[:3])), 600):
+            self.release(str(i), **other)
+            self.assertIsNone(self.store.track_names(str(i), other.get('config', 'Full')), other)
+        self.release('lmu-track-road')
+        self.assertIsNone(self.store.track_names('lmu-track-road', 'Full'))
+        # Two earlier releases with their own numbers do not agree on one answer.
+        self.release('19')
+        self.store.set_track_names('19', 'Full', [dict(pct=p, number='2') for p in self.CORNERS])
+        self.release('700')
+        self.assertIsNone(self.store.track_names('700', 'Full'))
 
     def test_failed_save_is_not_published_even_on_repeated_warmup(self):
         self.store.put(('car', 'p', 'n', '523', 'tp', 'tn', '', 'v1', 7000), segments(.1, .4))

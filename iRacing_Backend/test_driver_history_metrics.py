@@ -27,13 +27,13 @@ class DriverHistoryMetricsTests(unittest.TestCase):
         self.assertEqual(checked['driving']['support'],result['driving']['support'])
         self.assertEqual(checked['laps'][0]['sample_range'],[0,10])
         self.assertEqual(checked['lap_quality']['completed_laps'][0]['sample_range'],[0,10])
-        self.assertEqual(result['calculation_version'],'observed-metrics-v5')
+        self.assertEqual(result['calculation_version'],'observed-metrics-v6')
 
     def test_v5_and_v4_require_incidents_and_lap_quality_and_legacy_stays_legacy(self):
         from driver_history import _metrics,DriverHistoryStore
         from test_driver_history import source
         result=build_observation_metrics(self.telemetry(),self.observation())
-        for version in ('observed-metrics-v4','observed-metrics-v5'):
+        for version in ('observed-metrics-v4','observed-metrics-v5','observed-metrics-v6'):
             for absent in ('incidents','lap_quality'):
                 value=copy.deepcopy(result);value['calculation_version']=version
                 if version.endswith('v4'): value.pop('observation_contract_version')
@@ -250,7 +250,7 @@ class DriverHistoryMetricsTests(unittest.TestCase):
                 original = copy.deepcopy(telemetry.channels)
                 result = build_observation_metrics(telemetry, self.observation())
                 driving, lap = result['driving'], result['laps'][0]
-                self.assertEqual(result['calculation_version'], 'observed-metrics-v5')
+                self.assertEqual(result['calculation_version'], 'observed-metrics-v6')
                 self.assertEqual(driving['status'], 'PARTIAL')
                 self.assertEqual(driving['replay_status'], 'UNKNOWN')
                 self.assertIn('REPLAY_STATE_UNAVAILABLE', driving['reason_codes'])
@@ -457,7 +457,7 @@ class DriverHistoryMetricsTests(unittest.TestCase):
         telemetry.channels.pop('IsReplayPlaying')
         after = build_observation_metrics(telemetry, self.observation(), start_idx=6)
         joined = merge_observation_metrics(before, after)
-        self.assertEqual(joined['calculation_version'], 'observed-metrics-v5')
+        self.assertEqual(joined['calculation_version'], 'observed-metrics-v6')
         self.assertEqual(joined['driving']['status'], 'PARTIAL')
         self.assertEqual(joined['driving']['replay_status'], 'UNKNOWN')
         self.assertEqual(joined['driving']['intervals'], [[0., .4], [.6, 1.]])

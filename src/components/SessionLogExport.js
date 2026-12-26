@@ -94,7 +94,7 @@ export default function SessionLogExport({ apiBase, visible = true }) {
     {notice && <p role="status" className="mt-3 text-sm text-foreground">{notice}</p>}
     {error && <p role="alert" className="mt-3 text-sm text-warning">{error}</p>}
     {sending && <Dialog open onOpenChange={(isOpen) => { if (!isOpen) close(); }}>
-      <DialogContent onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto" onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }} onInteractOutside={(event) => { if (busy) event.preventDefault(); }}>
         <DialogHeader>
           <DialogTitle>주행 로그 보내기</DialogTitle>
           <DialogDescription>{when(sending.started_at)} · {sending.track || '트랙 미확인'}{sending.car ? ` · ${sending.car}` : ''}</DialogDescription>

@@ -134,6 +134,38 @@ def _normalise_wheels(raw):
     return result
 
 
+def shared_session_key(raw):
+    """Two independent readers see the same process start, session and vehicle.
+
+    The third part counts the cache resets of one reader. It differs between readers that connected
+    at different moments, so a restarted session is told apart by its clock, never by this key.
+    """
+    session = raw.get('session_id')
+    vehicle = raw.get('vehicle_id')
+    if not isinstance(session,str) or not _id(vehicle):
+        return None
+    parts = session.split(':')
+    if (len(parts) != 5 or len(parts[0]) != 32 or any(c not in '0123456789abcdef' for c in parts[0])
+            or not all(p.isascii() and p.isdigit() and len(p)<=20 for p in parts[1:])
+            or not int(parts[1]) or not int(parts[2])):
+        return None
+    return hashlib.sha256(':'.join((parts[1],parts[2],parts[4],str(vehicle))).encode()).hexdigest()
+
+
+def comparison_evidence(sample):
+    at,telemetry,scoring = (sample.get(k) for k in
+        ('session_time','lmu_telemetry_sample_time','lmu_scoring_sample_time'))
+    impact = sample.get('lmu_last_impact_et')
+    magnitude = sample.get('lmu_last_impact_magnitude')
+    return (all(finite(t,0,1e9) for t in (at,telemetry,scoring))
+            and abs(at-telemetry)<=.001 and 0<=at-scoring<=.3
+            and sample.get('lmu_scoring_held') is False
+            and sample.get('lmu_count_lap_flag')==2 and sample.get('lmu_lap_invalidated') is False
+            and sample.get('lmu_parts_detached') is False and sample.get('lmu_overheating') is False
+            and (finite(magnitude) and magnitude==0 if impact in (None,0)
+                 else finite(impact,0,at) and impact>0))
+
+
 def normalise(raw):
     """Copy only numeric diagnostics and opaque, non-identifying session keys."""
     if not isinstance(raw, dict):

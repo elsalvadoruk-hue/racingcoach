@@ -236,6 +236,16 @@ class HeldScoringTests(unittest.TestCase):
         row.update(position_source='EXTRAPOLATED')
         self.assertEqual(lap_traffic_context(row, 10.), 'CLEAR')
 
+    def test_nobody_else_on_track_is_solo_before_the_first_lap_time(self):
+        from spotter_context import traffic_context
+        row = scoring(10., 159.)
+        others, row['cars'] = row['cars'][1:], row['cars'][:1]
+        row['cars'][0].update(last_lap_s=-1., class_est_lap_s=None)
+        self.assertEqual(traffic_context(row, 10.), 'SOLO')
+        row['cars'] += others
+        self.assertTrue(others)
+        self.assertEqual(traffic_context(row, 10.), 'UNKNOWN')
+
     @staticmethod
     def send(radio, t, row=None, flags=4, **extra):
         s = dict(session_time=t, session_state=4, session_flags=flags,

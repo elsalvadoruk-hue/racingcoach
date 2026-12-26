@@ -24,6 +24,7 @@ from analysis_numeric import format_lap_time
 from recording_selection import FILTER_POLICY, is_selectable_recording
 from analysis_lap_identity import resolve_lap, source_lap_key
 from personal_reference import default_sample_basis
+from telemetry_repository import TelemetryFileChanged
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class WorkspaceRoutesServices:
     file_laps_payload: Callable[..., Any]
     lap_overlay_payload: Callable[..., Any]
     load_analysis: Callable[..., Any]
+    begin_display: Callable[..., Any]
     compare_setup_experiments: Callable[..., Any]
     build_closed_loop_coach: Callable[..., Any]
     extract_setup_summary: Callable[..., Any]
@@ -81,7 +83,7 @@ def _validate_selector_basis(telemetry, body):
                 raise ValueError('이 비교는 현재 기록의 포함형 표본 구간만 지원합니다. 네이티브 LMU 구간은 이 경로에서 선택할 수 없습니다.')
 
 
-def workspace_comparison(services, telemetry, body, *, remember_selection=False):
+def workspace_comparison(services, telemetry, body, *, recordings=None):
     _validate_selector_basis(telemetry,body)
     request = ComparisonDetailRequest(**body)
     analyzer = services.get_telemetry_analyzer()(telemetry)
@@ -105,8 +107,7 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
         signals = comparison_controls(controls_api, telemetry, target, None,
             analyzer._lap_grid(target) if target.valid else analyzer._coaching_grid(target),
             services.get_external_reference_repository().load(path) if path is not None else None)
-        if remember_selection:
-            services.get_repository().select(telemetry)
+
         return {**detail, 'corners': external['corners'], 'targetTime': aggregate.get('target_time_s'),
                 'referenceTime': aggregate.get('reference_time_s'), 'delta': aggregate.get('gap_to_reference_s'),
                 'warnings': external.get('warnings', []), 'aggregate': aggregate, 'controlEvents': signals,
@@ -157,9 +158,8 @@ def workspace_comparison(services, telemetry, body, *, remember_selection=False)
         for kind in signals:
             signals[kind]['reference'] = reference_controls[kind]
     metrics = analyzer._comparison(target, reference, grid, base) if target.valid else {}
-    if remember_selection:
-        recordings = (telemetry, reference_telemetry) if reference_telemetry is not telemetry else (telemetry,)
-        services.get_repository().select(*recordings)
+    if recordings is not None and reference_telemetry is not telemetry:
+        recordings.append(reference_telemetry)
     return {**detail, 'corners': corners, 'targetTime': own_time, 'referenceTime': base_time,
             'target_sample_range': [target.start_idx,target.end_idx],
             'reference_sample_range': [reference.start_idx,reference.end_idx] if reference else None,
@@ -216,6 +216,29 @@ def _attach_practice(services, full, comparison, body):
     return comparison
 
 
+def _file_rows(services, paths):
+    fields = ('car_name', 'car_path', 'track_name', 'track_path', 'track_config', 'track_platform_id', 'analyzable', 'reason',
+              'detected_laps', 'complete_laps', 'valid_laps', 'measurement_laps', 'metadata_pending', 'status', 'retryable',
+              'session_type', 'session_duration_s', 'suggested_session_mode', 'best_lap_s', 'recording_time')
+    rows = []
+    for path in paths:
+        try:
+            visibility = services.quick_file_visibility(path)
+        except OSError:
+            continue
+        if visibility.get('status') == 'ERROR':
+            # Only confirmed disappearance should hide an existing error.
+            try:
+                path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass  # The recorded error still explains why the file cannot be opened.
+        rows.append({'name': path.name, **{key: visibility.get(key) for key in fields},
+                     'selectable': is_selectable_recording(visibility)})
+    return rows
+
+
 def register_routes(app, services: WorkspaceRoutesServices):
     # Session changes are serialized so a practice start always refers to the
     # comparison most recently completed by the desktop workspace.
@@ -228,28 +251,26 @@ def register_routes(app, services: WorkspaceRoutesServices):
 
     @app.post('/api/workspace/{route}')
     async def workspace_request(route: Literal['files', 'session', 'file-laps', 'references', 'overlay', 'comparison', 'setup-plan', 'setup-compare', 'race-positions'],
-                                body: dict[str, Any] = Body(default_factory=dict)):
+                                body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        display = route in ('session', 'comparison') and not body.get('preview')
+        publish = services.begin_display() if display else None
         async with request_lock:
             progress = analysis_progress.start(body.get('progress_id')) if route in ('session', 'comparison') else None
             success = False
             try:
                 if route == 'files':
                     paths = await asyncio.to_thread(services.list_ibt_files, 250)
-                    fields = ('car_name', 'car_path', 'track_name', 'track_path', 'track_config', 'track_platform_id', 'analyzable', 'reason',
-                              'detected_laps', 'complete_laps', 'valid_laps', 'measurement_laps', 'metadata_pending', 'status', 'retryable',
-                              'session_type', 'session_duration_s', 'suggested_session_mode', 'best_lap_s', 'recording_time')
                     files = []
-                    for path in paths:
-                        visibility = await asyncio.to_thread(services.quick_file_visibility, path)
-                        files.append({'name': path.name, **{key: visibility.get(key) for key in fields},
-                                      'selectable': is_selectable_recording(visibility)})
-                    return services.json_safe({'files': files, 'filter_policy': FILTER_POLICY})
+                    for start in range(0, len(paths), 16):
+                        files.extend(await asyncio.to_thread(_file_rows, services, paths[start:start + 16]))
+                    return await asyncio.to_thread(services.json_safe, {'files': files, 'filter_policy': FILTER_POLICY})
                 if route == 'setup-compare':
                     _filename(body.get('baseline_file'))
                     _filename(body.get('candidate_file'))
                     payload = ExperimentRequest(**body)
                     response = await services.compare_setup_experiments(payload)
-                    return services.json_safe({**response['comparison'], 'memory_record': response.get('memory_record')})
+                    return await asyncio.to_thread(services.json_safe,
+                                                   {**response['comparison'], 'memory_record': response.get('memory_record')})
                 telemetry, visibility = await asyncio.to_thread(_recording, services, body.get('filename'), include_visibility=True)
                 if route == 'session' and body.get('preview') and not is_selectable_recording(visibility):
                     # The picker learns the counts from this first read without
@@ -261,7 +282,7 @@ def register_routes(app, services: WorkspaceRoutesServices):
                                   'car_name', 'car_path', 'track_name', 'track_path', 'track_config', 'track_length_m',
                                   'track_platform_id', 'session_type', 'session_duration_s', 'suggested_session_mode', 'game')},
                               'laps': [], 'corners': [], 'defaultTarget': None, 'defaultReference': None}
-                    response = services.json_safe(result)
+                    response = await asyncio.to_thread(services.json_safe, result)
                     success = True
                     return response
                 if route == 'race-positions':
@@ -270,7 +291,7 @@ def register_routes(app, services: WorkspaceRoutesServices):
                         await asyncio.to_thread(services.flush_race_timing)
                     result = await asyncio.to_thread(read_history, telemetry)
                 elif route == 'file-laps':
-                    result = services.file_laps_payload(telemetry)
+                    result = await asyncio.to_thread(services.file_laps_payload, telemetry)
                 elif route == 'references':
                     try:
                         catalog = await asyncio.to_thread(services.list_external_reference_metadata, telemetry,
@@ -348,10 +369,9 @@ def register_routes(app, services: WorkspaceRoutesServices):
                         replace_existing_mode=body.get('replace_existing_mode', False),
                         **{key: body[key] for key in ('user_feedback', 'feedback_phase', 'feedback_speed', 'feedback_symptom',
                             'setup_mode', 'pit_rule') if key in body})
-                    # Browsing a file in an unconfirmed picker must not replace
-                    # the active practice or voice context behind the visible UI.
-                    full = await services.load_analysis(request, update_current_analysis=not body.get('preview', False),
-                                                        parsed_telemetry=telemetry)
+                    # Delay publication until comparison and response assembly
+                    # succeed. Preview and failed selections leave the current file intact.
+                    full = await services.load_analysis(request, update_current_analysis=False, parsed_telemetry=telemetry)
                     selected = full.get('comparison') or {}
                     lap_selection = full.get('lap_selection') or {}
                     target = body.get('target_lap') if body.get('target_lap') is not None else selected.get('target_lap')
@@ -370,8 +390,13 @@ def register_routes(app, services: WorkspaceRoutesServices):
                         'reference_sample_range': body.get('reference_sample_range') or (lap_selection.get('reference_sample_range')
                             if not body.get('reference_filename') or body['reference_filename'] == body['filename'] else None)}
                     analysis_progress.stage('comparison')
+                    recordings = [telemetry]
                     result = await asyncio.to_thread(workspace_comparison, services, telemetry, selection,
-                                                     remember_selection=not body.get('preview', False))
+                                                     recordings=recordings)
+                    # Grade against the recorded run, before swapping in the
+                    # selected comparison. Only a published analysis may save it.
+                    practice_result = ({**full, 'performance': dict(full.get('performance') or {})}
+                                       if display else None)
                     result.update(referenceFallback=body.get('referenceFallback'),
                                   reference_selection='AUTO' if automatic else 'MANUAL')
                     target = result.get('target_lap', target)
@@ -380,8 +405,12 @@ def register_routes(app, services: WorkspaceRoutesServices):
                     selection.update(target_lap=target, reference_lap=reference)
                     if not result['corners']:
                         result['corners'] = [corner for corner in clean_corners if corner.get('lap_number') in (None, target)]
-                    _attach_practice(services, full, result, selection)
+                    await asyncio.to_thread(_attach_practice, services, full, result, selection)
                     if route == 'session':
+                        reference_laps = full['laps']
+                        if len(recordings) == 2:
+                            # Reuse the exact reference from the comparison, avoiding a second file read.
+                            reference_laps = (await asyncio.to_thread(services.file_laps_payload, recordings[-1])).get('laps', [])
                         initial = {key: value for key, value in result.items() if key not in ('analysisResult', 'practice', 'practiceFocuses')}
                         result = {'kind': 'LIVE_LOCAL', 'filename': body['filename'],
                             'target_sample_range': result.get('target_sample_range'),
@@ -393,8 +422,7 @@ def register_routes(app, services: WorkspaceRoutesServices):
                             'defaultReferenceFile': result.get('reference_filename'), 'personalReference': result.get('personalReference'),
                             'reference_selection': 'AUTO' if automatic else 'MANUAL',
                             'referenceFallback': body.get('referenceFallback'),
-                            'reference_laps': (services.file_laps_payload(_recording(services, result['reference_filename'])).get('laps', [])
-                                if result.get('reference_filename') and result['reference_filename'] != body['filename'] else full['laps']),
+                            'reference_laps': reference_laps,
                             'session': {key: full['session'].get(key, telemetry.metadata.get(key)) for key in (
                                 'car_name', 'car_path', 'track_name', 'track_path', 'track_config', 'track_length_m', 'track_platform_id',
                                 'session_type', 'session_duration_s', 'session_laps_limit', 'suggested_session_mode',
@@ -404,9 +432,15 @@ def register_routes(app, services: WorkspaceRoutesServices):
                             'comparisonSummary': full['comparison'], 'lapSelection': full.get('lap_selection'),
                             'quality': full.get('data_quality'), 'priorities': full.get('coaching', {}).get('priorities', []),
                             'analysisResult': full, 'practice': full.get('practice'), 'practiceFocuses': full.get('practice_focuses')}
-                response = services.json_safe(result)
+                response = await asyncio.to_thread(services.json_safe, result)
+                if publish is not None:
+                    practice = await publish(full, *recordings, practice_result=practice_result)
+                    if practice is not None:
+                        response['practice'] = response['analysisResult']['practice'] = practice
                 success = True
                 return response
+            except TelemetryFileChanged:
+                raise
             except ValidationError as exc:
                 raise HTTPException(status_code=422, detail=exc.errors(include_context=False, include_input=False)) from exc
             except ValueError as exc:

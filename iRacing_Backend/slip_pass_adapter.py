@@ -31,7 +31,7 @@ OPTIONAL_UNITS = {**EVIDENCE_UNITS, 'Speed': ('m/s',), 'Brake': ('%',), 'Throttl
                   **{f'{wheel}shockDefl': ('m',) for wheel in ('LF','RF','LR','RR')},
                   'TrackTempCrew': ('C',), 'TrackTemp': ('C',),
                   'PlayerTireCompound': ('',), 'TireCompound': ('',),
-                  'TrackWetness': ('irsdk_TrackWetness', ''), 'dcBrakeBias': ('%',),
+                  'TrackWetness': ('irsdk_TrackWetness', ''), 'dcBrakeBias': ('%', ''),
                   'dcABS': ('',), 'dcTractionControl': ('',),
                   'PlayerCarMyIncidentCount': ('',), 'SessionTick': ('',), 'SessionNum': ('',)}
 
@@ -44,7 +44,11 @@ def _channel(telemetry, name, units):
             or values is None or np.ndim(values) != 1 or np.asarray(values).dtype.kind not in 'fiu'
             or len(values) != len(telemetry.channels.get('SessionTime', ()))):
         return None
-    return np.asarray(values, dtype=float)
+    values = np.asarray(values, dtype=float)
+    # iRacing also records percent points without a unit. Reject ambiguous fractions.
+    if name == 'dcBrakeBias' and header.unit == '':
+        return np.where((values > 1) & (values <= 100), values, np.nan)
+    return values
 
 
 def _hash(value):

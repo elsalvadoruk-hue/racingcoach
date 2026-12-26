@@ -94,6 +94,14 @@ class ExpandedQuestionsTests(TestCase):
             data['question_incident_limit'] = value
             self.assertEqual(wordings('incidents', data), [])
 
+    def test_the_penalty_and_the_disqualification_are_answered_apart(self):
+        data = context()
+        self.assertEqual(len(wordings('incident_limit', data)), 1)
+        data['question_incident_dq'] = 25
+        self.assertEqual([text for _, text in wordings('incident_limit', data)], ['인시던트 한도는 17점입니다.', '인시던트 25점이면 실격입니다.'])
+        data['question_incident_limit'] = 25                     # past the penalty: one limit is left
+        self.assertEqual(len(wordings('incident_limit', data)), 1)
+
     def test_fuel_add_reuses_reserve_and_full_tank_policy(self):
         data = context()
         data['pit_wall'].update(fuel_next_stop_l=20.01, fuel_next_stop_longer_l=25)

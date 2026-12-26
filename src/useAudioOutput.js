@@ -322,22 +322,27 @@ export default function useAudioOutput() {
     saveOutput(id); setMessage(''); lastOutputTest.current = null; setTestMessage('');
     if (selectedGame === activeGame) { stop('output_changed'); radioEffect.warm(effectSettings.current, id); }
   }, [stop, saveOutput, selectedGame, activeGame]);
-  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, safety, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, cancelOwner, outputTest = false, confirmAudible = false } = {}) => {
+  // Would a call have to let the current owner finish first?
+  const mustWait = useCallback(({ priority = 0, interrupt = true, safety, pitBoxDistance } = {}) => {
+    const nearerPitBox = priority === 2 && player.current?._priority === 2 && Number.isFinite(pitBoxDistance)
+      && pitBoxDistance > 0 && pitBoxDistance < player.current._pitBoxDistance;
+    const safetyRank = safetyAudioRank(safety), currentSafety = player.current?._safetyRank || 0;
+    const blockedByPriority = player.current && (safetyRank > 0
+      ? currentSafety >= safetyRank
+      : currentSafety > 0 || (priority > 0 && priority <= player.current._priority && !nearerPitBox)
+        || (priority === 0 && player.current._priority > 0));
+    return Boolean((priority < 3 && priorityGate.current)
+      || (player.current && (!interrupt || blockedByPriority)));
+  }, []);
+  const play = useCallback(async (encoded, mime = 'audio/mpeg', { priority = 0, valid = () => true, interrupt = true, safety, onStatus, diagnostics, windowSeconds, workloadValid, whilePlaying, canStartPart, rate, channel = 'pitwall', startDeadline, signal, pitBoxDistance, pitEntry = false, routineReport = false, cancelOwner, outputTest = false, confirmAudible = false } = {}) => {
     // Multipart calls use their own absolute rate, never a multiplier of the role's rate.
     // Capture it once so every sentence keeps the same speed until this call ends.
     const multipart = Array.isArray(encoded) && encoded.length > 1;
     const speed = clampRate(rate ?? (multipart ? playbackSettings.current.rate
       : channel === 'spotter' ? playbackSettings.current.spotterRate : playbackSettings.current.pitwallRate));
     if (!hostRef.current) return false;   // another tab is the one that speaks
-    const nearerPitBox = priority === 2 && player.current?._priority === 2 && Number.isFinite(pitBoxDistance)
-      && pitBoxDistance > 0 && pitBoxDistance < player.current._pitBoxDistance;
-    const safetyRank = safetyAudioRank(safety), currentSafety = player.current?._safetyRank || 0;
-    const ownerBlocks = player.current && (!interrupt || (safetyRank > 0
-      ? currentSafety >= safetyRank
-      : currentSafety > 0 || (priority > 0 && priority <= player.current._priority && !nearerPitBox)
-        || (priority === 0 && player.current._priority > 0)));
-    if (signal?.aborted || !valid() || (priority < 3 && priorityGate.current)
-      || ownerBlocks) {
+    const safetyRank = safetyAudioRank(safety);
+    if (signal?.aborted || !valid() || mustWait({ priority, interrupt, safety, pitBoxDistance })) {
       if (outputTest) setTestMessage('무전이 끝나면 테스트 소리를 다시 눌러주세요.');
       return false;
     }
@@ -477,7 +482,9 @@ export default function useAudioOutput() {
       if (began || !active(current)) return;
       finish('cancelled', reason); stop();
     };
-    const abortPending = () => cancelPending('event_cancelled');
+    const abortPending = () => {
+      cancelPending('event_cancelled');
+    };
     signal?.addEventListener('abort', abortPending, { once: true });
     const mayStart = () => {
       if (!active(current)) return false;
@@ -575,6 +582,7 @@ export default function useAudioOutput() {
           else finish('completed');
           stop(); return;
         }
+        if (canStartPart && !canStartPart(partIndex + 1)) { stop('condition_changed'); return; }
         if (whilePlaying && !whilePlaying()) { stop('condition_changed'); return; }
         part.pause(); disposePlayer(part);
         const next = clipPlayer(rest.shift(), mime, useBlob);
@@ -591,6 +599,7 @@ export default function useAudioOutput() {
             if (!await route(next)) return;
             setStage('effect'); if (!plain) await wait(radioEffect.warm(effectSettings.current, sinkId));
             if (!active(next)) return;
+            if (canStartPart && !canStartPart(partIndex)) { stop('condition_changed'); return; }
             if (whilePlaying && !whilePlaying()) { stop('condition_changed'); return; }
             next._effect = plain ? null : radioEffect.attach(next, effectSettings.current, { sinkId, ...playbackSettings.current });
             next.volume = Math.min(1, playbackSettings.current.volume); next.muted = playbackSettings.current.muted;
@@ -624,6 +633,7 @@ export default function useAudioOutput() {
       // The silent tail of a clip can be skipped so the sentences sit closer together.
       part.onplaying = () => {
         if (!active(part) || (part === current && !mayStart())) return;
+        if (part !== current && !part._heard && canStartPart && !canStartPart(partIndex)) { stop('condition_changed'); return; }
         // Continuations retain their original situation/owner check after native wait.
         // First-start freshness and workload limits do not expire a call already begun.
         if (part !== current && whilePlaying && !whilePlaying()) { stop('condition_changed'); return; }
@@ -674,7 +684,9 @@ export default function useAudioOutput() {
       current.volume = Math.min(1, playbackSettings.current.volume); current.muted = playbackSettings.current.muted;
       if (playbackSettings.current.volume > 1 && !current._effect?.boosted) setMessage('이 브라우저 또는 출력장치에서는 증폭을 사용할 수 없어 100%로 재생합니다. 최신 Chrome 또는 Edge와 출력장치 설정을 확인하세요.');
       current._effect?.start(true);
-      if (Number.isFinite(startDeadline) && Date.now() >= startDeadline) { finish('cancelled', 'start_deadline'); stop(); return false; }
+      if (Number.isFinite(startDeadline) && Date.now() >= startDeadline) {
+        finish('cancelled', 'start_deadline'); stop(); return false;
+      }
       // Explicitly reload a fresh Blob after a native loading failure. This
       // remains HTML audio, preserving the selected output and voice pitch.
       if (useBlob && !prepared) { current.preload = 'auto'; current.load?.(); }
@@ -697,11 +709,11 @@ export default function useAudioOutput() {
       current._finish('failed', failure.name || 'playback_error'); stop();
       if (recover && !player.current) radioEffect.recover();
     }
-  }, [supported, stop]);
+  }, [supported, stop, mustWait]);
   return { playbackConfirmed, recoveryRequired: host && recovery.current.needed,
     applied: { ...appliedPlayback, outputId: appliedOutput }, outputId, devices, supported, standby: !host,
     message: host ? testMessage || failureMessage || message : STANDBY_MESSAGE, testMessage: host ? testMessage : '', refresh, refreshing, changeOutput, play, preparePitEntry, stop, stopNormal,
-    setPriorityGate, cancelPriority, isPriorityBlocked, audioBusy, canStartLap, isPlaying, recoveryGeneration,
+    setPriorityGate, cancelPriority, isPriorityBlocked, audioBusy, mustWait, canStartLap, isPlaying, recoveryGeneration,
     volume: playback.volume, muted: playback.muted, changeVolume, toggleMute, rate: playback.rate, changeRate,
     spotterRate: playback.spotterRate, changeSpotterRate, pitwallRate: playback.pitwallRate, changePitwallRate, effect, changeEffect };
 }

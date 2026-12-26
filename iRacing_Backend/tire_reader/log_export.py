@@ -5,6 +5,7 @@ import lzma
 from pathlib import Path
 import re
 import sqlite3
+from time import monotonic
 
 from .sdk import finite
 from .snapshot import WHEELS, native_session_ref, slug
@@ -13,9 +14,16 @@ MAX_ROWS, REDUCED_ROWS = 30000, 1000
 TOKEN = re.compile(r'[a-z][a-z0-9_]{0,63}')
 
 
+def recent(snapshot):
+    """The game clock starts again with every session: an old reading can show the same second."""
+    return 0 <= monotonic() - snapshot.observed_at < 5
+
+
 def linked_run(live, snapshot):
     """Never join adjacent sessions using wall time alone; no SDK or I/O here."""
-    if snapshot is None or not snapshot.native_session_ref or not live.lock.acquire(timeout=.02):
+    if snapshot is None or not recent(snapshot):
+        return ''
+    if not snapshot.native_session_ref or not live.lock.acquire(timeout=.02):
         return ''
     try:
         identity = live.identity
@@ -27,6 +35,9 @@ def linked_run(live, snapshot):
         if snapshot.t is None or finite(latest.get('session_time')) is None or abs(snapshot.t-latest['session_time']) > 5:
             return ''
         ref = native_session_ref(snapshot.game,identity.get('session_id'),identity.get('subsession_id'),identity.get('session_num'))
+        if snapshot.game == 'lmu' and identity.get('lmu_shared_session'):
+            key = identity['lmu_shared_session']
+            ref = native_session_ref('lmu',key[:16],key[16:32],None)
         if ref != snapshot.native_session_ref or snapshot.car != identity.get('car_path'):
             return ''
         if snapshot.game == 'iracing':

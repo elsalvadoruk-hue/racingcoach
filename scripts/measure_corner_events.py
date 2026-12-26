@@ -153,7 +153,8 @@ def phase_gate(files):
     failures = [item['file'] for item in native
                 if item['phase_measurement']['absolute']['p95'] is not None
                 and item['phase_measurement']['absolute']['p95'] > .005]
-    return {'stop': bool(failures), 'failed_files': failures,
+    missing = [item['file'] for item in native if item['phase_measurement']['absolute']['p95'] is None]
+    return {'stop': bool(failures or missing) or not native, 'failed_files': failures, 'unmeasured_files': missing,
             'rule': 'Per NATIVE file: absolute unexplained_s p95 <= 0.005 s, all three corner phases observed'}
 
 

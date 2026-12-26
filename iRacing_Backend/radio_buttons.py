@@ -4,6 +4,7 @@ from functools import cache, cached_property
 from itertools import product
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -143,6 +144,61 @@ def wordings(item, context, style='default'):
     return []
 
 
+def _range_answer(item, text, context):
+    """Return only a true alternative for this measured sentence, never a clipped number."""
+    from radio_audio import CORNER_OVER_ONE, speech_fields
+    snapshot, wall = context.get('snapshot') or {}, context.get('pit_wall') or {}
+    if item == 'race_time':
+        return 'spotter', speech_fields('time_remaining', 2)['spoken_text']
+    if item == 'laps':
+        return 'spotter', speech_fields('laps_remaining', 2)['spoken_text']
+    if item == 'incidents':
+        limit = number(context.get('question_incident_limit'))
+        if limit in PREPARED['form_incident_limit']['points']:
+            return 'race', build('form_incident_limit', points=limit)['text']
+    if item == 'fuel':
+        fuel = number(snapshot.get('fuel_l'))
+        if fuel is not None and 0 <= fuel < 5:
+            return 'strategy', '현재 연료는 5리터 미만입니다.'
+    if item == 'fuel_add' and not wall.get('fuel_next_stop_full'):
+        # Only replace the measured quantity, never a required warning or caveat.
+        if text == build('pit_fuel_add', liters=0)['text']:
+            return 'strategy', '추가 급유량은 0리터입니다.'
+        amount = number(wall.get('fuel_next_stop_l'))
+        if amount is not None and amount > 120 and text == build('pit_fuel_add', liters=math.ceil(amount))['text']:
+            return 'strategy', '추가 급유량이 120리터를 넘습니다.'
+    if item == 'pit_transit':
+        loss = number(wall.get('pit_transit_loss_s'))
+        if loss is not None and 0 < loss < 10:
+            return 'strategy', '피트 통과 손실은 10초 미만입니다.'
+        if loss is not None and loss > 90:
+            return 'strategy', '피트 통과 손실은 90초를 넘습니다.'
+    if item == 'corner_loss':
+        losses = ((context.get('corner_coach') or {}).get('last_lap') or {}).get('losses') or []
+        loss = number(losses[0].get('delta_s')) if losses else None
+        if loss is None or text != build('brief_corner_loss', turn=losses[0]['call'], loss=loss)['text']:
+            return None
+        if .1 <= loss <= 3:
+            return 'race', build('by_slower',loss=loss)['text']
+        if 3 < loss < 10:
+            return 'coach', CORNER_OVER_ONE
+    if item in ('sector_delta','corner_gain','ahead_gain','behind_gain','ahead_loss','behind_loss'):
+        match = re.search(r'(\d+\.\d)초', text)
+        if match and 3 < float(match[1]) <= 10:
+            faster = item.endswith('_gain') or item == 'sector_delta' and context['sector_delta']['delta_s'] < 0
+            return 'race', '3초 넘게 빠릅니다.' if faster else '3초 넘게 느립니다.'
+
+
+def read_answer(buttons, item, role, text, context):
+    try:
+        return buttons.read_clip(item, role, text), text
+    except (OSError, ValueError, KeyError):
+        alternative = _range_answer(item, text, context)
+        if not alternative:
+            raise
+        return buttons.read_clip(item, *alternative), alternative[1]
+
+
 def keyboard(key):
     match = KEY.fullmatch(key)
     if match:
@@ -212,7 +268,11 @@ class ButtonRadio:
         if self.path is not None and self.path.is_file():
             try:
                 saved = json.loads(self.path.read_text(encoding='utf-8'))
-                self.rows, _ = self.settings_rows(validate(saved['rows']))
+                rows = saved['rows']
+                if isinstance(rows, list):
+                    # Older installs stored a dedicated corner marker alongside the radio buttons.
+                    rows = [row for row in rows if not (isinstance(row, dict) and row.get('items') == ['mark_corner'])]
+                self.rows, _ = self.settings_rows(validate(rows))
                 self.revision = int(saved['revision'])
             except (ValueError, KeyError, TypeError, OSError):
                 self.load_error = '저장한 무전 버튼 설정 파일을 읽을 수 없습니다.'
@@ -343,10 +403,12 @@ class ButtonRadio:
             if driving and recording and recording.question:
                 item, recording = recording.question, None
             candidates = [(recording.role, recording.source)] if recording else wordings(item, context, style)
-            clips = []
+            clips, audible = [], []
             for role, text in candidates:
                 try:
-                    clips.append(self.read_clip(item, role, text))
+                    clip, said = read_answer(self, item, role, text, context)
+                    clips.append(clip)
+                    audible.append(recording.name if recording else said)
                 except (OSError, ValueError, KeyError):
                     missing.append(text)
                     missing_audio += 1
@@ -356,7 +418,7 @@ class ButtonRadio:
                         clips.clear()
                     break
             parts.extend(clips)
-            spoken.extend(recording.name if recording else text for role, text in candidates[:len(clips)])
+            spoken.extend(audible[:len(clips)])
             if not candidates:
                 missing.append(TOPICS[item][1] if item in TOPICS else '선택한 녹음 · 팩 다시 선택 또는 교체')
                 if item in TOPICS:

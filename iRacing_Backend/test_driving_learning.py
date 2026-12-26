@@ -144,6 +144,47 @@ class DrivingLearningTests(unittest.TestCase):
             if result is not entire:
                 self.assertEqual(entire, expected)
 
+    def test_a_damaged_history_is_kept_and_learning_starts_again(self):
+        for damage in (bytes(200), b'{"version":1,"rows":[{"id":', b'[]'):
+            with self.subTest(damage=damage[:9]), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'history.json'
+                path.write_bytes(damage)
+                history, rows = DrivingHistory(path), passes()[:3]
+                self.assertEqual([len(history.update([row])) for row in rows], [1, 2, 3])
+                kept, = Path(folder).glob('history.damaged-*.json')
+                self.assertEqual(kept.read_bytes(), damage)
+                self.assertEqual(len(DrivingHistory(path).rows()), 3)
+                # Damage while the app runs: what was already read is not lost.
+                path.write_bytes(damage)
+                self.assertEqual(len(history.update(passes()[3:4])), 4)
+
+    def test_a_pass_measured_while_the_file_was_locked_is_saved_later(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'history.json'
+            history, rows = DrivingHistory(path), passes()[:5]
+            history.update(rows[:3])
+            with patch.object(Path, 'open', side_effect=PermissionError('locked')):
+                self.assertEqual(len(history.update(rows[3:4])), 4)      # the result goes on with the pass
+            self.assertEqual(len(json.loads(path.read_text(encoding='utf-8'))['rows']), 3)
+            self.assertEqual(len(history.update(rows[4:5])), 5)
+            self.assertEqual(len(DrivingHistory(path).rows()), 5)
+            self.assertEqual(list(Path(folder).glob('*damaged*')), [])
+
+    def test_nothing_measured_is_lost_when_saving_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, rows = Path(folder)/'history.json', passes()[:5]
+            history = DrivingHistory(path)
+            history.update(rows[:3])
+            path.write_bytes(b'{"version":1,"rows":[')
+            with patch.object(Path, 'replace', side_effect=OSError('locked')), self.assertRaises(OSError):
+                history.update(rows[3:4])                            # the damaged file is away, the new one not written
+            self.assertEqual(len(history.rows(_for_fit=True)), 4)
+            self.assertEqual(len(history.update(rows[4:5])), 5)
+            self.assertEqual(len(DrivingHistory(path).rows()), 5)
+            with patch.object(Path, 'open', side_effect=PermissionError('locked')):
+                history.update([dict(rows[0], id='6')])
+            self.assertEqual((len(history.rows()), len(history.rows(_for_fit=True))), (5, 6))
+
     def test_unchanged_history_hashes_all_bytes_in_bounded_reads(self):
         class ReadProbe(io.BytesIO):
             def __init__(self, raw):
@@ -224,7 +265,11 @@ class DrivingLearningTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), raw)
             self.assertEqual(history.rows(), before)
             self.assertFalse(list(path.parent.glob('*.tmp')))
-            self.assertEqual(history.update([{},*passes()[:1]]), before)
+            self.assertEqual([r['id'] for r in history.rows(_for_fit=True)], ['3','4','5'])
+            self.assertEqual([r['id'] for r in DrivingHistory(path).update([{},*passes()[:1]])], ['1','2','3'])
+            self.assertEqual([r['id'] for r in history.update([{}])], ['3','4','5'])     # saved with the next write
+            path.write_bytes(raw)
+            self.assertEqual(history.rows(), before)
             path.write_text('bad',encoding='utf8')
             self.assertEqual(history.rows(), before)
             with patch('driving_learning.MAX_BYTES', 2):

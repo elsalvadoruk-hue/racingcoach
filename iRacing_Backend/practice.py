@@ -11,6 +11,7 @@ shipped in a patch.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -195,16 +196,45 @@ def check(task: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
             'noise_s': round(sum(thresholds), 3), "checked_at": time.time()}
 
 
+class InactivePracticeTask(Exception):
+    """A delayed close must not change an earlier decision."""
+
+
 class PracticeStore:
     def __init__(self, path: Optional[os.PathLike] = None):
         self.path = Path(path) if path else None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.data = {"tasks": []}
-        if self.path and self.path.exists():
+        self._unreadable = False
+        if self.path:
             try:
-                self.data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                self.data = {"tasks": []}
+                data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                tasks = data.get("tasks") if isinstance(data, dict) else None
+                if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
+                    raise ValueError("Invalid practice tasks")
+                self.data = data
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError):
+                # The data may be recoverable. Never replace it with an empty store.
+                self._unreadable = True
+
+    @contextmanager
+    def _change(self):
+        """Task fields (including checks and snapshots) are always replaced as a whole."""
+        with self.lock:
+            if self._unreadable:
+                raise OSError("Could not read practice tasks")
+            previous = [(task, task.copy()) for task in self.data["tasks"]]
+            try:
+                yield
+            except Exception:
+                # Keep references to a live task valid even if the write failed.
+                self.data["tasks"] = [task for task, _ in previous]
+                for task, fields in previous:
+                    task.clear()
+                    task.update(fields)
+                raise
 
     def _save(self):
         if not self.path:
@@ -217,7 +247,8 @@ class PracticeStore:
     def active(self, ident: dict[str, str]) -> Optional[dict[str, Any]]:
         return next((t for t in reversed(self.data["tasks"]) if t.get("status") == "ACTIVE" and t.get("identity") == ident), None)
 
-    def start(self, result: dict[str, Any], focus: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _prepare(result: dict[str, Any], focus: dict[str, Any]) -> dict[str, Any]:
         corner_ids = [c.get("id") for c in (result.get("performance", {}).get("corners") or [])
                       if c.get("label") in (focus.get("affected_corners") or [focus.get("corner")])]
         snapshot = corner_snapshot(result, corner_ids)
@@ -238,21 +269,31 @@ class PracticeStore:
         }
         from practice_live import bundle
         task['live_bundle'] = bundle(task, result)
-        with self.lock:
-            for old in self.data["tasks"]:
-                if old.get("status") == "ACTIVE" and old.get("identity") == ident:
-                    old["status"], old["closed_at"] = "REPLACED", time.time()
-            self.data["tasks"].append(task)
-            self.data["tasks"] = self.data["tasks"][-HISTORY_LIMIT:]
+        return task
+
+    def _activate(self, task):
+        for old in self.data["tasks"]:
+            if old.get("status") == "ACTIVE" and old.get("identity") == task["identity"]:
+                old["status"], old["closed_at"] = "REPLACED", time.time()
+        self.data["tasks"] = (self.data["tasks"] + [task])[-HISTORY_LIMIT:]
+
+    def start(self, result: dict[str, Any], focus: dict[str, Any]) -> dict[str, Any]:
+        task = self._prepare(result, focus)
+        with self._change():
+            self._activate(task)
             self._save()
         return task
 
-    def record(self, result: dict[str, Any]) -> dict[str, Any]:
+    def record(self, result: dict[str, Any], *, new_focus: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Check the active focus against this run (kept once per file) and return what the screen shows."""
         session = result.get("session") or {}
         ident = identity(session)
         followups = []
-        with self.lock:
+        prepared = self._prepare(result, new_focus) if new_focus is not None else None
+        with self._change():
+            dirty = prepared is not None
+            if prepared is not None:
+                self._activate(prepared)
             task = self.active(ident)
             # Reanalysing the original file upgrades legacy observations without inventing missing data.
             for old in self.data['tasks']:
@@ -269,11 +310,11 @@ class PracticeStore:
                     from practice_live import bundle
                     # A later reference selection must not change the task's pinned curve.
                     old.setdefault('live_bundle', bundle(old, result))
-                    self._save()
+                    dirty = True
                 if not old.get('live_bundle'):
                     from practice_live import bundle
                     old['live_bundle'] = bundle(old, result)
-                    self._save()
+                    dirty = True
                 else:
                     pinned = old['live_bundle'].get('reference') or {}
                     incomplete = not pinned.get('files') if pinned.get('source') == 'GARAGE61' else pinned.get('lap') is None
@@ -284,13 +325,13 @@ class PracticeStore:
                         complete = bool(reference.get('files')) if reference.get('source') == 'GARAGE61' else reference.get('lap') is not None
                         if complete:
                             old['live_bundle'] = repaired
-                            self._save()
+                            dirty = True
             latest = None
             if task:
                 latest = check(task, result)
                 if latest["status"] not in ("WAITING",):
                     task["checks"] = [c for c in task.get("checks", []) if c.get("file") != latest["file"]] + [latest]
-                    self._save()
+                    dirty = True
             # A manual finish closes the drill, not the opportunity to verify it on a later normal run.
             recorded_at = number((result.get('file') or {}).get('modified_at'))
             completed = [t for t in self.data['tasks'] if t.get('identity') == ident and t.get('status') == 'DONE']
@@ -301,23 +342,31 @@ class PracticeStore:
                 if outcome.get('total_gain_s') is not None:
                     old['checks'] = [c for c in old.get('checks', []) if c.get('file') != outcome['file']] + [outcome]
                     followups.append({'task_id': old['id'], 'title': old.get('title'), 'check': outcome})
-                    self._save()
-        return {"active": task, "check": latest, 'followups': followups, "history": self.history(ident)}
+                    dirty = True
+            view = {"active": dict(task) if task else None, "check": latest,
+                    "followups": followups, "history": self.history(ident)}
+            if dirty:
+                self._save()
+            return view
 
     def close(self, task_id: str, status: str) -> dict[str, Any]:
         if status not in ("DONE", "DROPPED"):
             raise ValueError("status must be DONE or DROPPED")
-        with self.lock:
+        with self._change():
             task = next((t for t in self.data["tasks"] if t.get("id") == task_id), None)
             if task is None:
                 raise KeyError(task_id)
+            if task.get("status") != "ACTIVE":
+                raise InactivePracticeTask(task_id)
             task["status"], task["closed_at"] = status, time.time()
             self._save()
         return task
 
     def history(self, ident: Optional[dict[str, str]] = None) -> dict[str, Any]:
         """What the driver has worked on: per root cause, how often tried, done, and time found."""
-        tasks = [t for t in self.data["tasks"] if t.get("status") in ("DONE", "DROPPED", "ACTIVE") and (ident is None or t.get('identity') == ident)]
+        with self.lock:
+            tasks = [t.copy() for t in self.data["tasks"] if t.get("status") in ("DONE", "DROPPED", "ACTIVE")
+                     and (ident is None or t.get('identity') == ident)]
         causes: dict[str, dict[str, Any]] = {}
         for t in tasks:
             entry = causes.setdefault(t.get("root_cause") or "?", {"root_cause": t.get("root_cause"), "title": t.get("title"),

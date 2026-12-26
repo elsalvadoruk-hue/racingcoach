@@ -266,6 +266,12 @@ class EngineerReportTests(unittest.TestCase):
         sdk['DriverInfo'].pop('DriverTires')
         data = read_race(sdk, set(), 0)
         self.assertEqual((data['incident_limit'], data['wet_compounds'], data['tire_types_known']), (None, [], False))
+        self.assertIsNone(data['incident_penalty'])
+        sdk['WeekendInfo']['WeekendOptions'].update(IncidentLimit=25, IncidentWarningInitialLimit=17, IncidentWarningSubsequentLimit=17)
+        data = read_race(sdk, set(), 0)
+        self.assertEqual((data['incident_limit'], data['incident_penalty']), (25., 17.))
+        sdk['WeekendInfo']['WeekendOptions']['IncidentWarningInitialLimit'] = 'unlimited'
+        self.assertIsNone(read_race(sdk, set(), 0)['incident_penalty'])
 
 
 def car(idx, best=None, class_id=1):
@@ -399,6 +405,51 @@ class RadioCallTests(unittest.TestCase):
         self.assertEqual(self.events()['incident_limit']['priority'], 2)
         self.wait(4.2)
         self.assertNotIn('no_repair', [e['key'] for e in self.radio.pending if e['at'] > self.now - 2])
+
+    def test_the_first_penalty_is_warned_before_the_disqualification(self):
+        # Imola, 25/17: the black flag came at 17 and nothing had been said about it.
+        self.meta.update(incident_limit=25., incident_penalty=17.)
+        self.tick()
+        self.tick(incidents=8)
+        self.assertIn('incident', self.events())
+        said = []
+        for points in (9, 13, 16, 17, 21, 24):
+            self.wait(9)
+            self.tick(incidents=points)
+            call = self.events()['incident_limit']
+            said.append((call['speech_text'].split('.')[-2].split()[-1] if '남았' not in call['speech_text'] else call['speech_text'].split()[-2],
+                         call['text'].split(' · ')[1], call['priority']))
+        self.assertEqual(said, [('8점', '페널티 17점까지 8점', 1), ('4점', '페널티 17점까지 4점', 2), ('1점', '페널티 17점까지 1점', 2),
+                                ('8점', '실격 25점까지 8점', 1), ('4점', '실격 25점까지 4점', 2), ('1점', '실격 25점까지 1점', 2)])
+        self.wait(9)
+        self.tick(incidents=25)
+        self.assertNotIn('incident_limit', self.events())
+
+    def test_incident_numbers_without_a_recording_keep_the_plain_call(self):
+        self.meta.update(incident_limit=None, incident_penalty=50.)
+        self.tick(incidents=40)
+        self.tick(incidents=44)
+        self.assertNotIn('incident_limit', self.events())
+        self.assertIn('incident', self.events())
+
+    def test_odd_incident_rules_never_give_a_wrong_number(self):
+        for rules, points in ((dict(incident_limit=25., incident_penalty=17.5), 16), (dict(incident_limit=25., incident_penalty=30.), 25)):
+            with self.subTest(rules=rules):
+                self.setUp()
+                self.meta.update(rules)
+                self.tick(incidents=points - 1)
+                self.tick(incidents=points)
+                self.assertNotIn('incident_limit', self.events())
+                self.assertIn('incident', self.events())
+
+    def test_an_incident_warning_is_withdrawn_when_its_limit_changes(self):
+        self.meta.update(incident_limit=25., incident_penalty=17.)
+        self.tick(incidents=9)
+        self.tick(incidents=13)
+        self.assertIn('incident_limit', self.events())
+        self.meta['incident_penalty'] = None
+        self.tick()
+        self.assertNotIn('incident_limit', self.events())
 
     def test_numbers_that_were_only_on_screen_are_now_spoken(self):
         self.tick(session_time_remaining_s=601., session_laps_remaining=6)

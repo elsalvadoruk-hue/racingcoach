@@ -3,7 +3,8 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { VoiceWorkspace } from './VoiceWorkspace';
 
 jest.mock('../components/SpotterPanel', () => () => <div>actual-spotter-panel</div>);
-jest.mock('../components/PitWall', () => () => <div>actual-pit-wall-panel</div>);
+jest.mock('../components/PitWall', () => ({ speak, textOnly, onSpeakChange }) => <div>actual-pit-wall-panel
+  <button onClick={() => onSpeakChange(!speak)}>wall-voice {String(speak)} {String(textOnly)}</button></div>);
 jest.mock('./RuntimePreview', () => ({ AudioPreferences: () => <div>shared-audio-preferences</div> }));
 
 function runtime(available) {
@@ -51,4 +52,26 @@ test('radio-page mapping button sits between speech recognition and radio settin
  expect(fixture.host.localRadio.prepare).not.toHaveBeenCalled();
  expect(fixture.host.localRadio.setSettingsOpen).not.toHaveBeenCalled();
  view.unmount();delete global.fetch;
+});
+
+test('Google answers and pit wall reports have separate voice switches', () => {
+  const fixture = runtime(true);
+  Object.assign(fixture.controls, { speak: false, wallSpeak: true, muted: false });
+  const { rerender } = render(<VoiceWorkspace runtime={fixture} />);
+  const answers = screen.getByRole('switch', { name: 'Google 질문 답변을 음성으로 듣기' });
+  expect(answers).not.toBeChecked();
+  fireEvent.click(answers);
+  expect(fixture.change).toHaveBeenLastCalledWith('speak', true);
+  fireEvent.click(screen.getByRole('button', { name: 'wall-voice true false' }));
+  expect(fixture.change).toHaveBeenLastCalledWith('wallSpeak', false);
+  rerender(<VoiceWorkspace runtime={{ ...fixture, controls: { ...fixture.controls, speak: true, wallSpeak: false } }} />);
+  expect(screen.getByRole('switch', { name: 'Google 질문 답변을 음성으로 듣기' })).toBeChecked();
+  expect(screen.getByRole('button', { name: 'wall-voice false true' })).toBeInTheDocument();
+});
+
+test('the pit wall voice switch stays reachable without a speech API', () => {
+  const fixture = runtime(false);
+  render(<VoiceWorkspace runtime={fixture} />);
+  fireEvent.click(screen.getByRole('button', { name: /^wall-voice true/ }));
+  expect(fixture.change).toHaveBeenCalledWith('wallSpeak', false);
 });

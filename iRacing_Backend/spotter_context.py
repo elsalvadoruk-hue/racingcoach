@@ -40,6 +40,14 @@ def progress(car):
     return lap + pct
 
 
+def place(car):
+    """Where a car is, for deciding whether it is near. Off the track or on the
+    way to the pits it has no racing progress, yet its position is measured."""
+    if car.get('track_surface') in (0, 2):
+        car = dict(car, track_surface=3)
+    return progress(car)
+
+
 def estimated_gap_s(own, car, delta, fallback_pace):
     """Time gap for a signed lap-fraction offset.
 
@@ -90,6 +98,7 @@ class TrafficApproach:
         self.tracks = {}
         self.armed = {}
         self.nearby = []
+        self.unmeasured = set()
         self.updated_at = None
         self.source_at = None
         self.source_age = None
@@ -127,6 +136,7 @@ class TrafficApproach:
         race_session = str(race.get('session_type') or '').lower() == 'race'
         own_class_pace = finite(own.get('class_est_lap_s'))
         observations, nearby, armed, tracks = {}, [], {}, {}
+        self.unmeasured = set()
         for car in cars:
             current = progress(car)
             if current is None or car.get('idx') is None:
@@ -145,6 +155,12 @@ class TrafficApproach:
             relative = current - own_progress
             delta = (relative + .5) % 1 - .5
             if abs(delta) < .0001 or own_pace and abs(delta) * own_pace > 12:
+                # One long lap of our own must not hide a car that is close at a normal pace.
+                paces = [p for p in map(finite, (own_pace, own_class_pace, car.get('last_lap_s'), car.get('class_est_lap_s')))
+                         if p is not None and 20 < p < 1800]
+                passed = time_at(own_track, own_progress + delta) if delta < .0001 else None
+                if delta < .0001 and abs(delta) * min(paces, default=0) <= 12 or passed is not None and now - passed <= 12:
+                    self.unmeasured.add(car['idx'])
                 continue
             side = 'ahead' if delta > 0 else 'behind'
             history = self.observations.get(car['idx'], deque(maxlen=8))
@@ -154,7 +170,7 @@ class TrafficApproach:
                 if (not .4 <= dt <= 2 or previous['side'] != side
                         or not 0 <= current - previous['car'] <= dt / 20
                         or not 0 <= own_progress - previous['own'] <= dt / 20):
-                    history = deque(maxlen=4)
+                    history = deque(maxlen=8)
             # Seconds between the two cars at the same point of the track (whole laps between them left out).
             passed = (time_at(own_track, own_progress + delta) if side == 'behind'
                       else time_at(tracks.get(car['idx'], ()), current - delta))
@@ -180,6 +196,7 @@ class TrafficApproach:
             else:
                 pace_difference = own_pace - other_pace if own_pace and other_pace is not None and 20 < other_pace < 1800 else None
             kind = 'other_class' if different else 'same_class'
+            lap_offset = round(relative - delta) if race_session else None
             key = None
             if different and pace_difference is not None:
                 if pace_difference >= max(2, (own_class_pace or own_pace or 0) * .02):
@@ -189,7 +206,6 @@ class TrafficApproach:
                     kind = 'slower_class'
                     if side == 'ahead': key = 'traffic_slower_ahead'
             elif not different and race_session:
-                lap_offset = round(relative - delta)
                 if lap_offset >= 1:
                     kind = 'lapping_car'
                     if side == 'behind': key = 'traffic_lapping_behind'
@@ -197,13 +213,15 @@ class TrafficApproach:
                     kind = 'lapped_car'
                     if side == 'ahead': key = 'traffic_lapped_ahead'
             gap = seconds if seconds is not None else estimated_gap_s(own, car, delta, own_pace)
+            if seconds is None and side == 'behind':
+                self.unmeasured.add(car['idx'])  # there, but nobody can say yet how close
             if gap is None or gap > 12:
                 continue
             # One call when a car arrives on the bumper; it re-arms after dropping back.
             arrived = side == 'behind' and gap <= .5 and len(history) >= 2 and self.armed.get(car['idx'], True)
             armed[car['idx']] = not arrived and (self.armed.get(car['idx'], True) or side != 'behind' or gap >= .8)
             nearby.append({'idx': car['idx'], 'name': car.get('name'), 'class_name': car.get('class_name'),
-                           'side': side, 'kind': kind, 'gap_estimate_s': round(gap, 1),
+                           'side': side, 'kind': kind, 'laps_ahead': lap_offset, 'gap_estimate_s': round(gap, 1),
                            'close': side == 'behind' and gap <= .7, 'close_key': 'close_behind' if arrived else None,
                            'approaching': closing, 'catch_estimate_s': round(eta, 1) if eta is not None else None,
                            'time_gap_s': round(seconds, 2) if seconds is not None else None,
@@ -232,6 +250,16 @@ class TrafficApproach:
         return view
 
 
+def _traffic_pace(own, race):
+    # A 780 m oval has real 19 s laps. Only accept short laps at plausible measured lengths.
+    length = finite(race.get('track_length_m'))
+    for field in ('last_lap_s', 'class_est_lap_s'):
+        pace = finite(own.get(field))
+        if pace is not None and (20 < pace < 1800 or 10 <= pace <= 20 and length and 0 < length <= pace * 100):
+            return pace
+    return None
+
+
 def traffic_context(race, at):
     """Observation context for a corner, never an attribution of a time loss.
 
@@ -244,23 +272,18 @@ def traffic_context(race, at):
     pct = finite(own.get('distance_pct'))
     if stamp is None or at is None or not 0 <= at - stamp <= 2 or pct is None or progress(own) is None:
         return 'UNKNOWN'
-    if race.get('position_age_s') is not None and not 0 <= race['position_age_s'] <= 2:
+    if position_observation(race, at)['status'] != 'CURRENT':
         return 'UNKNOWN'
-    pace = finite(own.get('last_lap_s'))
-    if pace is None or not 20 < pace < 1800:
-        pace = finite(own.get('class_est_lap_s'))
-    unknown = False
+    pace, unknown = _traffic_pace(own, race), False
     for car in cars:
         if car is own or car.get('on_pit_road') is True:
             continue
-        if progress(car) is None:
-            unknown = True
+        if place(car) is None or pace is None:
+            unknown = True          # without a pace no distance can be called clear. Nobody else needs none
             continue
         delta = (car['distance_pct'] - pct + .5) % 1 - .5
-        if pace and 20 < pace < 1800 and abs(delta) * pace <= TrafficApproach.NEAR_S:
+        if abs(delta) * pace <= TrafficApproach.NEAR_S:
             return 'TRAFFIC_PRESENT'
-        if pace is None:
-            unknown = True
     return 'UNKNOWN' if unknown else 'SOLO'
 
 
@@ -291,20 +314,18 @@ def lap_traffic_context(race, at, *, immediate=False):
     if (stamp is None or at is None or not 0 <= at - stamp <= 2 or progress(own) is None
             or race.get('position_age_s') is not None and not 0 <= race['position_age_s'] <= 2):
         return 'UNKNOWN'
-    pace = finite(own.get('last_lap_s'))
-    if pace is None or not 20 < pace < 1800:
-        pace = finite(own.get('class_est_lap_s'))
-    if pace is None or not 20 < pace < 1800:
+    pace = _traffic_pace(own, race)
+    if pace is None:
         return 'UNKNOWN'
     front = rear = False
     for car in cars:
         if car is own or car.get('on_pit_road') is True:
             continue
         # Both adapters normalize these explicit non-contact states. Missing
-        # surface, off-track and conflicting pit-lane coverage remain unknown.
+        # surface and conflicting pit-lane coverage remain unknown.
         if race.get('game') in ('iracing', 'lmu') and car.get('track_surface') in (-1, 1):
             continue
-        if progress(car) is None:
+        if place(car) is None:
             return 'UNKNOWN'
         delta = (car['distance_pct'] - own['distance_pct'] + .5) % 1 - .5
         if abs(delta) * pace <= TrafficApproach.NEAR_S:
@@ -373,17 +394,15 @@ class HazardWatch:
         cars = race.get('cars') or []
         own = next((c for c in cars if c.get('idx') == race.get('player_idx')), {})
         own_pct = finite(own.get('distance_pct'))
-        pace = finite(own.get('last_lap_s'))
-        if pace is None or not 20 < pace < 1800:
-            pace = finite(own.get('class_est_lap_s'))
+        pace = _traffic_pace(own, race)
         if (scope[0] == 'lmu' and race.get('game', scope[0]) == 'lmu'
-                and (pace is None or not 20 < pace < 1800)):
+                and pace is None):
             self._lmu_first_lap(race, own, now, decision)
             return
         if self.first_lap is not None:
             self.reset()
         if (own_pct is None or not 0 <= own_pct < 1 or own.get('on_pit_road') is not False
-                or own.get('track_surface') != 3 or pace is None or not 20 < pace < 1800):
+                or own.get('track_surface') != 3 or pace is None):
             self.reset()
             return
         old_own = self.previous.get(own['idx'])
@@ -413,7 +432,7 @@ class HazardWatch:
                     else 'hazard_slow_ahead' if surface == 3 and slow else None)
             if kind:
                 hazards.append({'idx': car['idx'], 'name': car.get('name'), 'kind': kind,
-                                'evidence_epoch': self.epoch, 'gap_estimate_s': round(gap, 1)})
+                                'evidence_epoch': self.epoch, 'gap_estimate_s': round(gap, 1), 'distance_pct': pct})
         self.previous, self.updated_at = current, now
         self.source_at, self.source_age = source_at, decision['source_age_s']
         self.hazards = sorted(hazards, key=lambda h: h['gap_estimate_s'])
@@ -507,7 +526,7 @@ class HazardWatch:
             if 1.5 <= eta <= 10:
                 kind = 'hazard_off_ahead' if surface == 0 else 'hazard_slow_ahead'
                 self.hazards.append({'idx': idx, 'name': name, 'kind': kind,
-                                     'evidence_epoch': self.epoch, 'gap_estimate_s': round(eta, 1)})
+                                     'evidence_epoch': self.epoch, 'gap_estimate_s': round(eta, 1), 'distance_pct': there % 1})
         self.hazards.sort(key=lambda h: h['gap_estimate_s'])
 
     def view(self, now):
@@ -523,7 +542,8 @@ class PitBoxGuide:
     infers a box after towing, a jump, a reversal or an invalid SDK position.
     Distances remain estimates even when the local projection is consistent.
     """
-    THRESHOLDS = (200, 100, 50, 20, 10)
+    THRESHOLDS = (200, 100, 50, 10)  # No 20 m: the 10 m call cut it off almost every time.
+    BRAKE_EVIDENCE_M = 80.
 
     def __init__(self):
         self.reset()
@@ -533,11 +553,67 @@ class PitBoxGuide:
         self.identity = None
         self.entered = False
         self.blocked = False
+        # iRacing occasionally exposes one out-of-range LapDistPct value at
+        # the finish line.  Keep that frame pending until the next observed
+        # frame proves that the car continued forwards.  LMU never uses this
+        # recovery path.
+        self.boundary_pending = None
+        self.boundary_recovered = False
         self.travel, self.projected = 0., 0.
         self.distance = None
         self.reason = '피트 진입 대기'
         self.crossed = set()
         self.last_threshold = None
+        self.brake_observed = False
+        self.brake_seen = False
+
+    @staticmethod
+    def _forward_delta(old_pct, new_pct, length):
+        return ((new_pct - old_pct + .5) % 1 - .5) * length
+
+    def _boundary_candidate(self, sample, metadata, now, length, pct, speed):
+        """Return a wrapped position only for a tiny, one-frame iRacing glitch.
+
+        This is deliberately a current-frame check.  It does not repair the
+        frame or announce a threshold until a later frame has independently
+        confirmed the motion.
+        """
+        if metadata.get('game') != 'iracing' or self.last is None:
+            return None
+        if pct is None or 0 <= pct < 1 or length is None or speed is None:
+            return None
+        if sample.get('on_track') is not True or sample.get('is_replay') is not False:
+            return None
+        if (finite(sample.get('tow_time_s')) or 0) > 0 or not 1 < speed < 40:
+            return None
+        old_pct = self.last['pct']
+        dt = now - self.last['at']
+        if not 0 < dt <= .12 or not 0 <= old_pct < 1:
+            return None
+        if min(abs(pct), abs(pct - 1)) * length > .5 or min(old_pct, 1 - old_pct) * length > 6:
+            return None
+        movement = self._forward_delta(old_pct, pct, length)
+        expected = speed * dt
+        if movement <= 0 or abs(movement - expected) > .25 + expected * .15:
+            return None
+        return pct % 1
+
+    def _boundary_confirmed(self, now, length, pct, speed):
+        """Check the first valid frame after a pending boundary sample."""
+        pending = self.boundary_pending
+        if pending is None:
+            return True
+        self.boundary_pending = None
+        step = now - pending['at']
+        advance = self._forward_delta(pending['pct'], pct, length)
+        dt = now - self.last['at']
+        movement = self._forward_delta(self.last['pct'], pct, length)
+        expected = speed * dt
+        self.boundary_recovered = (0 < step <= .12 and advance > 0 and 1 < speed < 40
+                                   and abs(advance - speed * step) <= .25 + speed * step * .15
+                                   and 0 < dt <= .21 and movement > 0
+                                   and abs(movement - expected) <= .5 + expected * .2)
+        return self.boundary_recovered
 
     def ingest(self, sample, previous, metadata, now):
         self.last_threshold = None
@@ -549,7 +625,7 @@ class PitBoxGuide:
             self.entered = True
         length, box = finite(metadata.get('track_length_m')), finite(metadata.get('pit_box_pct'))
         pct, speed = finite(sample.get('distance_pct')), finite(sample.get('speed_mps'))
-        signature = (length, box, metadata.get('player_idx'))
+        signature = (length, box, metadata.get('player_idx'), metadata.get('game'))
         # LMU indexes by native vehicle ID, independent of the field size.
         lmu = metadata.get('game') == 'lmu'
         max_id = 65535 if lmu else 127
@@ -561,13 +637,28 @@ class PitBoxGuide:
                  and sample.get('on_track') is True and sample.get('is_replay') is False
                  and (finite(sample.get('tow_time_s')) or 0) <= 0)
         if not valid or not self.entered or self.identity is not None and self.identity != signature:
+            # A single, tiny out-of-range iRacing sample can be a finish-line
+            # wrap.  Do not infer its value yet.  The next valid sample must
+            # confirm continuous forward motion before this guide resumes.
+            wrapped = self._boundary_candidate(sample, metadata, now, length, pct, speed)
+            if (wrapped is not None and not self.blocked and self.boundary_pending is None
+                    and self.identity == signature):
+                self.boundary_pending = {'at': now, 'pct': wrapped}
+                self.reason = '피트로드 위치 확인 중'
+                return None
             self.blocked = True
+            self.boundary_pending = None
             self.distance = None
             self.reason = '박스 위치·주행 데이터 확인 필요'
             return None
         self.identity = signature
         if self.blocked:
             self.distance = None
+            return None
+        if not self._boundary_confirmed(now, length, pct, speed):
+            self.blocked = True
+            self.distance = None
+            self.reason = '피트 위치 변화 불일치·이번 진입 안내 중지'
             return None
         projected_distance = ((box - pct) % 1) * length
         old = self.last
@@ -602,6 +693,13 @@ class PitBoxGuide:
             return None
         old_distance = self.distance
         self.distance = projected_distance * scale
+        # Braking for the pit speed limit far from the box is not evidence
+        # of a stop. Only count braking at a confirmed, near-box position.
+        brake = finite(sample.get('brake'))
+        if brake is not None:
+            self.brake_observed = True
+            if brake > .05 and self.distance <= self.BRAKE_EVIDENCE_M:
+                self.brake_seen = True
         self.reason = '피트박스까지 추정 거리'
         if speed < 2 or sample.get('pit_service_status') in (1, 2, 100, 101, 102, 103, 104, 105):
             return None
@@ -610,10 +708,16 @@ class PitBoxGuide:
                       and old_distance is not None and old_distance > t + 1e-6 and self.distance <= t + 1e-6]
         self.crossed.update(thresholds)
         if thresholds:
+            # Keep the legacy countdown without pedal data on clean entries.
+            # A recovered entry needs positive evidence before adding a 10 m call.
+            if (min(thresholds) == 10 and metadata.get('game') == 'iracing'
+                    and (self.brake_observed or self.boundary_recovered) and not self.brake_seen):
+                return None
             self.last_threshold = min(thresholds)
             return self.last_threshold
         return None
 
     def view(self):
-        return {'distance_estimate_m': round(self.distance) if self.distance is not None else None,
-                'ready': self.distance is not None and not self.blocked, 'reason': self.reason}
+        ready = self.distance is not None and not self.blocked and self.boundary_pending is None
+        return {'distance_estimate_m': round(self.distance) if ready else None,
+                'ready': ready, 'reason': self.reason}

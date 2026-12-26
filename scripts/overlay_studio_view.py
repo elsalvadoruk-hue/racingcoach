@@ -70,6 +70,7 @@ def draw_coaching(hud):
               json.dumps([items.get(key) for key in [selected, *slots[1:3]]], sort_keys=True),
               json.dumps(card, sort_keys=True), json.dumps(presentation.get('reference') if presentation else None, sort_keys=True),
               (presentation or {}).get('state'), (presentation or {}).get('group_count'),
+              ((presentation or {}).get('layout') or {}).get('waiting'),
               footer_present,caption_present,hud.scale_x,hud.scale_y)
     if getattr(hud, 'coaching_ticket', None) == ticket:
         hud.draw_footer_notice(card)

@@ -60,8 +60,8 @@ class HistoryRefreshTests(unittest.TestCase):
         snapshot = self.store.report_snapshot('iracing')
         self.assertEqual(snapshot['source_count'], 1)
         metrics = snapshot['drives'][0]['observations'][0]['metrics']
-        self.assertEqual(metrics['calculation_version'], 'observed-metrics-v5')
-        self.assertEqual(metrics['driving']['replay_status'], 'UNKNOWN')
+        self.assertEqual(metrics['calculation_version'], 'observed-metrics-v6')
+        self.assertEqual(metrics['driving']['replay_status'], 'CONFIRMED_NON_REPLAY')
         self.assertGreater(metrics['driving']['time_s'], 0)
         self.assertEqual(original, self.telemetry.path.read_bytes())
         self.assertEqual(database, self.database.read_bytes())
@@ -122,7 +122,7 @@ class HistoryRefreshTests(unittest.TestCase):
         self.assertEqual(outdated_sources(self.store.report_snapshot('iracing')),{self.source_id})
         self.assertEqual(self.run_refresh()['updated'],1)
         metrics=self.store.report_snapshot('iracing')['drives'][0]['observations'][0]['metrics']
-        self.assertEqual(metrics['calculation_version'],'observed-metrics-v5')
+        self.assertEqual(metrics['calculation_version'],'observed-metrics-v6')
         self.assertEqual(metrics['incidents']['increase_points'],1)
         self.assertIn('lap_quality',metrics)
         self.assertEqual(outdated_sources(self.store.report_snapshot('iracing')),set())

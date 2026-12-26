@@ -52,6 +52,7 @@ MAX_ATTEMPTS, RETRY_AFTER_S = 3, 1800
 DAILY_LIMIT = 20             # the receiving script takes 300 a day from everyone together
 CHECK_EVERY_S = 60
 FILE_NAME = 'session-log-auto.json'
+_state_lock = threading.RLock()
 
 
 def path():
@@ -77,6 +78,13 @@ def load():
 
 
 def save(state):
+    with _state_lock:
+        if 'expected_consent' in state and load()['consent'] != state['expected_consent']:
+            return
+        _write(state)
+
+
+def _write(state):
     target = path()
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix('.tmp')
@@ -87,22 +95,28 @@ def save(state):
 
 def set_enabled(enabled, consent_version=None, now=None):
     """Turn sending on (with the consent the screen showed) or off. Returns the status."""
-    state = load()
-    if enabled:
-        if consent_version != CONSENT_VERSION:
-            raise ValueError('안내문을 다시 확인한 뒤 켜 주세요.')
-        state['consent'] = {'version': CONSENT_VERSION, 'given_at': now or time.time()}
-        state['speech'] = {**state.get('speech',{}),'failures':0,'error':None,'tried_at':0}
-        state['mappings'] = {}
-    else:
-        state['consent'] = None
-    save(state)
-    return status()
+    with _state_lock:
+        state = load()
+        if enabled:
+            if consent_version != CONSENT_VERSION:
+                raise ValueError('안내문을 다시 확인한 뒤 켜 주세요.')
+            state['consent'] = {'version': CONSENT_VERSION, 'given_at': now or time.time()}
+            state['speech'] = {**state.get('speech',{}),'failures':0,'error':None,'tried_at':0}
+            state['mappings'] = {}
+        else:
+            state['consent'] = None
+        _write(state)
+        return status()
+
+
+def _receipt(entry):
+    # Keep old receipts on disk, but never report retired attachments on a new attempt.
+    return {k: v for k, v in entry.items() if k not in ('engineer_included', 'engineer_omitted')}
 
 
 def status():
     state = load()
-    runs = sorted(({'run_id': run_id, **entry} for run_id, entry in state['runs'].items()),
+    runs = sorted(({'run_id': run_id, **_receipt(entry)} for run_id, entry in state['runs'].items()),
                   key=lambda entry: -(entry.get('ended_at') or 0))
     return {'enabled': bool(state['consent']), 'consent_version': CONSENT_VERSION,
             'reconsent_required':state['reconsent_required'], 'previous_consent_version':state['previous_consent_version'],
@@ -170,9 +184,12 @@ class AutoUploader:
                     except ValueError as exc:
                         speech['error']=str(exc)
                         speech['failures']=speech.get('failures',0)+1
-                    latest=load()
-                    if latest['consent'] != state['consent']: return 0
-                    latest['speech']=speech;save(latest);state=latest
+                    with _state_lock:
+                        latest=load()
+                        if latest['consent'] != state['consent']: return 0
+                        latest['speech'] = speech
+                        save(dict(latest, expected_consent=state['consent']))
+                        state = latest
             runs = session_log.sessions(self.store, 30)
             consent = state['consent']
             state = self.send_mappings(state, runs, current, now, today, url)
@@ -195,7 +212,7 @@ class AutoUploader:
                     continue      # an extra waits until the driver is off track; not a failed attempt
                 except ValueError as exc:
                     error = exc
-                entry = {**entry, 'track': run.get('track'), 'car': run.get('car'), 'ended_at': run['ended_at'],
+                entry = {**_receipt(entry), 'track': run.get('track'), 'car': run.get('car'), 'ended_at': run['ended_at'],
                          'attempts': entry.get('attempts', 0) + 1, 'tried_at': now}
                 try:
                     if error is not None:
@@ -210,12 +227,13 @@ class AutoUploader:
                     sent_today += 1
                 except ValueError as exc:
                     entry['error'] = str(exc)
-                latest = load()
-                if latest['consent'] != state['consent']:
-                    return count
-                state = latest
-                state['runs'][run['run_id']] = entry
-                save(state)
+                with _state_lock:
+                    latest = load()
+                    if latest['consent'] != state['consent']:
+                        return count
+                    state = latest
+                    state['runs'][run['run_id']] = entry
+                    save(dict(state, expected_consent=state['consent']))
             return count
 
     def send_mappings(self, state, runs, current, now, today, url):
@@ -242,8 +260,9 @@ class AutoUploader:
                 progress['completed_fingerprint'] = prepared['fingerprint']
         except (ValueError,OSError,sqlite3.Error) as exc:
             progress = {**progress,'tried_at':now,'error':str(exc),'failures':progress.get('failures',0)+1}
-        latest=load()
-        if latest['consent'] == state['consent']:
-            latest['mappings']=progress
-            save(latest)
-        return latest
+        with _state_lock:
+            latest=load()
+            if latest['consent'] == state['consent']:
+                latest['mappings']=progress
+                save(dict(latest, expected_consent=state['consent']))
+            return latest

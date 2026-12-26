@@ -6,6 +6,7 @@ import { Play, RadioTower, Square, Volume2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { NativeSelect } from './ui/native-select';
 import { Input } from './ui/input';
+import { Switch } from './ui/switch';
 import React from 'react';
 import { STANDBY_MESSAGE } from '../audioHost';
 import { readGameItem } from '../lib/gameStorage';
@@ -54,7 +55,13 @@ export function PitWallSettings({ preferences, onChange, view, provider = 'iRaci
         <Field><FieldLabel htmlFor="race-plan-stops">경기 전체 의무 정차 횟수</FieldLabel><Input id="race-plan-stops" type="number" min="0" max="20" placeholder="규칙 미확인" disabled={!run} value={sameRun ? preferences.minimum_stops ?? '' : ''} onChange={e => changePlan('minimum_stops', e.target.value, 0, 20)} /></Field>
         <Field><FieldLabel htmlFor="wall-fuel-mode">연료 절약 목표</FieldLabel><NativeSelect id="wall-fuel-mode" aria-label="연료 절약 목표" value={preferences.fuel_save_mode || 'finish'} onChange={e => onChange({ fuel_save_mode: e.target.value })}><option value="finish">무급유 완주</option><option value="reserve">무급유 완주 + 안전 여유</option><option value="off">절약 피드백 끄기</option></NativeSelect></Field>
         <Field><FieldLabel htmlFor="wall-reserve">완주 여유 연료 · 랩</FieldLabel><Input id="wall-reserve" aria-label="완주 여유 연료 랩" type="number" min="0" max="3" step="0.1" value={preferences.reserve_laps} onChange={e => { const n = Number(e.target.value); if (e.target.value !== '' && Number.isFinite(n) && n >= 0 && n <= 3) onChange({ reserve_laps: n }); }} /></Field>
-        <Field><FieldLabel htmlFor="wall-pit-loss">예상 피트 총손실 · 초</FieldLabel><Input id="wall-pit-loss" aria-label="예상 피트 총손실 초" type="number" min="1" max="600" step="1" placeholder={view?.pit_loss_auto_s != null ? `자동 ${Math.round(view.pit_loss_auto_s)}초` : '진입 + 작업 + 복귀'} value={preferences.pit_loss_s ?? ''} onChange={e => { const n = Number(e.target.value); if (e.target.value === '') onChange({ pit_loss_s: null }); else if (Number.isFinite(n) && n > 0 && n <= 600) onChange({ pit_loss_s: n }); }} /></Field>
+        <Field><FieldLabel htmlFor="wall-pit-loss">예상 피트 총손실 · 초</FieldLabel>
+          <Input id="wall-pit-loss" aria-label="예상 피트 총손실 초" aria-describedby={lmu ? undefined : 'wall-pit-loss-help'} type="number" min="0" max="600" step="any" placeholder={Number.isFinite(view?.pit_loss_auto_s) ? `자동 ${view.pit_loss_auto_s.toFixed(1)}초` : '진입 + 작업 + 복귀'} value={preferences.pit_loss_s ?? ''} onChange={e => { const n = Number(e.target.value); if (e.target.value === '') onChange({ pit_loss_s: null }); else if (Number.isFinite(n) && n > 0 && n <= 600) onChange({ pit_loss_s: n }); }} />
+          {!lmu && <p id="wall-pit-loss-help" className="mt-1 text-xs text-muted-foreground">
+            {preferences.pit_loss_s != null ? '직접 입력한 총손실을 사용합니다. 자동 계산으로 돌아가려면 비워 주세요.'
+              : '비워 두면 코스별 통과 손실과 코스·차량별 급유 기록으로 계산합니다. 1시간 미만 경기와 그 이상을 구분하고, 다른 트랙의 급유 속도는 1시간 미만일 때만 참고합니다.'}
+          </p>}
+        </Field>
         <Field><FieldLabel htmlFor="wall-pit-rule">피트 작업 방식 · 인듀런스</FieldLabel><NativeSelect id="wall-pit-rule" aria-label="피트 작업 방식" value={preferences.pit_rule || 'UNKNOWN'} onChange={e => onChange({ pit_rule: e.target.value })}><option value="UNKNOWN">{view?.pit_rule_source === 'RECORD' ? `자동 · 지난 경기 기록: ${view.pit_rule === 'SEQUENTIAL' ? '순차' : '동시'} 교체` : '자동 · 지난 경기 기록 따르기'}</option><option value="CONCURRENT">동시 교체 (급유와 타이어 같이)</option><option value="SEQUENTIAL">순차 교체 (급유 뒤 타이어)</option></NativeSelect>
           {!lmu && (preferences.pit_rule || 'UNKNOWN') === 'UNKNOWN' && <p className="mt-1 text-xs text-muted-foreground" data-testid="pit-rule-note">{view?.pit_rule_source === 'RECORD' ? '이 시리즈의 지난 경기 피트 기록대로 타이어 계획을 세웁니다.' : '이 시리즈의 공식 경기 기록이 있으면 그대로 따르고, 없으면 타이어 안내를 하지 않습니다.'}</p>}</Field>
         <Field><FieldLabel htmlFor="wall-hold">제동·조향 앞에서 말 시작 보류</FieldLabel><NativeSelect id="wall-hold" aria-label="제동 조향 앞에서 말 시작 보류" value={preferences.hold_enabled === false ? 'off' : 'on'} onChange={e => onChange({ hold_enabled: e.target.value === 'on' })}><option value="on">켜기</option><option value="off">끄기 · 언제든 말함</option></NativeSelect></Field>
@@ -66,7 +73,7 @@ export function PitWallSettings({ preferences, onChange, view, provider = 'iRaci
   );
 }
 
-export default function PitWall({ enabled, onToggle, preferences, onChange, view, engineers, onTestVoice, busy, speaking, standby = false, statusText, spotter }) {
+export default function PitWall({ enabled, onToggle, preferences, onChange, view, engineers, onTestVoice, busy, speaking, standby = false, textOnly = false, speak = true, onSpeakChange, statusText, spotter }) {
   const { selectedGame, activeGame } = useGame();
   const provider = selectedGame === 'lmu' ? 'LMU' : 'iRacing';
   const voicePending = spotter?.preparing || spotter?.settingsBusy || spotter?.library?.operation?.state === 'RUNNING';
@@ -79,7 +86,8 @@ export default function PitWall({ enabled, onToggle, preferences, onChange, view
       action={<Button variant={enabled ? 'outline' : 'default'} aria-pressed={enabled} onClick={onToggle}>{enabled ? <Square data-icon="inline-start" /> : <Play data-icon="inline-start" />}{enabled ? '자동 보고 중지' : '자동 보고 시작'}</Button>} />
     <p className="text-sm font-medium">{provider} 피트월 설정</p>
     <GameSettingsNotice />
-    <p role="status" className="text-sm text-muted-foreground">{spotter?.streamSync?.message || statusText || (enabled && preferences.level !== 'off' ? standby ? STANDBY_MESSAGE : speaking ? '엔지니어 발화 중 · 다음 보고는 순서대로 전달' : view?.active ? '자동 보고 활성 · 상황 변화를 확인 중' : '자동 보고 활성 · 진행 중인 Race 세션 대기' : '자동 보고 꺼짐 · 질문은 인식기·API 설정과 측정 데이터에 따라 사용할 수 있습니다.')}</p>
+    <p role="status" className="text-sm text-muted-foreground">{spotter?.streamSync?.message || statusText || (enabled && preferences.level !== 'off' ? standby ? STANDBY_MESSAGE : textOnly ? '자동 보고 문자 전용 · 레이스 계획 음성 꺼짐' : speaking ? '엔지니어 발화 중 · 다음 보고는 순서대로 전달' : view?.active ? '자동 보고 활성 · 상황 변화를 확인 중' : '자동 보고 활성 · 진행 중인 Race 세션 대기' : '자동 보고 꺼짐 · 질문은 인식기·API 설정과 측정 데이터에 따라 사용할 수 있습니다.')}</p>
+    {onSpeakChange && <Field orientation="horizontal" className="my-3"><FieldLabel htmlFor="wall-speak">자동 보고·레이스 계획을 음성으로 듣기</FieldLabel><Switch id="wall-speak" checked={speak} onCheckedChange={onSpeakChange} /></Field>}
     {spotter?.streamSync?.canRetry && <Button type="button" variant="outline" size="sm" onClick={spotter.retryStream}>기본 보고 연결 다시 준비</Button>}
     <details className="voice-basic-settings"><summary>연료·발화 설정</summary>
     <PitWallSettings preferences={preferences} onChange={onChange} view={view} provider={provider} />

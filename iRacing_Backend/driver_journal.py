@@ -284,9 +284,13 @@ class DriverJournal:
                           'NATIVE_IDENTITY_REQUIRED' if drive['identity_status'] != 'NATIVE' else None)
                 laps, _ = _lap_selection(drive)
                 # Explicit non-replay evidence is required in both driving and lap facts.
+                # A pause outside a measured lap can make total driving time partial.
                 confirmed = all(_replay_status(observation) == 'CONFIRMED_NON_REPLAY'
-                                and observation.get('metrics', {}).get('driving', {}).get('status') == 'OBSERVED'
-                                for observation in drive['observations'])
+                                and (driving.get('status') == 'OBSERVED' or (
+                                    driving.get('status') == 'PARTIAL' and driving.get('intervals')
+                                    and set(driving.get('reason_codes', [])) <= {'NON_DRIVING_SAMPLES_EXCLUDED', 'SAMPLE_GAP'}))
+                                for observation in drive['observations']
+                                for driving in [observation.get('metrics', {}).get('driving', {})])
                 confirmed &= bool(laps) and all(lap.get('replay_status') == 'CONFIRMED_NON_REPLAY' for lap in laps)
                 evidence = dict(drive_id=drive['drive_id'], source_ids=drive['source_ids'], recorded_at=drive.get('recorded_at'),
                                 **(_stats(laps) if laps else dict(lap_count=0, median_lap_s=None, mad_pct=None)))

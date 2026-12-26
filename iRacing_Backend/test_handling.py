@@ -210,6 +210,21 @@ class HandlingTests(unittest.TestCase):
             stored = json.loads(history.path.read_text(encoding='utf-8'))
             self.assertEqual(sum(len(rows) for values in stored['corners'].values() for rows in values.values()), 1)
 
+    def test_a_damaged_history_is_kept_and_starts_again(self):
+        for damage in (bytes(200), b'{"files": {"a"', b'[]', b'{"files": {}}', b'{"files": {}, "corners": {"k": null}}',
+                       b'{"files": {"a": null}, "corners": {}}', b'{"files": {"a": 1}, "corners": {"k": {"a": [{}]}}}',
+                       b'{"files": {"a": 1}, "corners": {"k": {"a": [{"kind": "a", "phase": "b", "time_cost_s": "x"}]}}}'):
+            with self.subTest(damage=damage[:9]), tempfile.TemporaryDirectory() as folder:
+                history = HandlingHistory(Path(folder) / 'handling.json')
+                history.path.write_bytes(damage)
+                item = {**CORNER, 'corner_id': 'C1', 'kind': 'understeer', 'phase': 'rotation',
+                        'laps': 3, 'of_laps': 6, 'time_cost_s': .1}
+                for name in ('one', 'two'):
+                    repeat = history.update({'car_path': 'test-car', 'track_platform_id': 1}, (name, 1, 1), {'corners': [item]})
+                self.assertEqual(repeat[0]['files'], 2)
+                kept, = Path(folder).glob('handling.damaged-*.json')
+                self.assertEqual(kept.read_bytes(), damage)
+
     def test_history_keeps_only_fifty_files_and_separates_contexts(self):
         with tempfile.TemporaryDirectory() as folder:
             history = HandlingHistory(Path(folder) / 'history.json')

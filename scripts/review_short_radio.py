@@ -24,7 +24,18 @@ def render(store, server=False):
 
 def write_preview(store):
     path = ROOT / 'output/radio-variation-rebuild-20261114/index.html'
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(render(store))
+
+
+def apply_selection(store, selection):
+    result = store.apply(selection)
+    if store.directory == (ROOT / 'data/reviewed_radio').resolve():
+        try:
+            write_preview(store)
+        except (OSError, ValueError, KeyError) as error:
+            result['previewWarning'] = str(error)
+    return result
 
 
 def serve(store, port, open_browser=False):
@@ -71,10 +82,7 @@ def serve(store, port, open_browser=False):
                     manifest, _ = store.validate(value)
                     return self.reply(200, {'selectedFiles': len(manifest['entries']), 'valid': True})
                 if self.path == '/api/apply':
-                    result = store.apply(value)
-                    if store.directory == (ROOT / 'data/reviewed_radio').resolve():
-                        write_preview(store)
-                    return self.reply(200, result)
+                    return self.reply(200, apply_selection(store, value))
                 if self.path == '/api/shutdown':
                     self.reply(200, {'closed': True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -102,9 +110,7 @@ if __name__ == '__main__':
     store = ShortRadioSelection(args.directory)
     if args.apply:
         selection = json.loads(args.apply.read_text(encoding='utf-8-sig'))
-        print(json.dumps(store.apply(selection), ensure_ascii=False))
-        if store.directory == (ROOT / 'data/reviewed_radio').resolve():
-            write_preview(store)
+        print(json.dumps(apply_selection(store, selection), ensure_ascii=False))
     elif args.write_preview:
         write_preview(store)
     else:

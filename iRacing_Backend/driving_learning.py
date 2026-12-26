@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from copy import deepcopy
+import logging
 from hashlib import sha256
 import json
 import math
@@ -17,6 +18,8 @@ from statistics import median
 import threading
 import uuid
 import time
+
+from app_settings import set_aside
 
 MAX_ROWS = 1800
 MAX_BYTES = 4_000_000
@@ -481,8 +484,9 @@ class DrivingHistory:
         self.limit = min(MAX_ROWS, max(1, limit))
         self._rows = []
         self._digest = None
+        self._waiting = []      # measured passes the file could not take yet
 
-    def _refresh(self):
+    def _refresh(self, *, updating=False):
         """Under _LOCK. Cache only validated rows, keyed by exact file content."""
         if self.path is not None:
             try:
@@ -490,6 +494,8 @@ class DrivingHistory:
                     if self._digest is not None:
                         checked = _history_digest(stream)
                         if checked is None:
+                            if updating:
+                                raise ValueError('oversized history')
                             return []
                         if checked == self._digest:
                             return self._rows
@@ -498,17 +504,33 @@ class DrivingHistory:
                         stream.seek(0)
                     raw = stream.read(MAX_BYTES + 1)
                 if len(raw) > MAX_BYTES:
+                    if updating:
+                        raise ValueError('oversized history')
                     return []
                 digest = sha256(raw).digest()
                 if digest == self._digest:
                     return self._rows
                 value = json.loads(raw.decode('utf-8'))
-                rows = value.get('rows') if isinstance(value, dict) and value.get('version') == 1 else []
+                rows = value.get('rows') if isinstance(value, dict) and value.get('version') == 1 else None
                 if isinstance(rows, list):
                     self._rows = unique(cleaned for r in rows if (cleaned := clean_row(r)) is not None)[-self.limit:]
                     self._digest = digest
-            except (OSError, ValueError, TypeError, RecursionError):
-                pass
+                else:
+                    raise ValueError("invalid history")
+            except FileNotFoundError:
+                self._rows, self._digest = [], None
+            except OSError:
+                logging.getLogger(__name__).warning('Driving history read failed, the new passes wait')
+                return None if updating else self._rows
+            except (ValueError, TypeError, RecursionError):
+                # Reading it again never helps. The rows already read in this run stay.
+                if not updating:
+                    return self._rows
+                if not set_aside(self.path):
+                    return None
+                # They wait with the new passes until a file holds them again.
+                self._waiting = unique([*self._rows, *self._waiting])[-self.limit:]
+                self._digest = None
         return self._rows
 
     @staticmethod
@@ -526,20 +548,31 @@ class DrivingHistory:
 
     def rows(self, *, scope=None, _for_fit=False):
         with _LOCK:
-            return self._snapshot(self._refresh(), scope, _for_fit=_for_fit)
+            rows = self._refresh() or []
+            if _for_fit and self._waiting:
+                rows = self._merge(rows, self._waiting)  # learning goes on with what is not saved yet
+            return self._snapshot(rows, scope, _for_fit=_for_fit)
+
+    def _merge(self, current, added):
+        merged = unique([*current, *added])[-self.limit:]
+        now = time.time()
+        merged = [r for r in merged if 0 <= now-r['created'] <= RETENTION_S]
+        # Nested fields are private. Never change the last good snapshot
+        # before the replacement succeeds, even when retention shifts ids.
+        for ordinal, row in enumerate(merged):
+            if type(row['ordinal']) is not int or row['ordinal'] != ordinal:
+                merged[ordinal] = dict(row, ordinal=ordinal)
+        return merged
 
     def update(self, rows, *, scope=None, _for_fit=False):
         with _LOCK:
-            current = self._refresh()
-            added = (cleaned for r in rows if (cleaned := clean_row(r)) is not None)
-            merged = unique([*current, *added])[-self.limit:]
-            now = time.time()
-            merged = [r for r in merged if 0 <= now-r['created'] <= RETENTION_S]
-            # Nested fields are private. Never change the last good snapshot
-            # before the replacement succeeds, even when retention shifts ids.
-            for ordinal, row in enumerate(merged):
-                if type(row['ordinal']) is not int or row['ordinal'] != ordinal:
-                    merged[ordinal] = dict(row, ordinal=ordinal)
+            added = [cleaned for r in rows if (cleaned := clean_row(r)) is not None]
+            current = self._refresh(updating=True)
+            # Only a finished write below takes them off the list again.
+            added = self._waiting = unique([*self._waiting, *added])[-self.limit:]
+            if current is None:
+                return self._snapshot(self._merge(self._rows, added), scope, _for_fit=_for_fit)
+            merged = self._merge(current, added)
             if self.path is None:
                 merged, _ = _write_history(merged)
             else:
@@ -553,5 +586,5 @@ class DrivingHistory:
                 finally:
                     temporary.unlink(missing_ok=True)
                 self._digest = digest
-            self._rows = merged
+            self._rows, self._waiting = merged, []
             return self._snapshot(merged, scope, _for_fit=_for_fit)

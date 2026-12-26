@@ -12,10 +12,13 @@ import os
 from pathlib import Path
 import threading
 import time
+import logging
+import math
 import warnings
 
 import numpy as np
 
+from app_settings import set_aside
 from corner_events import RawLap, _edges, _window_ok
 
 UNDER_B, OVER_B = .85, 1.15
@@ -546,7 +549,8 @@ def analyze_handling(analyzer, corners, *, include_observations=False):
                     continue
                 applicable_keys.add((corner['id'], phase))
                 data = prepare_phase(raw, bounds['start_pct'], bounds['end_pct'], model)
-                prepared[(corner['id'], phase)].append({'lap': lap.lap_number, 'time_s': elapsed, 'data': data})
+                prepared[(corner['id'], phase)].append({'lap': lap.lap_number, 'time_s': elapsed, 'data': data,
+                                                       'sample_range': [lap.start_idx, lap.end_idx]})
     selections = {id(raw): np.zeros(len(raw.time_s), dtype=bool) for _, _, raw in laps}
     for rows in prepared.values():
         for row in rows:
@@ -596,7 +600,8 @@ def analyze_handling(analyzer, corners, *, include_observations=False):
             data = row['data']
             v_start = (float(np.interp(data['start'], data['local'].pct, data['local'].channels['Speed']))
                        if data is not None else None)
-            observations[key].append({'lap': row['lap'], 'time_s': row['time_s'], 'v_start': v_start, **measured})
+            observations[key].append({'lap': row['lap'], 'sample_range': row['sample_range'],
+                                      'time_s': row['time_s'], 'v_start': v_start, **measured})
     time_rows = [{'corner_id': key[0], **row} for key, rows in observations.items() for row in rows]
     adjusted = adjusted_corner_times(time_rows, corners)
     signature = getattr(analyzer.telemetry, 'signature', None)
@@ -678,7 +683,23 @@ class HandlingHistory:
         with self._lock:
             try:
                 stored = json.loads(self.path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
+                # Every level that is used below. One wrong value would stop each later update as well.
+                if not (isinstance(stored, dict) and all(isinstance(stored.get(k), dict) for k in ('files', 'corners'))
+                        and all(type(at) in (int, float) for at in stored['files'].values())
+                        and all(isinstance(values, dict) and all(
+                            isinstance(rows, list) and all(isinstance(r, dict) and {'kind', 'phase', 'time_cost_s'} <= r.keys()
+                                                           and (r['time_cost_s'] is None or type(r['time_cost_s']) in (int, float)
+                                                                and math.isfinite(r['time_cost_s'])) for r in rows) for rows in values.values())
+                                for values in stored['corners'].values())):
+                    raise ValueError('Unrecognized handling history')
+            except FileNotFoundError:
+                stored = {'files': {}, 'corners': {}}
+            except OSError:
+                logging.getLogger(__name__).warning('Handling history read failed, update skipped')
+                return []
+            except (ValueError, RecursionError):
+                if not set_aside(self.path):
+                    return []
                 stored = {'files': {}, 'corners': {}}
             files, corners = stored['files'], stored['corners']
             files[file_id] = stamp

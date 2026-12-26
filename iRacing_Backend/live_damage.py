@@ -10,6 +10,8 @@ import math
 import statistics
 from collections import deque
 
+from live_pit import clear_entry_flags
+
 DAMAGE_AUDIO_FALLBACKS = {
     'damage_slower': '충돌 뒤 랩타임이 느려졌습니다.',
     'damage_vmax': '직선 최고속이 떨어졌습니다.',
@@ -206,15 +208,59 @@ class PitStopWatch:
         self.rates = deque(maxlen=5)   # litres per second, one per measured stop
         self.fill = None               # the fuelling in progress: (time, litres) when it began and now
         self.called = False
+        self.new_rate = self._pending_rate = self.last_fill = self._visit = None
+        self.new_timing = self._pending_timing = None
+        self._road_at = self._previous_at = self._stop = self._fill_owner = None
+        self._approach = None
+        self._lmu_flow = self._expected_lmu_lane = None
 
     def fuel_rate(self):
-        return statistics.median(self.rates) if self.rates else None
+        # Price a fixed volume in seconds, just as the stored course history
+        # does. For an even sample count median(1/r) differs from 1/median(r).
+        return 1. / statistics.median(1. / rate for rate in self.rates) if self.rates else None
 
-    def ingest(self, sample, capacity_l=None):
+    def revoke_visit(self):
+        """A conflicting same-clock observation cannot start, complete or teach a stop."""
+        self._road_at = self._visit = self._fill_owner = None
+        self._approach = None
+        self._lmu_flow = self._expected_lmu_lane = None
+        self.new_rate = self._pending_rate = self.last_fill = None
+        self.new_timing = self._pending_timing = None
+
+    def expect_lmu_lane(self, pit):
+        self._expected_lmu_lane = pit
+
+    def conflicts_with_lmu_lane(self, pit):
+        return self._expected_lmu_lane is not None and self._expected_lmu_lane is not pit
+
+    def ingest(self, sample, capacity_l=None, wall=None):
         """Returns {'kind', 'repair_s', 'fuel_s'} once per stop, when the repair time first appears."""
         at, fuel = finite(sample.get('session_time')), finite(sample.get('fuel_l'))
+        self.new_rate = self.new_timing = None
+        if wall is not None and wall.race.get('game') == 'lmu':
+            # LMU has no iRacing service status, order or repair timer.
+            # A continuous increase of the stationary player's tank can
+            # still measure delivery speed, independently of those signals.
+            self._observe_lmu_flow(sample, at, fuel, finite(capacity_l), wall)
+            return None
+        self._lmu_flow = self._expected_lmu_lane = None
+        if wall is not None:
+            self._observe_visit(sample, at, fuel, finite(capacity_l), wall)
+        if self._pending_rate is not None:
+            # A conflicting duplicate of the exit frame can still revoke
+            # the visit. Never submit a rate to storage until time advances.
+            if wall is not None and self.last_fill and sample.get('on_pit_road') is False:
+                self.new_rate = self._pending_rate
+                self.new_timing = self._pending_timing
+                self.rates.append(self.new_rate)
+                timing = self.new_timing
+                if timing:
+                    self.last_fill.update(flow_s=timing['flow_s'], seconds_per_litre=round(1. / self.new_rate, 6))
+                    if 'before_s' in timing:
+                        self.last_fill['wait_s'] = round(timing['before_s'] + timing['after_s'], 3)
+            self._pending_rate = self._pending_timing = None
         if sample.get('on_pit_road') is not True or at is None:
-            self._close()
+            self._close(wall)
             self.called = False
             return None
         if fuel is not None:
@@ -244,10 +290,248 @@ class PitStopWatch:
                 # Tyre/fuel pit rules do not establish repair/fuel concurrency.
                 'repair_rule': 'UNKNOWN', 'fuel_remaining_l': add}
 
-    def _close(self):
+    def _observe_lmu_flow(self, s, at, fuel, capacity, wall):
+        pit, speed = s.get('on_pit_road'), finite(s.get('speed_mps'))
+        score = finite(s.get('lmu_scoring_sample_time'))
+        flow, self._lmu_flow = self._lmu_flow, None
+        expected, self._expected_lmu_lane = self._expected_lmu_lane, None
+        previous, self._previous_at = self._previous_at, at
+        road, self._road_at = self._road_at, None
+        if (at is None or s.get('on_track') is not True or s.get('is_replay') is not False
+                or s.get('game', 'lmu') != 'lmu' or s.get('run_id', wall.run_id) != wall.run_id
+                or s.get('session_state') != 4 or type(pit) is not bool
+                or s.get('track_surface') not in (2, 3) or speed is None or (finite(s.get('tow_time_s')) or 0) > 0
+                or s.get('lmu_telemetry_updated') is not True or s.get('lmu_telemetry_sample_time') != at
+                or s.get('lmu_scoring_held') is not False or score is None or not 0 <= at-score <= .5
+                or fuel is None or fuel < 0 or capacity is not None and fuel > capacity + .05
+                or not wall.fuel_owner or wall.race_at is None or not 0 <= at-wall.race_at < 2):
+            return
+        if not pit:
+            self._road_at = at
+        if expected is not None and pit is not expected:
+            return
+        if previous is None or not 0 < at-previous <= .5:
+            return
+        if not pit and flow is None:
+            return
+        # fuel_owner deliberately survives missing scoring rows. Require
+        # the player to be present throughout a measured stop and exit.
+        if wall.tank_owner(wall.race) != wall.fuel_owner:
+            return
+        owner = wall.run_id, wall.fuel_owner
+        if flow is None:
+            if pit and road is not None:
+                self._lmu_flow = dict(owner=owner, at=at, fuel=fuel, last_at=at, last=fuel, rate=None)
+            return
+        if flow['owner'] != owner:
+            return
+        if flow['rate'] is not None:
+            if not pit and -.1 <= fuel-flow['exit_l'] <= .02:
+                self.new_rate = flow['rate']
+                self.rates.append(self.new_rate)
+            return
+        gain = fuel - flow['last']
+        if gain > .0001:
+            if (not pit or s.get('track_surface') != 2 or abs(speed) >= .5
+                    or gain > 6.*(at-previous)+.15 or at-flow['last_at'] > .5):
+                return
+            flow.update(last=fuel, last_at=at)
+        elif flow['last'] == flow['fuel']:
+            flow.update(at=at, fuel=fuel, last=fuel, last_at=at)
+        elif fuel < flow['last'] - .1 - .25 * (at-flow['last_at']):
+            return
+        if not pit:
+            amount, seconds = flow['last']-flow['fuel'], flow['last_at']-flow['at']
+            if amount < 5 or seconds < 5 or not .2 <= amount/seconds <= 6.:
+                return
+            flow.update(rate=amount/seconds, exit_l=fuel)
+        self._lmu_flow = flow
+
+    @staticmethod
+    def _ordinary_service(s, gap):
+        flags = finite(s.get('pit_sv_flags'))
+        return (gap <= .25 and flags is not None and flags >= 0 and int(flags) == flags
+                and not int(flags) & 0xF and finite(s.get('pit_repair_left_s')) == 0
+                and finite(s.get('pit_optional_repair_left_s')) == 0)
+
+    @staticmethod
+    def _entry_to_line(visit, race, s, at, gap, fuel, approach=None):
+        """Measure only a continuous moving entry, before the stall or any fuel gain."""
+        part = visit.pop('entry', None)
+        speed, pct, lap = (finite(s.get(k)) for k in ('speed_mps', 'distance_pct', 'lap_completed'))
+        incidents = finite(s.get('incidents'))
+        if (not visit['normal_wait'] or not 0 < gap <= .15 or s.get('on_pit_road') is not True
+                or s.get('track_surface') != 2 or s.get('pit_service_status') != 0
+                or s.get('declared_wet') is not False or s.get('track_wetness') != 1
+                or not clear_entry_flags(s, race) or incidents is None
+                or speed is None or not 8 <= speed <= 21 or pct is None or not -.0001 <= pct <= 1.0002
+                or lap is None or lap < 1 or int(lap) != lap or fuel <= 0):
+            return
+        if part is None:
+            box, length = finite(race.get('pit_box_pct')), finite(race.get('track_length_m'))
+            if (approach and str(race.get('session_type')).lower() == 'race' and length and 13000 <= length <= 14000
+                    and race.get('pit_speed_limit_kph') == 60 and box and .002 <= box <= .03
+                    and approach[:3] == (lap, incidents, visit['owner'])
+                    and 0 < (pct-approach[3])*length <= 30*gap+.5 and 0 <= approach[4]-fuel <= .1*gap+.002
+                    and .98 <= pct < .999 and visit['entry_l']):
+                visit['entry'] = dict(entry_pct=pct, start=at, start_l=fuel, lap=lap, incidents=incidents,
+                                      length=length, pct=pct, fuel=fuel)
+            return
+        distance = (lap-part['lap']+pct-part['pct'])*part['length']
+        if (incidents != part['incidents'] or at-part['start'] > 20 or not 0 <= distance <= 25*gap+.5
+                or not 0 <= part['fuel']-fuel <= .1*gap+.002):
+            return
+        if lap == part['lap']:
+            part.update(fuel=fuel, pct=pct)
+            visit['entry'] = part
+        elif lap == part['lap']+1 and pct < .001 and 4 <= at-part['start'] <= 20:
+            used = part['start_l']-fuel
+            if .005 <= used <= .25:
+                visit['entry_segment'] = dict(entry_pct=part['entry_pct'], litres=used)
+
+    def _observe_visit(self, s, at, fuel, capacity, wall):
+        """Use the player's actual tank, independent of the time the crew clears the fuel checkbox."""
+        pit = s.get('on_pit_road')
+        previous, self._previous_at = self._previous_at, at
+        road, self._road_at = self._road_at, None
+        approach, self._approach = self._approach, None
+        live = (at is not None and s.get('on_track') is True and s.get('is_replay') is False
+                and s.get('session_state') == 4 and finite(s.get('tow_time_s')) == 0)
+        if pit is False and not self.fill:
+            if self.last_fill:
+                run, idx, identity = self._fill_owner
+                if (not live or previous is None or not 0 < at - previous <= 2
+                        or s.get('run_id', wall.run_id) != run or s.get('game', 'iracing') != 'iracing'
+                        or wall.run_id != run or wall.race.get('player_idx') != idx
+                        or wall.car_identities.get(idx) != identity):
+                    self.last_fill = None
+            if live:
+                self._road_at, self._stop = at, wall.fuel_plan_stop
+                # The pit surface can begin before OnPitRoad turns on at Le Mans.
+                if (s.get('track_surface') in (2, 3) and fuel is not None
+                        and (finite(s.get('distance_pct')) or 0) > .97):
+                    idx = wall.race.get('player_idx')
+                    owner = (s.get('run_id', wall.run_id), idx, wall.car_identities.get(idx))
+                    self._approach = (s.get('lap_completed'), s.get('incidents'), owner, s['distance_pct'], fuel)
+            return
+        self.last_fill = None
+        race = wall.race
+        idx = race.get('player_idx')
+        if (not live or type(pit) is not bool or previous is None or not 0 < at - previous <= .5
+                or fuel is None or fuel < 0 or (capacity and fuel > capacity + .05)
+                or race.get('game') != 'iracing' or wall.race_at is None or not 0 <= at - wall.race_at <= 2
+                or type(idx) is not int or idx not in wall.car_identities
+                or wall.previous.get(idx, {}).get('_observed_at') != wall.race_at
+                or s.get('run_id', wall.run_id) != wall.run_id or s.get('game', 'iracing') != 'iracing'):
+            self._visit = None
+            return
+        owner = (wall.run_id, idx, wall.car_identities[idx])
+        setting = wall._fuel_setting(s)
+        status = finite(s.get('pit_service_status'))
+        if self.fill is None:
+            if road is None or status != 0 or setting is None or s.get('track_surface') != 2:
+                return
+            self._visit = dict(owner=owner, entry_l=setting, start_l=None, service=0, heard_l=None,
+                               stopped=None, moving=None, normal_wait=self._ordinary_service(s, at - previous))
+            self._entry_to_line(self._visit, race, s, at, at-previous, fuel, approach)
+            report = wall.reported.get('pit_fuel_plan') or {}
+            stop = report.get('fuel_plan_stop')
+            token = report.get('token')
+            if (report.get('heard') and report.get('fuel_plan_full') is False
+                    and isinstance(stop, (tuple, list)) and len(stop) == 2 and stop[1] == self._stop
+                    and finite(report.get('at')) is not None and 0 <= at - report['at'] <= 600
+                    and isinstance(token, str) and token.isascii() and token.isdigit() and 0 < len(token) <= 3):
+                self._visit['heard_l'] = int(token)
+            return
+        visit = self._visit
+        if not visit:
+            return
+        surface = finite(s.get('track_surface'))
+        # Position and angle warnings can be corrected before servicing.
+        # Once the fuel rises, require uninterrupted service as usual.
+        if (status in (100, 101, 102, 103, 104) and pit and surface in (1, 2)
+                and visit['start_l'] is None and visit['service'] != 2 and fuel <= self.fill['last'] + .0001):
+            status = 0
+        if (owner != visit['owner'] or status not in (0, 1, 2) or surface not in (1, 2, 3)
+                or status in (1, 2) and visit['service'] < 2 and (not pit or surface != 1)
+                or status == 2 and not visit['service'] or status == 1 and visit['service'] == 2
+                or status == 0 and visit['service'] == 1 and visit['start_l'] is not None):
+            self._visit = None
+            return
+        # Status 1 can start several ticks after fuel begins to flow. It
+        # can also last long after fuel stops flowing (e.g. other work).
+        # A single 1 -> 0 pulse before the first drop is common when
+        # positioning in the stall. Still require a new 1 followed by 2.
+        if status == 1:
+            visit['working'] = visit.get('working', 0) + 1
+        elif visit.pop('working', 0) > 1 and status == 0:
+            # No fuel was delivered yet. The subsequent uninterrupted
+            # flow can teach a rate, but this is not a normal start delay.
+            visit['normal_wait'] = False
+        if visit['service'] != 2:
+            visit['service'] = status
+        # Time the actual stop independently of the service status. The
+        # checkbox and crew signals can change while the car is still stopped.
+        speed = finite(s.get('speed_mps'))
+        if visit['normal_wait'] and pit:
+            if speed is None or not self._ordinary_service(s, at - previous):
+                visit['normal_wait'] = False
+            elif abs(speed) < .5:
+                if surface != 1 or visit['moving'] is not None:
+                    visit['normal_wait'] = False
+                elif visit['stopped'] is None:
+                    visit['stopped'] = at
+            elif visit['stopped'] is not None and visit['moving'] is None:
+                if visit['start_l'] is None and at - visit['stopped'] <= .25 and abs(speed) < 1.:
+                    # A momentary crossing of the stationary threshold while
+                    # settling in the box is not a departure after service.
+                    visit['stopped'] = None
+                else:
+                    visit['moving'] = at
+        if 'entry' in visit:
+            self._entry_to_line(visit, race, s, at, at-previous, fuel)
+        if 'entry_segment' in visit and not clear_entry_flags(s, race):
+            visit.pop('entry_segment')
+        gain = fuel - self.fill['last']
+        if gain > .0001:
+            if (not pit or s.get('track_surface') != 1 or speed is None or abs(speed) >= .5
+                    or not setting or visit['start_l'] not in (None, setting) or visit['service'] == 2
+                    or gain > 6. * (at - previous) + .15 or at - self.fill['last_at'] > .5):
+                self._visit = None
+                return
+            visit['start_l'] = setting
+        elif visit['start_l'] is not None and fuel <= self.fill['fuel']:
+            self._visit = None
+
+    def _close(self, wall):
         fill, self.fill = self.fill, None
-        if fill and fill['last'] - fill['fuel'] >= 5 and fill['last_at'] - fill['at'] >= 5:
-            self.rates.append((fill['last'] - fill['fuel']) / (fill['last_at'] - fill['at']))
+        visit, self._visit = self._visit, None
+        if not fill:
+            return
+        gain, elapsed = fill['last'] - fill['fuel'], fill['last_at'] - fill['at']
+        if elapsed <= 0 or not .2 <= gain / elapsed <= 6.:
+            return
+        if wall is not None:
+            if (not visit or visit['service'] != 2 or not visit['start_l']
+                    or not .5 <= gain <= visit['start_l'] + .1):
+                return
+            self._fill_owner = visit['owner']
+            self.last_fill = dict(entry_l=visit['entry_l'], start_l=visit['start_l'], gain_l=round(gain, 3),
+                                  heard_l=visit['heard_l'] if wall.fuel_plan_stop == self._stop + 1 else None)
+        if gain >= 5 and elapsed >= 5:
+            if wall is None:
+                self.new_rate = gain / elapsed
+                self.rates.append(self.new_rate)
+            else:
+                self._pending_rate = gain / elapsed
+                timing = dict(gain_l=round(gain, 4), flow_s=round(elapsed, 4))
+                if visit['normal_wait'] and visit['stopped'] is not None and visit['moving'] is not None:
+                    before, after = fill['at'] - visit['stopped'], visit['moving'] - fill['last_at']
+                    if 0 <= before <= 2 and 0 <= after <= 2.5 and before + after <= 3.5:
+                        timing.update(before_s=round(before, 3), after_s=round(after, 3))
+                        if 'entry_segment' in visit:
+                            timing['entry_segment'] = visit['entry_segment']
+                self._pending_timing = timing
 
 
 REPAIR_EVEN_S = 5.     # closer than this either way is not a difference worth calling

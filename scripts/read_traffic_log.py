@@ -25,6 +25,9 @@ def main(argv=None):
         if not files:
             parser.error('No traffic log found')
         path = files[0]
+    if args.csv and Path(args.csv).exists() and path.samefile(args.csv):
+        print('CSV 출력 파일은 원본 로그와 달라야 합니다.')
+        return 1
     header, rows = read(path)
     counts = sorted(len(row['c']) for row in rows)
     p95 = counts[min(len(counts) - 1, int((len(counts) - 1) * .95))] if counts else None

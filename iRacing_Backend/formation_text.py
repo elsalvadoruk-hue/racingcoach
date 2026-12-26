@@ -86,6 +86,8 @@ class FormationContext:
     def ingest(self, race, run):
         if run != self.run:
             self.run, self.data = run, {}
+        if race.get('formation_assignment') is None:
+            self.data.pop('formation_assignment', None)
         for key in ('official_grid', 'qualifying', 'formation_assignment'):
             value = race.get(key)
             if value is not None and value != self.data.get(key):
@@ -105,6 +107,12 @@ class FormationLapRecords:
             self.__init__()
             self.run = run
         lap, at = sample.get('lap_number'), number(sample.get('session_time'))
+        if number(lap) is None:
+            # A missing counter splits the lap. Start a partial lap when it
+            # returns, without joining either side or losing saved records.
+            self.lap = self.current = self.previous = None
+            self._accept_finished(accepted)
+            return
         if lap != self.lap:
             if self.current:
                 before_pct = number((self.previous or {}).get('distance_pct'))
@@ -114,7 +122,14 @@ class FormationLapRecords:
                            and sample.get('incidents') == (self.previous or {}).get('incidents'))
                 self.current['clean'] = self.current['clean'] and crossed
                 self.completed[self.lap] = self.current
-            self.current = {'clean': self.lap is not None and lap == self.lap + 1,
+            # A counter rollback can reuse a number while radio.laps still
+            # contains its old confirmation. Never pair that time with new
+            # conditions or count the same run/lap twice in the pit estimate.
+            self.completed = {k: v for k, v in self.completed.items() if 0 < lap - k <= 3}
+            clean = (self.lap is not None and lap == self.lap + 1
+                     and not any(r.get('lap') == lap for r in accepted)
+                     and not any(r['lap'] == lap for r in self.records))
+            self.current = {'clean': clean,
                             'fuel': [], 'temp': [], 'wet': sample.get('track_wetness'),
                             'compound': sample.get('tire_compound'), 'conditions_known': True}
             self.lap = lap
@@ -143,6 +158,11 @@ class FormationLapRecords:
                 values = current[key] + [value]
                 current[key] = [min(values), max(values)]
         self.previous = dict(sample)
+        self._accept_finished(accepted)
+
+    def _accept_finished(self, accepted):
+        # Radio confirmation of a completed lap can arrive while the next
+        # partial lap has no counter. The new segment supplies no conditions.
         for record in accepted:
             key = record.get('lap')
             observed = self.completed.pop(key, None)
@@ -150,7 +170,6 @@ class FormationLapRecords:
                 self.records.append({**record, 'fuel_range': observed['fuel'], 'temp_range': observed['temp'],
                                      'wet': observed['wet'], 'compound': observed['compound'],
                                      'conditions_known': observed['conditions_known']})
-        self.completed = {k: v for k, v in self.completed.items() if type(k) in (int, float) and lap is not None and lap - k <= 3}
 
 
 def pages(text, cells=72):
@@ -249,7 +268,9 @@ def build_formation(sample, race, identity, context=None, archive=None, energy=N
     card('17', f"퀄리 클래스 {quali['class_position']}위 · {lap_text(quali.get('lap_s'))}" if quali.get('class_position') else None,
          '해당 경기의 퀄리 · 레이스 베스트와 별도', quali.get('source'), game == 'iracing')
     rules = []
-    for key, label in (('incident_limit', '인시던트 제한'), ('fast_repairs_limit', '빠른 수리 제한'), ('mandatory_pit_stops', '의무 피트')):
+    from race_result import incident_rules
+    race = {**race, 'incident_penalty': None, 'incident_limit': None, **incident_rules(race)}
+    for key, label in (('incident_penalty', '인시던트 페널티'), ('incident_dq', '인시던트 실격'), ('incident_limit', '인시던트 제한'), ('fast_repairs_limit', '빠른 수리 제한'), ('mandatory_pit_stops', '의무 피트')):
         if number(race.get(key)) is not None:
             rules.append(f'{label} {race[key]:g}')
     card('20', ' · '.join(rules) or None, '입력이 없는 규정은 미확인', 'SIM_SESSION_OPTIONS')
@@ -265,8 +286,8 @@ def build_formation(sample, race, identity, context=None, archive=None, energy=N
     for row in (records.get('recent') or [])[-20:]:
         if not isinstance(row, dict):
             continue
-        fr, tr = row.get('fuel_range') or [], row.get('temp_range') or []
-        suitable = (row.get('conditions_known') is True and fuel_now is not None and temp_now is not None and len(fr) == len(tr) == 2
+        fr, tr = ([number(x) for x in v] if isinstance(v := row.get(k), (list, tuple)) else [] for k in ('fuel_range', 'temp_range'))
+        suitable = (row.get('conditions_known') is True and fuel_now is not None and temp_now is not None and len(fr) == len(tr) == 2 and None not in fr + tr
                     and max(abs(fuel_now - x) for x in fr) <= 10 and max(abs(temp_now - x) for x in tr) <= 5
                     and sample.get('track_wetness') is not None and row.get('wet') == sample['track_wetness']
                     and row.get('compound') == sample.get('tire_compound'))

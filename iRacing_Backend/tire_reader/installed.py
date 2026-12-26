@@ -48,6 +48,7 @@ class InstalledPressure:
         self.source = {w: None for w in WHEELS}
         self.installed_lap = {w: None for w in WHEELS}  # lap when the tire now fitted went on
         self.was_garage = False
+        self.session_start = False
         self.garage_cold = {w: None for w in WHEELS}
         self.last_pit_values = None
         self.stop = None          # state while in the pit stall
@@ -60,7 +61,11 @@ class InstalledPressure:
                                                'session_id', 'subsession_id', 'SessionNum'))
         at = finite(row.get('SessionTime'))
         if identity != self.identity or at is None or self.last_t is not None and at < self.last_t:
+            previous = self.identity
             self.reset()
+            self.session_start = bool(previous and previous[:-1] == identity[:-1]
+                and all(identity[i] for i in (1, 2, 4, 5))
+                and type(previous[-1]) is int and type(identity[-1]) is int and previous[-1] < identity[-1])
             self.identity = identity
         self.last_t = at
         if at is None:
@@ -78,6 +83,15 @@ class InstalledPressure:
                 self.source[w] = 'garage_start' if self.garage_cold[w] is not None else None
                 self.installed_lap[w] = lap if type(lap) is int else None
             self.was_garage = False
+        elif (on_track and self.session_start and row.get('Lap') == 0
+              and not row.get('OnPitRoad') and not row.get('PlayerCarInPitStall')):
+            self.installed = _garage_cold(row)
+            for w, pressure in self.installed.items():
+                if pressure is not None:
+                    self.source[w] = 'session_start_setup'
+                    self.installed_lap[w] = 0
+        if garage or on_track:
+            self.session_start = False
         # Joining a session already on track gives no evidence: values stay unknown.
         self._pit(row)
         return {'installed_cold_kpa': dict(self.installed), 'installed_cold_source': dict(self.source),

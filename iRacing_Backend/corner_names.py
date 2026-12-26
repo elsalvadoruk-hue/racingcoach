@@ -16,11 +16,12 @@ MAP_ROOT = Path(__file__).resolve().parent.parent / 'public' / 'track-maps' / 'o
 TOKEN = re.compile(r'([MmLlHhVvCcSsQqTtZzAa])|(-?\d*\.?\d+(?:[eE][-+]?\d+)?)')
 NUMBER = re.compile(r'T?(\d+[A-Za-z]?)')
 FIT_LIMIT_M = 15.   # median distance from the lap to the drawn track edge; a wrong fit is far above this
+LINE_STEP = 8.      # map units between points on a straight line: without them a lap has nothing near it on a straight
 LABEL_LIMIT_M, LABEL_LIMIT_MAP = 160., 60.  # a label belongs to the track point this close (the larger of the two)
 
 
-def sample_path(d):
-    """Points along an SVG path. Curves are sampled; arcs keep their end point only."""
+def sample_path(d, step=math.inf):
+    """Points along an SVG path. Curves are sampled, lines every `step`; arcs keep their end point only."""
     points, current, start, command, control, index = [], np.zeros(2), np.zeros(2), None, None, 0
     tokens = TOKEN.findall(d)
 
@@ -33,6 +34,10 @@ def sample_path(d):
             values.append(float(tokens[index][1]))
             index += 1
         return values
+
+    def line(end):
+        steps = max(1, math.ceil(float(np.hypot(*(end - current))) / step))
+        points.extend(current + (end - current) * k / steps for k in range(1, steps + 1))
     while index < len(tokens):
         if tokens[index][0]:
             command = tokens[index][0]
@@ -40,8 +45,9 @@ def sample_path(d):
         if command is None:
             break
         if command in 'Zz':
+            if points:
+                line(start)
             current = start.copy()
-            points.append(current.copy())
             continue
         relative, kind = command.islower(), command.upper()
         size = {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2, 'A': 7}[kind]
@@ -50,19 +56,19 @@ def sample_path(d):
             break
         base = current if relative else 0
         if kind in 'ML':
-            current = np.array(values) + base
+            end = np.array(values) + base
             if kind == 'M':
-                start, command = current.copy(), 'l' if relative else 'L'
-            points.append(current.copy())
-            control = None
-        elif kind == 'H':
-            current = np.array([values[0] + (current[0] if relative else 0), current[1]])
-            points.append(current.copy())
-            control = None
-        elif kind == 'V':
-            current = np.array([current[0], values[0] + (current[1] if relative else 0)])
-            points.append(current.copy())
-            control = None
+                start, command = end.copy(), 'l' if relative else 'L'
+                points.append(end.copy())
+            else:
+                line(end)
+            current, control = end, None
+        elif kind in 'HV':
+            end = current.copy()
+            axis = 0 if kind == 'H' else 1
+            end[axis] = values[0] + (current[axis] if relative else 0)
+            line(end)
+            current, control = end, None
         elif kind in 'CS':
             pairs = np.array(values).reshape(-1, 2) + base
             first = pairs[0] if kind == 'C' else (2 * current - control if control is not None else current)
@@ -85,7 +91,7 @@ def outline(track_id, root=MAP_ROOT):
         return None
     points = []
     for d in re.findall(r'<path[^>]*\sd="([^"]+)"', source, re.S):
-        points.extend(sample_path(d))
+        points.extend(sample_path(d, LINE_STEP))
     for listed in re.findall(r'<polygon[^>]*points="([^"]+)"', source):
         values = [float(number) for number in re.findall(r'-?\d*\.?\d+', listed)]
         points.extend(np.array(values[k:k + 2]) for k in range(0, len(values) - 1, 2))
@@ -121,8 +127,12 @@ def labels(track_id, root=MAP_ROOT):
             x, y = values[4], values[5]
         text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', match[4])).strip()
         if text:
-            found.append((text, x + len(text) * size * .28, y - size * .35))
-    return found
+            # Some maps draw a kerned "11" or "11a" as two texts, the second one digit further on.
+            if (found and found[-1][0] == '1' and re.fullmatch(r'1[a-z]?', text)
+                    and abs(y - found[-1][2]) < 1 and 0 < x - found[-1][1] < size):
+                text, x = '1' + text, found.pop()[1]
+            found.append((text, x, y))
+    return [(text, x + len(text) * size * .28, y - size * .35) for text, x, y in found]
 
 
 def _nearest(points, targets):
@@ -217,8 +227,9 @@ def suggest(definitions, pct, lat, lon, track_id, root=MAP_ROOT):
         segment = segment_at(float(pct[index]))
         if segment is None:
             continue
-        entry = corners.setdefault(segment['id'], {'numbers': [], 'names': []})
+        entry = corners.setdefault(segment['id'], {'numbers': [], 'names': [], 'between': False})
         key = number_key(text)
+        entry['between'] |= bool(key) and between(definitions, float(pct[index]))
         (entry['numbers'] if key else entry['names']).append((key or float(pct[index]), text if not key else key[1]))
     result = {}
     for identifier, entry in corners.items():
@@ -229,7 +240,50 @@ def suggest(definitions, pct, lat, lon, track_id, root=MAP_ROOT):
         name = names[0] if names and (kind == 'named' or number) else None
         if number or name:
             result[identifier] = {'number': number, 'name': name, 'labels': numbers + names}
+            if entry['between']:
+                result[identifier]['between'] = True
     return {'status': 'SUGGESTED', 'kind': kind, 'fit_median_m': round(error, 1), 'corners': result}
+
+
+def between(definitions, pct):
+    """Two corners are as good a place for this number."""
+    away = sorted(abs(d['apex_pct'] - pct) for d in definitions if d['entry_pct'] - .004 <= pct <= d['exit_pct'] + .004)
+    return len(away) > 1 and away[1] - away[0] < .001
+
+
+def first_number(number):
+    """(turn, suffix) of the first number of a corner: '11-12' is (11, ''), '13a' is (13, 'a'). None for a name."""
+    match = re.fullmatch(r'(\d{1,2})([a-z]?)(?:-.*)?', str(number or '').lower())
+    return (int(match[1]), match[2]) if match else None
+
+
+def in_order(points):
+    """The numbered points that count upwards around the lap; a label read onto the wrong corner breaks the order.
+
+    Where two points fit equally well (the same number twice), nobody knows which one is right: neither is kept.
+    """
+    rows = sorted((p for p in points if first_number(p.get('number'))), key=lambda p: p['pct'])
+    keys = [first_number(p['number']) for p in rows]
+    before, after = [1] * len(rows), [1] * len(rows)  # longest increasing run up to and from each point
+    for i in range(len(rows)):
+        before[i] += max((before[k] for k in range(i) if keys[k] < keys[i]), default=0)
+    for i in reversed(range(len(rows))):
+        after[i] += max((after[k] for k in range(i + 1, len(rows)) if keys[k] > keys[i]), default=0)
+    longest = max(before, default=0)
+    steps = [before[i] if before[i] + after[i] - 1 == longest else None for i in range(len(rows))]
+    return [row for row, step in zip(rows, steps) if step and steps.count(step) == 1]
+
+
+def automatic(definitions, suggestion):
+    """Points good enough to be spoken without the driver's confirmation, or []."""
+    if suggestion.get('status') != 'SUGGESTED' or suggestion.get('kind') != 'numbered':
+        return []
+    at = {d['id']: d['apex_pct'] for d in definitions}
+    points = [{'pct': at[i], 'number': c['number']} for i, c in suggestion['corners'].items() if i in at and c.get('number')
+              and not c.get('between')]
+    kept = in_order(points)
+    # A lap laid over the map the wrong way round scatters the numbers.
+    return kept if len(kept) >= 3 and len(kept) >= .8 * len(points) else []
 
 
 def spoken_call(number, name, spoken=None):

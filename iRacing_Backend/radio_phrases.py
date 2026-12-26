@@ -70,6 +70,7 @@ PREPARED = {
     'form_hist_nth': {'nth': range(2, 11)}, 'form_hist_pos': {'pos': range(1, 61)}, 'form_hist_temp_lower': {'temp': range(2, 31)}, 'form_hist_temp_higher': {'temp': range(2, 31)},
     'form_hist_loss': {'turn': [f'{n}번 코너' for n in range(1, 31)]}, 'form_hist_loss_also': {'turn': [f'{n}번 코너' for n in range(1, 31)]},
     'form_track_temp': {'temp': range(0, 66)}, 'form_air_temp': {'temp': range(-5, 46)}, 'form_incident_limit': {'points': range(4, 41)},
+    'form_incident_penalty': {'points': range(4, 41)}, 'form_incident_dq': {'points': range(4, 41)},
     'quali_result': {'pos': range(1, 41), 'gap': tenths(.1, 3.0)},
     'quali_p1': {'gap': tenths(.1, 3.0)},
     'consistent': {'gap': tenths(.1, .3)},
@@ -368,6 +369,9 @@ PHRASES.update({
                           '트랙이 젖어 있습니다. [pause short] 마른 라인을 찾아 달리세요.']),
     'form_dry': ('race', ['노면은 말라 있습니다.', '마른 노면입니다.', '트랙은 건조합니다.']),
     'form_incident_limit': ('race', ['인시던트 한도는 {points}입니다.', '인시던트는 {points}까지입니다.', '인시던트 {points}이면 실격입니다.']),
+    # The same recordings, told apart when the first penalty comes before the disqualification.
+    'form_incident_penalty': ('race', ['인시던트 한도는 {points}입니다.']),
+    'form_incident_dq': ('race', ['인시던트 {points}이면 실격입니다.']),
     'form_multiclass': ('race', ['여러 클래스가 함께 달립니다. [pause short] 다른 클래스 차량은 스포터가 알려 드립니다.',
                                  '다른 클래스와 같이 달리는 경기입니다. 접근하는 차는 미리 불러 드리겠습니다.',
                                  '멀티클래스 경기입니다. [pause short] 빠른 차가 뒤에서 오면 알려 드리겠습니다.']),
@@ -397,7 +401,7 @@ VOICE_PREFIX = 'ko-KR-Chirp3-HD-'
 # A wording count per call for the further voices (none now: every voice has every wording).
 EXTRA_VOICE_WORDINGS = {}     # was {'lap_time_read': 2} to save space; the driver asked for all six in every voice (2026-10-13)
 # Calls kept to one wording on purpose (each wording of a lap time is 3,900 clips).
-SINGLE_WORDING = ('form_lap',)
+SINGLE_WORDING = ('form_lap', 'form_incident_penalty', 'form_incident_dq')
 # These race-engineer phrases also appear after spotter lap-time calls.
 # Keep their normal owner and prepare an additional copy in the chosen voice.
 ADDITIONAL_CATALOG_ROLES = {'pace_slower_by': ('spotter',), 'pace_faster_by': ('spotter',)}

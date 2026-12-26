@@ -92,6 +92,55 @@ class TireScopeTests(unittest.TestCase):
             self.assert_arithmetic(self.c.advice)
             self.c._invalidate_advice()
 
+    def test_temperature_drift_does_not_starve_pressure_jobs(self):
+        from tire_overlay_control import ADVICE_INTERVAL_S
+        for entries in ([], [{'minute_of_day': 480, 'air_c': 18.}, {'minute_of_day': 600, 'air_c': 20.}]):
+            s = self.snap('next_pit', weather_owner='owner', session_time_of_day_s=28500.)
+            self.c._invalidate_advice(reset_source=True)
+            started = []
+
+            def fake_thread(*, args, **kw):
+                def finish():
+                    _, _, ticket = args
+                    started.append(self.now)
+                    self.c._advice_workers.pop(ticket[1])
+                    self.c._job_ticket, self.c.advice_busy = None, False
+                return NS(start=finish)
+
+            with patch('tire_overlay_control.threading.Thread', side_effect=fake_thread):
+                for i in range(2 * ADVICE_INTERVAL_S + 1):
+                    self.now = t = 100. + i
+                    forecast = dict(owner='owner', entries=entries, source_time=t)
+                    self.observe(replace(s, t=t, observed_at=t, weather_forecast=forecast,
+                                         air_temp_c=18.52439 + i / (10000 if entries else 5)))
+                    self.c._schedule_advice()
+                self.assertEqual(started, [100., 100.+ADVICE_INTERVAL_S, 100.+2*ADVICE_INTERVAL_S])
+
+    def test_forecast_use_expiry_and_new_conditions_revoke_late_results(self):
+        s = self.snap(weather_owner='here', session_time_of_day_s=28800., air_temp_c=18.,
+                      weather_forecast=dict(owner='here', source_time=100., entries=[
+                          dict(minute_of_day=480, air_c=19.), dict(minute_of_day=540, air_c=20.)]))
+        for changed in (dict(air_temp_c=19.), dict(track_temp_c=31.), dict(weather_owner='there'),
+                        dict(weather_forecast=dict(s.weather_forecast, source_time=97.5)),
+                        dict(session_time_of_day_s=None)):
+            self.observe(s)
+            ticket = self.c._begin_advice(s, 'garage')
+            self.assertIsNotNone(ticket)
+            self.observe(replace(s, **changed))
+            self.assertNotEqual(self.c._sync_advice(), ticket[2], changed)
+            self.assertIsNone(self.c._job_ticket)
+            self.assertIsNone(self.c.advice)
+
+    def test_unchanged_setup_still_expires_when_time_held(self):
+        s = self.snap(air_temp_c=18.)
+        self.observe(s)
+        ticket = self.c._begin_advice(s, 'garage')
+        self.assertIsNotNone(ticket)
+        self.now += 2.5
+        self.observe(replace(s, observed_at=self.now, air_temp_c=18.002))
+        self.assertIsNone(self.c._sync_advice())
+        self.assertIsNone(self.c._job_ticket)
+
     def test_each_owner_and_dependency_change_rejects_late_job(self):
         changes=[{'car':'mclaren720sgt3'},{'track':'another-layout'},{'session_key':'new'},
                  {'epoch':2},{'native_session_ref':'new-native'},

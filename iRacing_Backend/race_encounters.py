@@ -83,7 +83,10 @@ class RaceEncounters:
             pit = car['on_pit_road']
             valid = not pit and car.get('track_surface') == 3
             current[idx] = (p,t,pit,valid)
-            if not old or not valid:
+            # The pit-road bit clears on the exit lane (surface 2), before normal track motion.
+            if not old or pit or car.get('track_surface') not in (2, 3):
+                if idx == self.player:
+                    self.outlap = None
                 continue
             if old[2] and length and 0 <= (p-old[0])*length < 180:
                 self.exit_samples.append(pct)
@@ -98,11 +101,11 @@ class RaceEncounters:
                     if old[0] <= bound <= p and p > old[0]:
                         marks[i] = old[1]-started+(bound-old[0])/(p-old[0])*(t-old[1])
                 if p >= end or t-started > 60:
-                    if all(x is not None and x>0 for x in marks) and t-started<=60:
+                    if valid and all(x is not None and x>0 for x in marks) and t-started<=60:
                         self.exit_to_brake[key].append(tuple(marks))
                     self.outlap = None
             dx = p-old[0]
-            if not length or not old[3] or not 3 < dx*length/(t-old[1]) < 120:
+            if not valid or not length or not old[3] or not 3 < dx*length/(t-old[1]) < 120:
                 continue
             # One value per independent lap and position bin, including crossed boundaries.
             for j in range(int(old[0]*self.bins), int(p*self.bins)+1):
@@ -294,8 +297,10 @@ class RaceEncounters:
         first = min(zones,key=lambda z:(z['entry']-exit_pct)%1)
         span = (first['entry']-exit_pct)%1
         measured = self.exit_to_brake.get(first['key'],())
-        if len(measured)<2 or not .003<span<.25:
+        if not measured or not .003<span<.25:
             return None
+        if len(measured) == 1:
+            error += max(1.5, measured[0][1] * .2)  # One observed out-lap cannot establish its spread.
 
         def spacing(extra):
             drive = [self.travel(self.player,s['distance_pct'],distance+extra,b) for b in (-1,0,1)]

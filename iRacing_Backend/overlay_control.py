@@ -350,6 +350,8 @@ class OverlayController:
                             continue
                         self.replies[request_id] = error
                     self.current = message["state"]
+                    if "click_through" in self.current:
+                        self.error = error
                     self._comparison_columns = message.get('comparison_columns') is True
                     self._packed_columns = self._comparison_columns and message.get('packed_columns') is True
                     self.condition.notify_all()

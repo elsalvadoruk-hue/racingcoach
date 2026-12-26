@@ -118,6 +118,7 @@ class OverlayExtraLap(BaseModel):
 class LapOverlayRequest(BaseModel):
     filename: Optional[str] = None
     laps: list[int] = Field(default_factory=list, max_length=8)
+    lap_ranges: Optional[list[Optional[SampleRange]]] = Field(default=None, max_length=8)
     extra: list[OverlayExtraLap] = Field(default_factory=list, max_length=4)
     base_lap: Optional[int] = None
     base_key: Optional[str] = None

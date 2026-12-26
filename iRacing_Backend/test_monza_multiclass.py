@@ -113,9 +113,10 @@ class StopLoss(unittest.TestCase):
 
     def test_do_not_shorten_on_marginal_or_unverified_stop(self):
         self.assertEqual(self.view(17.)['finish_total_laps'], 21)
-        for stops in (None, 1):
+        # A second stop costs as much as the first. Only an unknown count proves nothing.
+        for stops, laps in ((None, 21), (1, 20)):
             self.wall.stints[0]['stops'] = stops
-            self.assertEqual(self.view()['finish_total_laps'], 21)
+            self.assertEqual(self.view()['finish_total_laps'], laps)
         self.wall.stints[0]['stops'] = 0
         for change in (dict(fuel_l=36.), dict(on_pit_road=True), dict(session_time=104.)):
             with self.subTest(change):

@@ -107,3 +107,20 @@ test('shows why preparation stopped', async () => {
   expect(await screen.findByText('Google 서비스 인증·권한 또는 API 활성화 상태를 확인하세요.')).toBeInTheDocument();
   expect(screen.getByText(/중단됨/)).toBeInTheDocument();
 });
+
+test('stop preempts a pending status GET and ignores its late RUNNING response', async () => {
+  jest.useFakeTimers();
+  const running = { state: 'RUNNING', total: 559, ready: 40 };
+  let finish;
+  const calls = jest.spyOn(global, 'fetch').mockImplementationOnce(() => reply(running))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementation(() => reply({ ...running, state: 'STOPPED' }));
+  render(<RadioAudioPrepare apiBase="" />);
+  await screen.findByRole('button', { name: '멈추기' });
+  await act(async () => { jest.advanceTimersByTime(1500); });
+  fireEvent.click(screen.getByRole('button', { name: '멈추기' }));
+  await act(async () => finish(await reply(running)));
+  expect(calls).toHaveBeenLastCalledWith('/api/live-coach/radio-audio/stop', expect.objectContaining({ method: 'POST' }));
+  expect(calls.mock.calls[1][1].signal.aborted).toBe(true);
+  expect(screen.getByText(/멈춤/)).toBeInTheDocument();
+});

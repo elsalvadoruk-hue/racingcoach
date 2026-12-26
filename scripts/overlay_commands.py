@@ -100,15 +100,17 @@ class OverlayCommands:
         self.commands.put({"action": "close"})
 
     def publish_state(self, request_id=None, error=None):
+        error = error or getattr(self, 'click_error', None)
         state = {"settings": self.appearance(), "goal": self.goal_key.get(),
-                 "scene": self.scene.get(), "click_through": self.display_mode == 'live' or self.locked.get(),
+                 "scene": self.scene.get(), "click_through": getattr(self, 'click_applied', False),
                  "mode": self.display_mode, "visible": self.hud_visible,
                  "card": ({key: self.live_view['card'].get(key) for key in ('id', 'kind', 'value')}
                           if self.hud_visible and self.live_view.get('card') and not self.live_view.get('practice') else None)}
         renderer = self.__dict__.get('slip_renderer')
         if renderer is not None:
             state['slip'] = renderer.status()
-        if request_id is not None or state != self.last_published:
+        if request_id is not None or state != self.last_published or error != getattr(self, 'last_error', None):
+            self.last_error = error
             print(json.dumps({"state": state, "id": request_id, "error": error,
                               "comparison_columns": True, "packed_columns": True},
                        ensure_ascii=True, separators=(',', ':')), flush=True)

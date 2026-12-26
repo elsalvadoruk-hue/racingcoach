@@ -25,3 +25,12 @@ test('reference apply waits for state to contain the new selection and aggregate
   await waitFor(() => expect(apply).toHaveBeenCalledWith(['new.csv'], 'AGGREGATE'));
   expect(screen.queryByRole('button', { name: '새 기준 적용' })).not.toBeInTheDocument();
 });
+
+test('a recommendation that lost compatibility cannot overwrite the current selection', () => {
+  const setSelectedExternalReferences = jest.fn(), setPendingReferences = jest.fn();
+  render(<WorkspaceNotices workspace={{ pendingReferences: ['old.csv'], externalReferences: [{ name: 'old.csv', compatible: false }],
+    setPendingReferences, setSelectedExternalReferences, setReferenceMode: jest.fn(), referenceMode: 'LOCAL' }} />);
+  fireEvent.click(screen.getByRole('button', { name: '새 기준 적용' }));
+  expect(setSelectedExternalReferences).not.toHaveBeenCalled();
+  expect(setPendingReferences).toHaveBeenCalledWith(null);
+});

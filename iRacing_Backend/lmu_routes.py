@@ -280,7 +280,7 @@ def register_routes(app, services: LmuRoutesServices = LmuRoutesServices()):
 
     @app.post('/api/lmu/workspace/{route}')
     async def lmu_workspace_request(request: Request, route: Literal['files', 'file-laps', 'references', 'session', 'comparison', 'overlay', 'setup-plan', 'race-positions'],
-                                    body: dict[str, Any] = Body(default_factory=dict)):
+                                    body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         shared = getattr(request.app.state, 'workspace_request', None)
         if shared is not None:
             # LMU recordings run through the iRacing analysis workspace (lmu_ibt).

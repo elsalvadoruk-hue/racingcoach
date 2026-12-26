@@ -165,7 +165,9 @@ class RivalEvidenceTests(unittest.TestCase):
                 with patch.object(self.wall, 'view', return_value=view):
                     options, _ = live._brief_options(self.snapshot, 30.)
                 keys = [part[0] for _, _, groups in options for group in groups for part in group if isinstance(part, tuple)]
-                claim = 'catch_rate' if side == 'ahead' else 'lose_rate'
+                claim = 'catch_rate' if side == 'ahead' else 'gap_behind_closing'
+                self.assertNotIn('lose_rate', keys)
+                self.assertNotIn('caught_in', keys)
                 expected = valid and trend == 'closing' and gap >= (3 if side == 'ahead' else 1) and change >= -2
                 self.assertEqual(claim in keys, expected, (side, gap, trend, change))
                 if gap < 1: self.assertNotIn('brief_gap_' + side, keys)

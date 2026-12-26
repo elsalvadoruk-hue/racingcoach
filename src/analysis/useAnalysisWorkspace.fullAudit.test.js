@@ -547,3 +547,123 @@ test('index flight releases after a failed GET and a later current poll complete
   expect(posts('/api/analyze').map(body => body.filename)).toEqual(['B.ibt']);
   expect(index.view.result.current.loading).toBe(false); index.view.unmount();
 });
+
+test('replacement refreshes memory and releases loading after the stored classification changes', async () => {
+  files[0].memory = { assigned_mode: 'QUALIFYING', session_modes: ['QUALIFYING'] };
+  const view = await ready();
+  const original = global.fetch.getMockImplementation();
+  global.fetch.mockImplementation((url, options) => {
+    if (url.endsWith('/api/analyze') && JSON.parse(options.body).replace_existing_mode) {
+      files = [{ ...files[0], memory: { assigned_mode: 'ENDURANCE', session_modes: ['ENDURANCE'] } }, files[1]];
+    }
+    return original(url, options);
+  });
+  await act(async () => view.result.current.handleSessionModeChange('ENDURANCE'));
+  const memoryReads = () => global.fetch.mock.calls.filter(([url]) => url.includes('/memory/sessions')).length;
+  const before = memoryReads();
+  await act(async () => view.result.current.confirmSessionModeChange());
+  expect(view.result.current.selectedAssignedMode).toBe('ENDURANCE');
+  expect(view.result.current.loading).toBe(false);
+  expect(memoryReads()).toBe(before + 1);
+});
+
+test('restored AUTO keeps the chosen target and recalculates the reference on refresh', async () => {
+  localStorage.setItem('iracing.desktop.last-session.v1', JSON.stringify({ filename: 'A.ibt', target_lap: 1,
+    reference_lap: 2, reference_selection: 'AUTO', reference_filename: 'A.ibt', reference_mode: 'LOCAL',
+    external_reference_files: [], target_sample_range: [0, 99], reference_sample_range: [100, 199] }));
+  const view = await ready();
+  expect(view.result.current.targetLapManual).toBe(true);
+  expect(view.result.current.referenceLapManual).toBe(false);
+  expect(view.result.current.canStartTrial).toBe(true);
+  await act(async () => view.result.current.runAnalysis({ persistMemory: false }));
+  expect(posts('/api/workspace/comparison').at(-1)).toMatchObject({ reference_selection: 'AUTO', reference_lap: null });
+});
+
+async function recommendedCohort() {
+  const view = await ready();
+  const original = global.fetch.getMockImplementation();
+  const names = ['one.csv', 'two.csv'];
+  global.fetch.mockImplementation((url, options) => url.includes('/api/external-references?filename=A.ibt')
+    ? response({ files: names.map(name => ({ name, usable: true })), recommended_selection: names })
+    : original(url, options));
+  await act(async () => view.result.current.refreshExternalReferences());
+  return view;
+}
+
+test.each([['SINGLE', ['one.csv']], ['AGGREGATE', ['one.csv', 'two.csv']]])('explicit Garage61 apply switches LOCAL to %s', async (mode, names) => {
+  const view = await recommendedCohort();
+  expect(view.result.current.referenceMode).toBe('LOCAL');
+  act(() => names.forEach(name => view.result.current.toggleExternalReference(name)));
+  await act(async () => view.result.current.applyExternalReferences());
+  expect(posts('/api/analyze').at(-1).external_reference_files).toEqual(names);
+  expect(view.result.current.analysisSnapshot.referenceMode).toBe(mode);
+  expect(view.result.current.analysisIsCurrent).toBe(true);
+});
+
+test('recommendations and their apply action do not cross recordings', async () => {
+  const view = await recommendedCohort();
+  expect(view.result.current.pendingReferences).toEqual(['one.csv', 'two.csv']);
+  act(() => view.result.current.toggleExternalReference('one.csv'));
+  const stale = view.result.current.applyExternalReferences;
+  await act(async () => view.result.current.handleFileChange('B.ibt'));
+  expect(view.result.current.pendingReferences).toBeNull();
+  const count = posts('/api/analyze').length;
+  await act(async () => stale());
+  expect(posts('/api/analyze')).toHaveLength(count);
+});
+
+test('a completed collector start for a previous file unlocks without publishing', async () => {
+  const view = await ready();
+  const original = global.fetch.getMockImplementation(), start = deferred();
+  global.fetch.mockImplementation((url, options) => url.endsWith('/collector/start') ? start.promise : original(url, options));
+  let pending;
+  act(() => { pending = view.result.current.startGarage61Collection(null, true); });
+  await act(async () => view.result.current.handleFileChange('B.ibt'));
+  await act(async () => { start.resolve(response({ old: true })); await pending; });
+  expect(view.result.current.garage61CollectorLoading).toBe(false);
+  expect(view.result.current.garage61Collector?.old).toBeUndefined();
+});
+
+test('SSE error and replay during reference lookup cannot strand selection on an unanalyzed file', async () => {
+  const view = await ready();
+  const original = global.fetch.getMockImplementation(), refs = deferred();
+  global.fetch.mockImplementation((url, options) => url.includes('/external-references?filename=B.ibt') ? refs.promise : original(url, options));
+  const emit = payload => source.onmessage({ data: JSON.stringify(payload) });
+  const next = { telemetry: { file_name: 'B.ibt', file_signature: ['B.ibt', 1], valid_laps: 3, analyzable: true } };
+  await act(async () => emit(next));
+  await act(async () => { emit({ error: 'retry' }); refs.resolve(response({ files: [], recommended_selection: [] })); });
+  await act(async () => emit(next));
+  expect(view.result.current.selectedFile).toBe('B.ibt');
+  expect(view.result.current.analysis.file.name).toBe('B.ibt');
+  expect(view.result.current.loading).toBe(false);
+  expect(posts('/api/analyze').map(body => body.filename)).toEqual(['A.ibt', 'B.ibt']);
+});
+
+test('a duplicate SSE notification before the first reference lookup resolves shares that analysis', async () => {
+  const view = await ready();
+  const original = global.fetch.getMockImplementation(), refs = deferred();
+  const lookup = jest.fn(() => refs.promise);
+  global.fetch.mockImplementation((url, options) => url.includes('/external-references?filename=B.ibt') ? lookup() : original(url, options));
+  const emit = () => source.onmessage({ data: JSON.stringify({ telemetry: { file_name: 'B.ibt', file_signature: ['B.ibt', 1], valid_laps: 3, analyzable: true } }) });
+  await act(async () => emit());
+  await act(async () => emit());
+  await act(async () => refs.resolve(response({ files: [], recommended_selection: [] })));
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(view.result.current.analysis.file.name).toBe('B.ibt');
+  expect(view.result.current.loading).toBe(false);
+});
+
+test('a replacement with the same name invalidates a recommendation using the file list size and mtime', async () => {
+  files[0] = { ...files[0], file_signature: undefined, size_bytes: 22400000, modified_at: 1798000000 };
+  const original = global.fetch.getMockImplementation();
+  global.fetch.mockImplementation((url, options) => url.endsWith('/api/status')
+    ? response({ telemetry: { file_name: 'A.ibt', file_signature: ['A.ibt', 22400000, 1798000000] } }) : original(url, options));
+  const view = await recommendedCohort();
+  expect(view.result.current.pendingReferences).toEqual(['one.csv', 'two.csv']);
+  files = [{ ...files[0], size_bytes: 25000000, modified_at: 1798000090 }, files[1]];
+  await act(async () => source.onmessage({ data: JSON.stringify({ telemetry: {
+    file_name: 'A.ibt', file_signature: ['A.ibt', 25000000, 1798000090], valid_laps: 3, analyzable: true,
+  } }) }));
+  expect(view.result.current.pendingReferences).toBeNull();
+  expect(view.result.current.loading).toBe(false);
+});

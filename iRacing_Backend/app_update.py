@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import filecmp
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -189,8 +190,10 @@ def read_pending(root: Path = ROOT) -> dict | None:
 
 
 def clear_staged(root: Path = ROOT) -> None:
-    (work_dir(root) / "pending.json").unlink(missing_ok=True)
-    shutil.rmtree(work_dir(root) / "app", ignore_errors=True)
+    work = work_dir(root)
+    (work / "pending.json").unlink(missing_ok=True)
+    for folder in (work / "app", *work.glob("app-old-*")):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def stage_app(release: dict, root: Path = ROOT, progress: Callable[[int], None] | None = None,
@@ -199,6 +202,12 @@ def stage_app(release: dict, root: Path = ROOT, progress: Callable[[int], None] 
     work = work_dir(root)
     clear_staged(root)
     work.mkdir(parents=True, exist_ok=True)
+    if (work / "app").exists():
+        # What could not be deleted, such as an old built screen, must never pass for a part of this release.
+        try:
+            os.replace(work / "app", work / f"app-old-{time.time_ns()}")
+        except OSError as error:
+            raise OSError("이전에 받은 업데이트 파일을 다른 프로그램이 쓰고 있습니다. 앱을 다시 시작한 뒤 받으세요.") from error
     archive = work / f"app-{release['version']}.zip"
     asset = release.get("asset")
     url = asset["url"] if asset else SOURCE_ZIP.format(tag=release["tag"])
@@ -223,7 +232,7 @@ def stage_app(release: dict, root: Path = ROOT, progress: Callable[[int], None] 
             continue
         if stat.st_size == (work / "app" / relative).stat().st_size and digest(root / relative) == sha:
             unchanged[relative] = [stat.st_size, stat.st_mtime_ns]
-    pending = {"version": release["version"], "has_build": (work / "app" / "build" / "index.html").is_file(),
+    pending = {"version": release["version"], "has_build": "build/index.html" in map(canonical_path, hashes),
                "staged_at": time.time(), "files": hashes, "unchanged": unchanged}
     (work / "pending.json").write_text(json.dumps(pending), encoding="utf-8")
     return pending
@@ -259,8 +268,7 @@ def _same(staged: Path, target: Path, sha: str | None, known: list | None) -> bo
         return False
     if known is not None and [stat.st_size, stat.st_mtime_ns] == known:
         return True
-    if stat.st_size != staged.stat().st_size:
-        return False
+    # The staged copy may be damaged by now: only the hash taken when it was unpacked counts.
     return digest(target) == sha if sha else filecmp.cmp(staged, target, shallow=False)
 
 
@@ -271,21 +279,138 @@ def _requirements(root: Path) -> dict[str, str]:
             for path in folder.glob("requirements*.txt")} if folder.is_dir() else {}
 
 
-def apply_staged(root: Path = ROOT, log: Callable[[str], None] = print) -> dict | None:
-    """Copy a staged program over this one while nothing of it runs. Only files that differ are written."""
-    pending = read_pending(root)
+def _attempt(root: Path) -> dict | None:
+    """The record of an unfinished attempt. Empty when it cannot prove what was replaced, as an older version's."""
+    work = work_dir(root)
+    try:
+        record = json.loads((work / 'applying').read_text(encoding='utf-8'))
+        kinds = dict(requirements=dict, changed=dict, added=dict, backup=str)
+        if all(isinstance(record[k], kind) for k, kind in kinds.items()) and (work / record['backup']).is_dir():
+            return record
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {}
+
+
+def _put(source: Path, target: Path, keep_time: bool = False) -> None:
+    """Replace target in one step. Never copies the read-only flag: the next attempt has to write here again."""
+    temporary = target.with_name(target.name + ".update-tmp")
+    try:
+        shutil.copyfile(source, temporary)
+        if keep_time:  # the launcher compares the age of the sources with the built screen
+            times = source.stat()
+            os.utime(temporary, ns=(times.st_atime_ns, times.st_mtime_ns))
+        try:
+            os.replace(temporary, target)
+        except PermissionError:
+            # Windows refuses to replace a read-only file. A file another program holds fails again.
+            if not target.exists() or os.access(target, os.W_OK):
+                raise
+            target.chmod(stat.S_IWRITE | stat.S_IREAD)
+            os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _restore(root: Path, record: dict) -> bool:
+    """Put back every replaced file and remove every added one. True only when the old program is whole again."""
+    whole, work = True, work_dir(root)
+    for relative, sha in record['changed'].items():
+        saved, target = work / record['backup'] / relative, root / relative
+        try:
+            if saved.is_file():
+                if not target.is_file() or digest(target) != digest(saved):
+                    _put(saved, target, keep_time=True)
+            elif not target.is_file() or digest(target) == sha:
+                whole = False  # replaced, and its original is gone
+        except OSError:
+            whole = False
+    for relative, sha in record['added'].items():
+        # A new voice list or module left behind would be used by the old program.
+        target = root / relative
+        try:
+            if target.is_file() and digest(target) == sha:
+                target.unlink()
+            elif target.exists():
+                whole = False
+        except OSError:
+            whole = False
+    return whole
+
+
+def revert(root: Path = ROOT) -> bool:
+    """Back to the program before an unfinished attempt. False when its files cannot be put back or proven whole."""
+    record = _attempt(root)
+    if record is not None:
+        if not record or not _restore(root, record):
+            return False
+        (work_dir(root) / 'applying').unlink(missing_ok=True)
+        _drop_backups(root)
+    return True
+
+
+def check_staged(root: Path, pending: dict, log: Callable[[str], None] = print, *, every: bool = False) -> bool:
+    """Compare the staged files with the hashes in pending, taken when they were unpacked. A damaged download is
+    thrown away. The caller's pending is used: a list that can not be read again would leave nothing to compare.
+
+    Files that are installed already are not needed again, except to build the screen (every): then the
+    installed copy replaces a damaged one. Paths are looked up on the disk: Windows ignores their case."""
+    unchanged = pending.get('unchanged') or {}
+    for name, sha in (pending.get('files') or {}).items():
+        staged, target = work_dir(root) / 'app' / name, root / name
+        if _kept(name) or not every and _same(staged, target, sha, unchanged.get(name)):
+            continue
+        if staged.is_file() and digest(staged) == sha:
+            continue
+        if every and target.is_file() and digest(target) == sha:
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            _put(target, staged)
+            continue
+        # Never put a part of a version over another one.
+        if not revert(root):
+            raise RuntimeError("받아 둔 업데이트가 손상됐고 이전 버전으로 되돌리지 못했습니다. 새 폴더에 같은 버전을 다시 설치하세요.")
+        clear_staged(root)
+        log("받아 둔 업데이트가 손상되어 지웠습니다. 지금 버전으로 실행합니다. 앱에서 업데이트를 다시 받으세요.")
+        return False
+    return True
+
+
+def _drop_backups(root: Path) -> None:
+    for folder in work_dir(root).glob('previous*'):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def finish_staged(root: Path = ROOT) -> None:
+    """Forget the update once its packages are in place. Until then an interrupted start repeats the whole step."""
+    (work_dir(root) / 'applying').unlink(missing_ok=True)
+    clear_staged(root)
+    _drop_backups(root)
+
+
+def apply_staged(root: Path = ROOT, log: Callable[[str], None] = print, pending: dict | None = None) -> dict | None:
+    """Copy a staged program over this one while nothing of it runs. Only files that differ are written.
+
+    The caller installs changed packages and then calls finish_staged()."""
+    pending = pending or read_pending(root)
     if not pending:
         return None
     if (root / ".git").exists():
         log("Git으로 받은 폴더라 자동 업데이트를 적용하지 않습니다. git pull로 업데이트하세요.")
         clear_staged(root)
         return None
+    if not check_staged(root, pending, log):
+        return None
     tree = work_dir(root) / "app"
     before = _requirements(root)
-    hashes, unchanged = pending.get("files") or {}, pending.get("unchanged") or {}
-    written = 0
+    hashes, unchanged = ({canonical_path(name): value for name, value in (pending.get(key) or {}).items()}
+                         for key in ("files", "unchanged"))
     paths, seen = [], set()
-    for path in sorted(tree.rglob("*")):
+    # A source build may leave npm-generated links under the excluded dependency tree.
+    paths_in_tree = (p for child in tree.iterdir() if child.name.casefold() != 'node_modules'
+                     for p in (child, *child.rglob("*")))
+    for path in sorted(paths_in_tree):
         relative = path.relative_to(tree).as_posix()
         if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
             raise ValueError('업데이트의 링크는 허용하지 않습니다.')
@@ -299,21 +424,42 @@ def apply_staged(root: Path = ROOT, log: Callable[[str], None] = print) -> dict 
         if not target.resolve().is_relative_to(root.resolve()):
             raise ValueError('업데이트 경로가 설치 폴더 밖을 가리킵니다.')
         paths.append((path, relative, target))
-    for path, relative, target in paths:
-        if _same(path, target, hashes.get(relative), unchanged.get(relative)):
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(target.name + ".update-tmp")
-        shutil.copyfile(path, temporary)
-        os.replace(temporary, target)
-        written += 1
+    todo = [row for row in paths if not _same(row[0], row[2], hashes.get(canonical_path(row[1])),
+                                             unchanged.get(canonical_path(row[1])))]
+    work, record = work_dir(root), _attempt(root)
+    if record is None and todo:
+        _drop_backups(root)
+        record = {'version': pending.get('version'), 'requirements': before, 'backup': f'previous-{time.time_ns()}',
+                  'changed': {}, 'added': {}}
+        (work / record['backup']).mkdir()
+    if record is not None:
+        # The packages installed now belong to the lists before the first attempt. Unknown ones are installed again.
+        before = record.get('requirements')
+    if record and todo:
+        for path, relative, target in todo:
+            replaced = relative in record['changed'] or relative not in record['added'] and target.exists()
+            record['changed' if replaced else 'added'][relative] = hashes.get(canonical_path(relative)) or digest(path)
+        half = work / 'applying.update-tmp'
+        half.write_text(json.dumps(record), encoding='utf-8')
+        os.replace(half, work / 'applying')
+    try:
+        for path, relative, target in todo:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if record and relative in record['changed'] and target.is_file():
+                saved = work / record['backup'] / relative
+                if not saved.exists():
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    _put(target, saved, keep_time=True)
+            _put(path, target)
+    except OSError:
+        # The program before the update still works. Only an incomplete way back keeps the record and blocks the start.
+        revert(root)
+        raise
     if pending.get("has_build"):
         # Written last, so the launcher sees the built screen as newer than the sources copied with it.
         os.utime(root / "build" / "index.html")
-    result = {"version": pending.get("version"), "files": written, "has_build": bool(pending.get("has_build")),
-              "requirements_changed": _requirements(root) != before}
-    clear_staged(root)
-    return result
+    return {"version": pending.get("version"), "files": len(todo), "has_build": bool(pending.get("has_build")),
+            "requirements_changed": _requirements(root) != before}
 
 
 class AppUpdater:
@@ -336,7 +482,7 @@ class AppUpdater:
     def _run_check(self) -> None:
         try:
             latest, error = newest_release(self._fetch(RELEASES_API)), ""
-        except (OSError, ValueError, KeyError, urllib.error.URLError) as failure:
+        except (OSError, ValueError, KeyError, urllib.error.URLError, http.client.HTTPException) as failure:
             latest, error = None, f"업데이트를 확인하지 못했습니다: {failure}"
         with self._lock:
             self._latest = latest if latest or error == "" else self._latest
@@ -378,7 +524,7 @@ class AppUpdater:
         try:
             self._stage(release, self.root, progress)
             state, message = "STAGED", f"{release['version']} 준비 완료. 재시작하면 적용됩니다."
-        except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError) as failure:
+        except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError, http.client.HTTPException) as failure:
             state, message = "FAILED", f"업데이트를 받지 못했습니다: {failure}"
         with self._lock:
             self._download.update(state=state, message=message)
@@ -520,7 +666,7 @@ class VoiceSync:
             scan = {"version": version, "total": len(files), "missing": len(missing),
                     "obsolete_files": len(obsolete), "obsolete_bytes": sum(path.stat().st_size for path in obsolete),
                     "error": ""}
-        except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError) as failure:
+        except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError, http.client.HTTPException) as failure:
             scan = {"version": None, "total": 0, "missing": 0, "obsolete_files": 0, "obsolete_bytes": 0,
                     "error": f"음성 상태를 확인하지 못했습니다: {failure}"}
         with self._lock:
@@ -601,7 +747,7 @@ class VoiceSync:
         except urllib.error.HTTPError as failure:
             self._finish("FAILED", "GitHub에 이 버전의 음성이 아직 없습니다. 아래 Google Drive 링크로 받으세요."
                          if failure.code == 404 else f"음성을 받지 못했습니다: {failure}")
-        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, urllib.error.URLError) as failure:
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, urllib.error.URLError, http.client.HTTPException) as failure:
             self._finish("FAILED", f"음성을 받지 못했습니다: {failure}")
 
     def _run_cleanup(self) -> None:
@@ -612,7 +758,7 @@ class VoiceSync:
                 path.unlink(missing_ok=True)
                 removed += 1
             self._finish("COMPLETE", f"이전 버전 음성 {removed:,}개를 정리했습니다.")
-        except (OSError, ValueError, KeyError, urllib.error.URLError) as failure:
+        except (OSError, ValueError, KeyError, urllib.error.URLError, http.client.HTTPException) as failure:
             self._finish("FAILED", f"정리하지 못했습니다: {failure}")
 
     def _start(self, runner, message: str) -> dict:

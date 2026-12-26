@@ -61,6 +61,8 @@ class LapVerdicts:
     def observe(self, s):
         key, completed, et = s.get('session_key'), _number(s.get('total_laps')), _number(s.get('telemetry_et'))
         if not key or completed is None or et is None or s.get('car_name') is None:
+            if self.lap:
+                self.lap['continuous'] = False
             return
         now = self.clock()
         if self.session is None or self.session['session_key'] != key or self.session['car'] != s.get('car_name'):
@@ -70,12 +72,23 @@ class LapVerdicts:
             self.lap = self.pending = None
         self.session['last_utc'] = now
         completed = int(completed)
+        if self.lap:
+            self.lap['continuous'] &= 0 <= et-self.lap['last_et'] <= 1.
         if self.lap is None or completed != self.lap['completed']:
             if self.lap is not None and completed == self.lap['completed'] + 1:
                 self._flush()
                 self.pending = {'lap': completed, 'invalid': self.lap['invalid'], 'at': et,
-                                'previous_time': self.lap['last_time'], 'count_flag': s.get('count_lap_flag')}
-            self.lap = {'completed': completed, 'start_et': et, 'invalid': False, 'last_time': _number(s.get('last_lap_time'))}
+                                'previous_time': self.lap['last_time'], 'observed_s': et-self.lap['start_et'],
+                                'continuous': self.lap['continuous'] and self.lap['confirmed'],
+                                'counted': self.lap['counted']}
+            self.lap = {'completed': completed, 'start_et': et, 'invalid': False, 'continuous': True,
+                        'confirmed': False, 'counted': False, 'last_time': _number(s.get('last_lap_time'))}
+        self.lap['last_et'] = et
+        if et-self.lap['start_et'] > SETTLE_S:
+            self.lap['continuous'] &= type(s.get('lap_invalidated')) is bool
+            # LMU drops this flag for a second or two inside laps it does count. Its last value decides.
+            self.lap['counted'] = s.get('count_lap_flag') == 2
+            self.lap['confirmed'] |= s.get('lap_invalidated') is False
         if s.get('lap_invalidated') is True and et - self.lap['start_et'] > SETTLE_S:
             self.lap['invalid'] = True
         if self.pending:
@@ -93,7 +106,12 @@ class LapVerdicts:
         pending, self.pending = self.pending, None
         if not pending or not self.session:
             return
-        self.session['laps'][str(pending['lap'])] = {'invalid': pending['invalid'], 'time': pending.get('time')}
+        # A partial observation can prove invalidity but cannot prove a clean lap.
+        if not pending['invalid'] and (not pending['continuous'] or not pending['counted'] or not pending.get('time')
+                                      or abs(pending['observed_s']-pending['time']) > 1.):
+            return
+        self.session['laps'][str(pending['lap'])] = {'invalid': pending['invalid'], 'time': pending.get('time'),
+                                                     'full_coverage': pending['continuous']}
         with _LOCK:
             path = self._store()
             data = _load(path)
@@ -134,7 +152,8 @@ def verdicts_for(track, car, recording_time, ended_at, path=None):
     if not best:
         return {}
     return {int(lap): (bool(v.get('invalid')), v.get('time')) for lap, v in best['laps'].items()
-            if isinstance(v, dict) and _number(v.get('time'))}
+            if isinstance(v, dict) and _number(v.get('time'))
+            and (v.get('invalid') is True or v.get('invalid') is False and v.get('full_coverage') is True)}
 
 
 def game_verdict(verdicts, lap_number, lap_time):

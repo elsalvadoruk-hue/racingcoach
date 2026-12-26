@@ -41,3 +41,20 @@ test('old loadFiles continuation cannot start automatic analysis or collection',
   await act(async()=>finish([{name:'A.ibt',valid_laps:3}]));
   expect(props.setSelectedFile).not.toHaveBeenCalled();expect(props.runAnalysisRef.current).not.toHaveBeenCalled();hook.unmount();
 });
+test('a file that cannot be analysed is retried rarely and gives the watched file its references back',async()=>{
+  props.loadStatus.mockImplementation(async()=>sample('A.ibt'));
+  props.runAnalysisRef.current.mockImplementation(async()=>null);
+  props.setSelectedFile.mockImplementation(name=>{props.selectedFileRef.current=name;epoch+=1;});
+  const loaded=[];props.loadExternalReferences.mockImplementation(async(name,_,current)=>{loaded.push([name,current()]);return {recommended_selection:[]};});
+  const hook=renderHook(()=>useTelemetryEvents(props));act(()=>source.onerror());
+  const wait=async seconds=>{for(let i=0;i<seconds;i+=10)await act(async()=>{jest.advanceTimersByTime(10000);});};
+  await wait(60);
+  expect(props.runAnalysisRef.current).toHaveBeenCalledTimes(1);
+  expect(props.selectedFileRef.current).toBe('B.ibt');
+  expect(loaded).toEqual([['A.ibt',true],['B.ibt',true]]);
+  await wait(20);expect(props.runAnalysisRef.current).toHaveBeenCalledTimes(2);
+  await wait(120);expect(props.runAnalysisRef.current).toHaveBeenCalledTimes(2);
+  props.runAnalysisRef.current.mockImplementation(async()=>({accepted:true}));
+  await wait(80);expect(props.runAnalysisRef.current).toHaveBeenCalledTimes(3);
+  expect(props.selectedFileRef.current).toBe('A.ibt');hook.unmount();
+});

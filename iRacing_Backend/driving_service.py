@@ -311,6 +311,13 @@ class DrivingLearningService:
             self.frames.clear()
             self.previous = None
             return
+        if (previous and finite(previous.get('lap_number')) is not None
+                and frame.get('lap_number') == previous['lap_number'] + 1
+                and 0 <= pct < .01 and .99 < previous['distance_pct'] < 1
+                and 0 < stamp - previous['session_time'] <= .2
+                and (1 + pct - previous['distance_pct']) * length <= 25):
+            self.frames.append(dict(frame, distance_pct=1 + pct))
+            self._submit_windows(identity, run, previous, length, previous['distance_pct'], 1.)
         if previous and (previous.get('lap_number') != frame.get('lap_number')
                          or finite(previous.get('distance_pct')) is None
                          or pct < previous['distance_pct'] or stamp <= (finite(previous.get('session_time')) or 0)):
@@ -319,7 +326,10 @@ class DrivingLearningService:
         self.frames.append(frame)
         if not previous:
             return
-        finished = [d for d in self.definitions if previous['distance_pct'] < d['end_pct'] <= pct]
+        self._submit_windows(identity, run, frame, length, previous['distance_pct'], pct)
+
+    def _submit_windows(self, identity, run, frame, length, start_pct, pct):
+        finished = [d for d in self.definitions if start_pct < d['end_pct'] <= pct]
         if finished:
             # The lap deque resets on distance regression. Keep the left
             # interpolation bracket for every window, including chains, and

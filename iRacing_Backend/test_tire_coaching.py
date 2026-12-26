@@ -2,6 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 import threading
 import unittest
+from unittest.mock import patch
 from tire_reader.coaching import TireCoaching,live_context
 from tire_reader.snapshot import native_session_ref
 from tire_reader.advisor import TireAdvisor,PHRASES,SHORT_PHRASES
@@ -130,6 +131,7 @@ class LinkTests(unittest.TestCase):
         s=replace(snapshot(20.),car='bmwm4gt3',track='iracing-track-7-test',native_session_ref=native_session_ref('iracing','3','4',0))
         live=SimpleNamespace(lock=threading.Lock(),run_id='run',identity=identity,clock=lambda:100.,
             samples=[dict(wall_time=100.,session_time=i/10,run_id='run',driver_name='PRIVATE') for i in range(201)])
+        self.enterContext(patch('tire_reader.log_export.monotonic',lambda:20.))
         data=live_context(live,s)
         self.assertLessEqual(len(data['samples']),33)
         self.assertNotIn('PRIVATE',str(data))

@@ -1,5 +1,6 @@
 """End-to-end task/measurement/HUD contracts; no SDK, personal files or network."""
 from copy import deepcopy
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -240,6 +241,186 @@ class PracticeFlowTests(unittest.TestCase):
         self.assertTrue(token)
         self.assertEqual(self.hud()['celebration_id'], token)
         self.assertEqual(sum(e['kind'] == 'done' for e in self.live.drill.events), 1)
+
+    def test_fast_drill_cue_is_time_limited_and_not_repeated_from_history(self):
+        task = self.start()
+        self.drill(task)
+        self.put(.21, car_left_right=1)
+        self.live.drill._emit('brake_beep', step=1, last=False)
+        issued = self.now
+        serial = self.live.drill.serial
+        self.now = issued + .1
+        view = self.live.spotter_status()['drill']
+        self.assertEqual(view['cue_serial'], serial)
+        self.assertEqual(len(view['events']), 1)
+        self.assertTrue(148 <= view['events'][0]['expires_in_ms'] <= 150)
+        self.assertNotIn('at', view['events'][0])
+        self.now = issued + .25
+        self.assertEqual(self.live.spotter_status()['drill']['events'], [])
+        self.assertIsNone(self.live.spotter_status()['drill']['cue_serial'])
+        self.assertEqual(self.live.drill.view()['events'][-1]['kind'], 'brake_beep')
+        self.now = issued + .01
+        self.assertEqual(self.live.spotter_status()['drill']['events'], [])
+
+    def test_reset_replay_or_incident_withdraws_countdown_even_inside_cue_deadline(self):
+        for change in ('reset', 'replay', 'incident', 'flag', 'car', 'gap', 'pit', 'clock'):
+            with self.subTest(change=change):
+                self.drill(self.start())
+                self.put(.27, car_left_right=1)
+                previous = self.now
+                self.live.drill._emit('brake_beep', step=1, last=False)
+                if change == 'gap':
+                    self.time += .6
+                if change == 'clock':
+                    self.now -= .12
+                extra = {'replay': {'is_replay': True}, 'incident': {'incidents': 1}, 'pit': {'on_pit_road': True},
+                         'flag': {'session_flags': 8}, 'car': {'car_left_right': 2}}.get(change, {})
+                self.put(.18 if change == 'reset' else .2705, **{'car_left_right': 1, **extra})
+                self.assertEqual(self.live.spotter_status()['drill']['events'], [])
+                self.now = previous + .1
+                self.put(.181 if change == 'reset' else .271, car_left_right=1)
+                self.assertEqual(self.live.spotter_status()['drill']['events'], [])
+
+    def test_delayed_fuel_must_not_restart_a_stopped_or_obsolete_drill(self):
+        for change in ('close', 'stop', 'replace', 'file', 'session'):
+            with self.subTest(change=change):
+                task = self.start()
+
+                def interrupt(*args):
+                    if change == 'close':
+                        api.practice_store.close(task['id'], 'DROPPED')
+                        api.refresh_live_practice()
+                    elif change == 'stop':
+                        with self.live.lock:
+                            self.live.drill.stop()
+                    elif change == 'replace':
+                        replacement = make_result('OVER_BRAKING_ABS')
+                        api.practice_store.start(replacement, replacement['practice_focuses']['PERSONAL'][0])
+                        api.refresh_live_practice()
+                    elif change == 'file':
+                        api.shared_sync_state['analysis_result'] = make_result()
+                    else:
+                        self.put(.12, session_num=1)
+                    return None
+
+                with patch.object(api, 'drill_fuel', side_effect=interrupt):
+                    response = self.client.post(f"/api/practice/{task['id']}/drill", json={
+                        'filename': 'overlay-check.ibt', 'corner_label': '5번 코너'})
+                self.assertEqual(response.status_code, 409)
+                self.assertFalse(self.live.drill.view()['active'])
+                self.assertFalse(any(e['key'].startswith('drill_') for e in self.live.radio.pending))
+
+    def test_close_updates_only_the_displayed_task_and_keeps_other_evidence(self):
+        for status in ('DONE', 'DROPPED'):
+            task = self.start()
+            result = api.shared_sync_state['analysis_result']
+            saved = result['practice']
+            saved['followups'] = [{'title': 'earlier'}]
+            response = self.client.post(f"/api/practice/{task['id']}/close", json={'status': status})
+            self.assertEqual(response.status_code, 200, response.text)
+            view = result['practice']
+            self.assertIsNone(view['active'])
+            self.assertIsNone(view['check'])
+            self.assertEqual(view['followups'], [{'title': 'earlier'}])
+            self.assertEqual(view['history'], response.json()['history'])
+            self.assertEqual(view['history']['recent'][0]['status'], status)
+            self.assertEqual(saved['active']['id'], task['id'])
+
+    def test_close_keeps_a_replacement_task_and_preserves_display_on_write_failure(self):
+        first = self.start()
+        other = self.start('BRAKE_TOO_EARLY')
+        result = api.shared_sync_state['analysis_result']
+        current = deepcopy(result['practice'])
+        with patch.object(api.practice_store, '_save', side_effect=OSError('test')):
+            answer = self.client.post(f"/api/practice/{other['id']}/close", json={'status': 'DONE'})
+        self.assertEqual(answer.status_code, 503)
+        self.assertEqual(result['practice'], current)
+        self.drill(other)
+        before = api.practice_store.path.read_bytes()
+        for action in ('DROPPED', 'DONE'):
+            answer = self.client.post(f"/api/practice/{first['id']}/close", json={'status': action})
+            self.assertEqual(answer.status_code, 409)
+            self.assertIn('과제', answer.json()['detail'])
+            self.assertEqual(api.practice_store.path.read_bytes(), before)
+            self.assertEqual(api.practice_store.data['tasks'][0]['status'], 'REPLACED')
+            self.assertEqual(result['practice'], current)
+            self.assertEqual(self.live.drill.plan['task_id'], other['id'])
+
+    def test_delayed_close_cannot_change_a_saved_result_or_its_timestamp(self):
+        for status in ('DONE', 'DROPPED'):
+            task = self.start()
+            close = f"/api/practice/{task['id']}/close"
+            saved = self.client.post(close, json={'status': status})
+            self.assertEqual(saved.status_code, 200)
+            before = api.practice_store.path.read_bytes()
+            view = api.shared_sync_state['analysis_result']['practice']
+            with patch.object(api.practice_store, '_save', side_effect=AssertionError('double write')):
+                for retry in ('DONE', 'DROPPED'):
+                    self.assertEqual(self.client.post(close, json={'status': retry}).status_code, 409)
+                    self.assertEqual(api.practice_store.path.read_bytes(), before)
+                    self.assertIs(api.shared_sync_state['analysis_result']['practice'], view)
+                    self.assertEqual(api.practice_store.data['tasks'][-1], saved.json()['task'])
+
+    def test_drill_status_reads_run_off_the_event_loop(self):
+        async def check():
+            main = threading.get_ident()
+            threads = []
+            def probe(*args):
+                threads.append(threading.get_ident())
+                return {}
+            with patch.object(self.live.drill, 'view', probe), patch.object(self.live.drill.history, 'view', probe):
+                await api.drill_status()
+                await api.practice_drills('t')
+            self.assertEqual(len(threads), 2)
+            self.assertNotIn(main, threads)
+        asyncio.run(check())
+
+    def test_drill_rejects_race_or_qualifying_in_either_source(self):
+        task = self.start()
+        for metadata, latest in [('Practice', 'Race'), (' Qualify ', 'Practice'), ('Practice', ' Race ')]:
+            with self.subTest(metadata=metadata, latest=latest):
+                self.live.radio.metadata['session_type'] = metadata
+                self.live.radio.latest['session_type'] = latest
+                response = self.client.post(f"/api/practice/{task['id']}/drill", json={
+                    'filename': 'overlay-check.ibt', 'corner_label': '5번 코너'})
+                self.assertEqual(response.status_code, 409)
+                self.assertIsNone(self.live.drill.plan)
+
+    def test_failed_task_save_leaves_the_task_and_drill_active(self):
+        task = self.start()
+        self.drill(task)
+        with patch.object(api.practice_store, '_save', side_effect=OSError('test')):
+            response = self.client.post(f"/api/practice/{task['id']}/close", json={'status': 'DONE'})
+            self.assertEqual(response.status_code, 503)
+            self.assertIn('저장', response.json()['detail'])
+            self.assertEqual(api.practice_store.data['tasks'][0]['status'], 'ACTIVE')
+            self.assertEqual(self.live.drill.plan['task_id'], task['id'])
+            response = self.client.post('/api/practice/start', json={'filename': 'overlay-check.ibt',
+                                         'focus_index': 0, 'source': 'PERSONAL'})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(self.live.drill.plan['task_id'], task['id'])
+        self.assertEqual(self.client.post(f"/api/practice/{task['id']}/close", json={'status': 'DONE'}).status_code, 200)
+        self.assertIsNone(self.live.drill.plan)
+
+    def test_stopping_or_changing_session_withdraws_pending_drill_advice_only(self):
+        for change in ('stop', 'replace', 'Race', 'Open Qualify'):
+            with self.subTest(change=change):
+                self.put(.12)
+                task = self.start()
+                self.drill(task, warmup=True)
+                self.put(.121)
+                queued = self.live.radio.pending
+                self.assertTrue(any(e['key'].startswith('drill_warmup') for e in queued))
+                if change == 'stop':
+                    self.live.radio.emit('position', self.now, '순위 확인', priority=2, cooldown=0)
+                    self.client.delete('/api/drill')
+                    self.assertTrue(any(e['key'] == 'position' for e in self.live.radio.pending))
+                elif change == 'replace':
+                    self.start('OVER_BRAKING_ABS')
+                else:
+                    self.put(.125, session_type=change)
+                self.assertFalse(self.live.drill.view()['active'])
+                self.assertFalse(any(e['key'].startswith('drill_') for e in self.live.radio.pending))
 
     def test_replacing_closing_and_changing_identity_clear_old_goal_and_drill(self):
         first = self.start()

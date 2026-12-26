@@ -245,6 +245,30 @@ def _add_details(telemetry, observation, *, start_idx=0, end_idx=None, offset=No
         observation['metrics'] = unavailable_metrics('METRICS_EXTRACTION_FAILED')
 
 
+def occupied_ibt(telemetry, count):
+    """Only own, occupied samples of a native IBT can substitute for an absent replay channel."""
+    channels = _mapping(getattr(telemetry, 'channels', None))
+    info = _mapping(getattr(telemetry, 'session_info', None))
+    metadata = _mapping(getattr(telemetry, 'metadata', None))
+    drivers = _mapping(info.get('DriverInfo'))
+    if ('IsReplayPlaying' in channels or not str(getattr(telemetry, 'path', '')).lower().endswith('.ibt')
+            or metadata.get('imported') or metadata.get('game') == 'lmu'
+            or drivers.get('DriverIsSpectator')):
+        return None
+    idx = _integer(drivers.get('DriverCarIdx'))
+    owners = [row for row in _rows(drivers.get('Drivers')) if isinstance(row, dict)
+              and idx is not None and _integer(row.get('CarIdx')) == idx]
+    if len(owners) != 1 or owners[0].get('IsSpectator') or _integer(owners[0].get('UserID'), 1) is None:
+        return None
+    try:
+        track = np.asarray(channels.get('IsOnTrack'))
+    except (ValueError, TypeError):
+        return None
+    if track.ndim == 1 and len(track) == count and track.dtype.kind in 'biuf':
+        return track == 1
+    return None
+
+
 def build_source_summary(telemetry, source_id, *, detail_builder=None):
     """Return compact facts without changing telemetry, hashing it or writing files.
 
@@ -271,6 +295,9 @@ def build_source_summary(telemetry, source_id, *, detail_builder=None):
         nums = np.where(np.isfinite(nums) & (nums >= 0) & (nums == np.floor(nums)), nums, np.nan)
     replay = _array(channels, 'IsReplayPlaying', n)
     replay_known = np.isfinite(replay) & np.isin(replay, [0., 1.]) if replay is not None else np.zeros(n, dtype=bool)
+    occupied = occupied_ibt(telemetry, n)
+    if occupied is not None:
+        replay_known = occupied
     is_replay = replay == 1. if replay is not None else np.zeros(n, dtype=bool)
     valid = np.isfinite(times) & (times >= 0) & ~is_replay
     if not np.any(valid):

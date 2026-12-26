@@ -1,7 +1,7 @@
 from unittest.mock import Mock
 import unittest
 from tire_reader.voice_audio import TireVoiceAudio
-from tire_reader.advisor import PHRASES
+from tire_reader.advisor import GROUP_PHRASES, PHRASES
 
 
 class AudioTests(unittest.TestCase):
@@ -22,3 +22,12 @@ class AudioTests(unittest.TestCase):
         audio=TireVoiceAudio(cache)
         with self.assertRaises(ValueError):audio(next(iter(PHRASES.values())))
         cache.read_prepared.assert_not_called()
+
+    def test_the_calls_for_several_tires_are_bundled_with_the_app(self):
+        import tempfile
+        from radio_audio import RadioAudioCache
+        with tempfile.TemporaryDirectory() as folder:
+            audio=TireVoiceAudio(RadioAudioCache(Mock(),folder))
+            clips=[audio(text) for text in GROUP_PHRASES.values()]
+        self.assertTrue(all(c.startswith('data:audio/ogg') for c in clips))
+        self.assertEqual(len(set(clips)),2)

@@ -1,7 +1,7 @@
 """Session cards from sampled laps/reference passes/engineer facts, with no services."""
 from copy import deepcopy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from live_telemetry import LiveTelemetry, CHANNELS
 from overlay_cards import OverlayLapEvents, SessionCards
@@ -245,6 +245,33 @@ class CardPolicyTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def test_hud_and_live_traffic_share_only_current_tick_data(self):
+        from spotter_context import traffic_context
+        from test_race_engineer import race_fixture
+        live = LiveTelemetry(clock=lambda: 100.)
+        self.addCleanup(live.stop)
+        live.slip_shadow_enabled = True
+        race = race_fixture()
+        identity = {'car_id': '1', 'track_id': '2'}
+        with patch('spotter_context.traffic_context', wraps=traffic_context) as context, \
+                patch.object(live.slip_safety, 'observe_telemetry') as observed:
+            for at, gap, expected in ((10., .001, 'TRAFFIC_PRESENT'), (11., .2, 'SOLO'),
+                                      (12., None, 'UNKNOWN')):
+                race.update(sample_time=at)
+                race['cars'][2]['distance_pct'] = .5 - gap if gap else None
+                live.ingest(identity, sample(at, session_type='Race', lap_completed=3,
+                                             distance_pct=.5, class_position=2), deepcopy(race))
+                self.assertEqual(observed.call_args.kwargs['traffic_context'], expected)
+            self.assertEqual(context.call_count, 3)
+        with patch.object(live.pit_wall, 'view', wraps=live.pit_wall.view) as view:
+            state = live.overlay_state()
+            self.assertTrue(state['session_race']['active'])
+            self.assertIs(view.call_args.kwargs.get('include_class_cars'), False)
+        full = live._pit_view(live.samples[-1])
+        self.assertEqual(len(full['class_cars']), 3)
+        for key, value in state['session_race'].items():
+            self.assertEqual(full.get(key), value, key)
+
     def test_measured_fuel_consumption_flows_from_live_samples_through_existing_engineer(self):
         from test_race_engineer import race_fixture
         live = LiveTelemetry(clock=lambda: 100.)

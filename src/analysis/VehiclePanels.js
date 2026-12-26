@@ -19,7 +19,7 @@ export function TirePanel({ tires }) {
           <div key={wheel} className="rounded-2xl border border-border bg-background/60 p-4">
             <div className="flex items-center justify-between">
               <span className="font-mono text-lg font-semibold text-foreground">{wheel}</span>
-              <span className="text-xs text-muted-foreground">표면 온도 (안·가운데·바깥)</span>
+              <span className="text-xs text-muted-foreground">표면 온도 (왼쪽·가운데·오른쪽)</span>
             </div>
             <div className="mt-4 grid grid-cols-3 gap-2 text-center">
               {(data.surface_lmr_c || []).map((value, index) => (

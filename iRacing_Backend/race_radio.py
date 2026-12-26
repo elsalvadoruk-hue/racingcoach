@@ -4,16 +4,16 @@ import math
 import logging
 import statistics
 import re
-from radio_policy import TrackSpeechWindows, quiet_window, speech_ok, speech_seconds, prepared_speech_budget, straight_speech_fits
+from radio_policy import LAP_CALL_START_S, TrackSpeechWindows, quiet_window, speech_ok, speech_seconds, prepared_speech_budget, straight_speech_fits
 from spotter_context import position_observation, TrafficApproach, PitBoxGuide, HazardWatch, progress, lap_traffic_context
-from radio_audio import speech_fields
+from radio_audio import SHORT_TIME, speech_fields
 import radio_phrases
 import radio_variations
 from session_health import ControlTrialDiagnostics
 from qualifying_traffic import QualifyingTraffic, is_open_qualifying
 from reentry_approach import ReentryApproach
 from fast_class_pass import FastClassPass
-from race_result import result_position
+from race_result import next_incident_limit, result_position
 from voice_alerts import category, clean, allowed, event_allowed
 
 
@@ -102,12 +102,13 @@ STATIC_CALLS = {
 STATIC_CALLS.update({f'pit_box_{distance}': (f'피트박스 약 {distance}미터.',) + tuple(text.format(distance=distance) for text in radio_variations.PIT_BOX)
                      for distance in PitBoxGuide.THRESHOLDS})
 # Close distances must finish within the next approach stage. A single short
-# wording also keeps random variants from stretching the 20m/10m calls.
-STATIC_CALLS.update({f'pit_box_{distance}': (f'{distance}미터.',) for distance in (50, 20, 10)})
+# wording also keeps random variants from stretching the 50m/10m calls.
+STATIC_CALLS.update({f'pit_box_{distance}': (f'{distance}미터.',) for distance in (50, 10)})
 # The second pack of wordings goes after the first, so the first wording of every call stays where it was.
 STATIC_CALLS.update({key: tuple(STATIC_CALLS[key]) + more for key, more in radio_variations.STATIC.items()})
 from precision_audio import wording as precision_wording
 STATIC_CALLS['blue'] = (precision_wording('blue_line')[1],)
+WHITE_FLAG_ONLY = '화이트 플래그 나왔습니다.'
 
 
 def num(value):
@@ -132,6 +133,7 @@ QUALI_SILENT = ('traffic_', 'close_', 'hazard_', 'class_traffic')
 # the chequered flag are called; so are the driver's own black flag and repair signal.
 QUALI_SILENT_FLAGS = ('yellow', 'caution', 'blue', 'debris', 'red', 'one_to_green', 'start_ready', 'start_set')
 TIRE_ADVICE = frozenset(('rain_prepare', 'rain_box', 'slick_box'))
+START_NOTICE_S = 2.   # the green came within .2 s of the race state in every recorded start
 RACE_START_CALLS = frozenset(('one_to_green', 'start_ready', 'start_set', 'race_started'))
 
 
@@ -144,7 +146,6 @@ LOCAL_YELLOW = 0x108
 FULL_COURSE_CAUTION = 0xC000
 INFORMATION_CALLS = frozenset(('position', 'quali_result', 'quali_p1', 'consistent', 'pace_detail', 'incident_coaching',
                                'lap_time_deferred', 'personal_best_deferred'))
-LAP_CALL_START_S = 2.      # Start at the line or skip it, including delayed SDK publication.
 POSITION_CALL_S = 40.      # a place is only said while it still holds, so it can wait out a run of corners
 BLACK_CALL_S = 18.         # A longer gap can conceal a clear and a new penalty.
 
@@ -155,6 +156,15 @@ BLACK_CALL_S = 18.         # A longer gap can conceal a clear and a new penalty.
 # Ignore brief SDK blue flags. First-lap startup flags can last longer than this
 # (Laguna Seca 2026-10-18: 1.9 s), so a first-lap race also needs measured lapping traffic.
 BLUE_HOLD_S = 1.5
+# The flag comes about a second before the faster car does. When every car that close was already named by a
+# call the driver heard to the end, the flag says nothing new (22-25 calls a race in the LMU logs of 2026-12-23).
+# Such a call is queued like any other, so that no other call changes its time, and the page plays it without sound.
+BLUE_NEAR_S, TOLD_GAP_S, TOLD_S = 2., 3., 15.
+# iRacing drops the flag for a moment under one and the same car (0.2 s and 1.3 s at Paul Ricard, 2026-12-25).
+BLUE_GAP_S, BLUE_BEHIND_S = 2., 5.
+BLUE_LOST_S = 60.        # a car without a position may be right behind; after a minute it has left
+UNSAID_S = 1.6           # the time a call left out would have taken
+UNKNOWN_S = 1.5          # positions come once a second, so a short break in the data is over by then
 # Pit lane speed: with the limiter on, the speed sits up to about 1.5 km/h over the limit, and in the driver's
 # 244 recorded pit visits nothing under 3 km/h over ever brought a penalty; both penalties for speed were far
 # over (entering at +20 km/h, +32 km/h without the limiter). Called only beyond this margin.
@@ -171,6 +181,7 @@ def fuel_low_limit(sample):
     return max(FUEL_LOW_MIN_L, laps * use) if use is not None and use > 0 else FUEL_LOW_MIN_L
 
 HAZARD_COOLDOWN_S = 15.
+HAZARD_PLACE_M = 200.    # another car this close to a danger just called belongs to the same one
 
 
 class RaceRadio:
@@ -187,6 +198,7 @@ class RaceRadio:
         self.control_trials = ControlTrialDiagnostics()
         self.spoken_counts = {}
         self.pit_trial_due = lambda sample: True
+        self.traffic = TrafficApproach()
         self.history = deque(maxlen=20)
         self.reset()
 
@@ -194,27 +206,38 @@ class RaceRadio:
         self.control_revision += 1
         retained = ({key: getattr(self, key) for key in
                      ('run_id', 'source_game', 'briefed', 'briefing_delivered', 'position_said', '_position_delivery_serial', '_deliveries',
-                      'result_called', 'result', 'finish_issued', 'class_notices',
+                      'result_called', 'result', 'finish_issued', 'class_notices', 'behind_told', 'hazards_told',
                       'white_completed', 'white_until',
                       'black_event', 'black_completed', 'black_seen_at', 'pit_service_issued',
                       'rain_event', 'rain_heard')}
                     if keep_run and self.run_id else {})
         if keep_flags and retained:
-            retained.update({key: getattr(self, key) for key in ('blue_since', 'blue_called', '_flag_observation', '_flag_observed_at', 'flag_episodes')})
+            retained.update({key: getattr(self, key) for key in ('voiced', 'superseded', 'blue_since', 'blue_called', 'blue_quiet_at', 'blue_late', 'blue_unknown_at', '_flag_observation', '_flag_observed_at', 'flag_episodes')})
             if not retained['blue_called']:
                 retained['blue_since'] = None
+            if retained['blue_late'] is not None:
+                retained['blue_late'] = -math.inf  # The gap ends the wait of the flags, see "sent" below.
+            # Static session rules survive a short gap. Never carry positions or their clocks.
+            retained['metadata'] = {k: self.metadata[k] for k in ('session_type', 'incident_limit', 'incident_penalty') if k in self.metadata}
+            retained.update(qualifying=self.qualifying, open_qualifying=self.open_qualifying,
+                            tainted=self.tainted, pending_lap=self.pending_lap)
         sent = {key: at for key, at in self.sent.items()
                 if key in TIRE_ADVICE or key in ('briefing', 'track_very_wet')} if retained else {}
         if retained:
             retained['deferred_lap'] = self.deferred_lap
         pending = [e for e in self.pending if e['key'] in ('finish', 'black', 'white') or e.get('deferred_lap')
                    or e['group'] in ('pit_service', 'rain_advice')
-                   or keep_flags and (e.get('condition') or (None,))[0] in ('flag', 'blue')] if retained else []
+                   or keep_flags and (e['key'] == 'race_result' or e['group'] in ('time_remaining', 'laps_remaining', 'incident')
+                                      or (e.get('condition') or (None,))[0] in ('flag', 'blue', 'warning'))] if retained else []
         self.run_id = None
         self.source_game = None
         self.corner_revision = None
         self.fuel_low_stage = 0
         self.blue_since, self.blue_called = None, False
+        self.blue_quiet_at = self.blue_late = self.blue_unknown_at = None
+        self.blue_start = self.blue_from = self.blue_ended = self.blue_bits = None
+        self.blue_behind = {}  # car -> when it was last seen behind
+        self.blue_seen = {}    # car -> when its place was last known
         self._flag_observation = self._flag_observed_at = None
         self.flag_episodes = {}
         self.latest, self.metadata = {}, {}
@@ -230,6 +253,9 @@ class RaceRadio:
         self.black_event = self.black_seen_at = None
         self.black_completed = False
         self.class_notices = {}
+        self.unsaid_until = -math.inf
+        self.behind_told = {}      # car -> when a call about it close behind was heard to the end
+        self.hazards_told = {}     # event heard to the end -> (when it was called, car, place, kind)
         self.control_advice_allowed = False
         self.setup_advice_allowed = False
         self.car_calls = {}
@@ -238,6 +264,7 @@ class RaceRadio:
         self._revoked_lap = self._last_dry_lap = None
         self.briefed = False
         self.briefing_delivered = False
+        self.start_notice_at = None  # the race began without a green: said only when none follows
         self.start_armed = False   # the race's grid/formation was seen; green is said once, at the start
         self.history.clear()
         self.tainted = False
@@ -249,6 +276,8 @@ class RaceRadio:
         self.position_said = None
         self._position_delivery_serial = -1
         self._deliveries = {}
+        self.voiced = {}        # the time or lap reminder being played: identifier -> when it began
+        self.superseded = {}    # its newer wording: old identifier -> that event and whether it is held back
         self.lap_position = None
         self.qualifying = False
         self.open_qualifying = False
@@ -262,7 +291,7 @@ class RaceRadio:
         self.rain_event = self.rain_heard = None
         self.pit_service_issued = set()
         self.dry_laps = deque(maxlen=5)
-        self.traffic = TrafficApproach()
+        self.traffic.reset()  # Shared with the pit wall across run changes.
         self.reentry_approach = ReentryApproach()
         self.fast_class_pass = FastClassPass()
         self.hazard = HazardWatch()
@@ -341,6 +370,9 @@ class RaceRadio:
         variants = STATIC_CALLS.get(key)
         variants = variants or (text if isinstance(text, (tuple, list)) else None)
         variant = count % len(variants) if variants else 0
+        if key == 'white' and self.source_game == 'iracing':
+            # Global white may precede our own final lap. Leave all cached indices intact.
+            variant = variants.index(WHITE_FLAG_ONLY)
         if key == 'repair' and self.latest.get('on_pit_road') is True:
             variant = 1  # The cached second recording only asks for the repair instruction.
         if key not in STATIC_CALLS:
@@ -365,6 +397,9 @@ class RaceRadio:
         if prepared_only:
             self.pending[-1]['prepared_only'] = True
         event = self.pending[-1]
+        if (self.qualifying and key in ('lap_time', 'personal_best', 'quali_result', 'quali_p1', 'quali_alone')
+                and condition and condition[0] == 'lap' and num(condition[1]) is not None):
+            event['result_lap'] = int(condition[1])
         if priority < 2 and (key in INFORMATION_CALLS or key.startswith(('time_', 'laps_'))):
             event['speech_required_s'] = round(speech_seconds(event['spoken_text'] or event['text']) + .5, 3)
         if key in ('position', 'briefing') or (part_categories is not None and category('position') in names):
@@ -491,7 +526,40 @@ class RaceRadio:
             receipt.update(brief_state='terminal', reserve_until=0)
         return False
 
+    def _voiced(self, event, now):
+        """'playing' while the driver hears it, 'heard' after that, None while a newer wording may still replace it."""
+        at = self.voiced.get(event['id'])
+        return None if at is None else 'playing' if now - at < 10 else 'heard'
+
+    def _supersede(self, old):
+        self.superseded.update({old['id']: dict(event=e, held=False) for e in self.pending if e['group'] == old['group']})
+
+    def _hold_newer(self, identifier, status, partial):
+        """A late notice says that the first wording was already being played when the newer one was made."""
+        newer = self.superseded.get(identifier)
+        if newer is None:
+            return
+        event = newer['event']
+        if status in ('started', 'completed') and not partial:
+            if event['id'] not in self.voiced and any(e['id'] == event['id'] for e in self.pending):
+                newer['held'] = True
+                self.pending = deque((e for e in self.pending if e['id'] != event['id']), maxlen=48)
+        elif newer['held'] and not any(e['group'] == event['group'] for e in self.pending):
+            # Cut off before the driver could hear it. The browser has dropped the held identifier.
+            # The first wording may still be tried again, so the new copy belongs to it as well.
+            self.serial += 1
+            event = dict(event, id=f'{self.run_id}:{self.serial}', serial=self.serial)
+            self.pending.append(event)
+            newer.update(event=event, held=False)
+        if status == 'completed' and not partial:
+            del self.superseded[identifier]
+
     def delivery(self, identifier, status, *, dropped_parts=0, session_time=None, playback=None, now=None):
+        self._hold_newer(identifier, status, bool(dropped_parts))
+        if any(e['id'] == identifier and e['group'] in ('time_remaining', 'laps_remaining') for e in self.pending):
+            at = self.last_sample if now is None else now
+            self.voiced = ({identifier: at} if status == 'started' else
+                           {identifier: -math.inf} if status == 'completed' and not dropped_parts else {})
         deferred = self.deferred_lap
         if (deferred and deferred['run_id'] == self.run_id
                 and identifier in (deferred.get('original_id'), deferred.get('deferred_id'))
@@ -506,8 +574,14 @@ class RaceRadio:
         receipt = self._deliveries.get(identifier)
         if not receipt or receipt['run_id'] != self.run_id or receipt['completed']:
             return None
-        if receipt['key'] == 'traffic_faster_behind' and status in ('started', 'interrupted'):
+        if ((receipt['key'] in ('traffic_faster_behind', 'blue', 'race_started') or receipt.get('hazard'))
+                and status in ('started', 'interrupted')):
             receipt['started'] = True
+        if receipt['key'] == 'race_started' and status in ('started', 'interrupted', 'completed'):
+            # Withdrawn, but the driver was hearing it.
+            self.sent.setdefault('race_started', self.last_sample)
+            self.pending = deque((e for e in self.pending if e['key'] != 'race_started' or e['id'] == identifier
+                                  or (self._deliveries.get(e['id']) or {}).get('started')), maxlen=48)
         if receipt.get('brief'):
             now = self.last_sample if now is None else now
             now = 0 if now is None else now
@@ -550,8 +624,21 @@ class RaceRadio:
         if status != 'completed' or dropped_parts:
             return None
         receipt['completed'] = True
+        if receipt.get('hazard'):
+            called = receipt['hazard'][0]
+            self.hazards_told = {k: v for k, v in self.hazards_told.items() if v[0] > called - HAZARD_COOLDOWN_S}
+            self.hazards_told[identifier] = receipt['hazard']
+            for event in self.pending:
+                other = self._deliveries.get(event['id']) or {}
+                if (event['id'] != identifier and other.get('hazard') and not other.get('started')
+                        and self._hazard_told(*other['hazard'])):
+                    event['already_heard'] = True  # A repeat that was queued while this call was being said.
         if receipt['key'] == 'white':
             self.white_completed = True
+        if receipt.get('behind'):
+            at = self.latest.get('session_time') if session_time is None else session_time
+            if at is not None:
+                self.behind_told.update({idx: at for idx in receipt['behind']})
         if receipt.get('class_notice'):
             at = self.latest.get('session_time') if session_time is None else session_time
             self.remember_class_notice(*receipt['class_notice'], at)
@@ -601,6 +688,18 @@ class RaceRadio:
             return confirmed_position(self.metadata, self.latest, self.metadata.get('sample_time'))
         return num(self.latest.get('class_position'))
 
+    def _hold_traffic(self):
+        self.metadata['position_source'] = 'HELD'
+        self.traffic.reset()
+        for event in tuple(self.pending):
+            if (event.get('condition') or (None,))[0] in ('traffic', 'close'):
+                self.pending.remove(event)
+                key = event['key']
+                if key in CLASS_CALL_SIDES:
+                    key = key, event['condition'][1][0]
+                if self.sent.get(key) == event['at']:
+                    del self.sent[key]
+
     def revoke_lmu_scoring(self, sample, metadata, now):
         """At equal telemetry ET only withdraw evidence. Never refresh clocks or emit."""
         if self.source_game != 'lmu' or sample.get('session_time') != self.latest.get('session_time'):
@@ -618,7 +717,7 @@ class RaceRadio:
                 or TrackSpeechWindows._lap_driving(self.latest) and not TrackSpeechWindows._lap_driving(sample)):
             self.lap_safety_revoked = True
         if held:
-            self.metadata['position_source'] = 'HELD'
+            self._hold_traffic()
             self.pit_box.reset()
             self.pending = deque((e for e in self.pending if e['group'] != 'pit_box'), maxlen=48)
         if held or sample.get('class_position') != self.latest.get('class_position'):
@@ -691,16 +790,32 @@ class RaceRadio:
         revoked_ids = {e['id'] for e in revoked}
         self.pending = deque((e for e in self.pending if e['id'] not in revoked_ids), maxlen=48)
 
+    def _hazard_told(self, now, idx, here, kind):
+        """Was the same car, or another one at the same spot, called moments ago and heard to the end?
+
+        A car beside the track says nothing about one stopped on it, so for another car that call covers only its own kind."""
+        length = num(self.metadata.get('track_length_m'))
+        return any(now - at < HAZARD_COOLDOWN_S
+                   and (car == idx or said in ('hazard_slow_ahead', kind) and None not in (length, here, place)
+                        and abs((here - place + .5) % 1 - .5) * length <= HAZARD_PLACE_M + .001)
+                   for at, car, place, said in self.hazards_told.values())
+
     def ingest(self, sample, run_id, now, metadata=None, *, game=None):
         incoming_game = game if game in ('iracing', 'lmu') else (metadata or {}).get('game')
         incoming_game = incoming_game if incoming_game in ('iracing', 'lmu') else None
         game_changed = (incoming_game is not None and self.source_game is not None
                         and incoming_game != self.source_game)
+        before_gap = None
         if (game_changed or self.run_id != run_id or self.last_sample is not None and
                 (now - self.last_sample > .5 or sample['session_time'] < self.latest.get('session_time', 0))):
             same_run = (not game_changed and self.run_id == run_id
                         and sample['session_time'] >= self.latest.get('session_time', 0))
-            self.reset(keep_run=same_run, keep_flags=same_run and self.last_sample is not None and 0 <= now-self.last_sample <= 2.)
+            short_gap = (same_run and self.last_sample is not None and 0 <= now-self.last_sample <= 2.
+                         and sample['session_time'] - self.latest.get('session_time', 0) <= 2.
+                         and self.latest.get('is_replay') is False and self.latest.get('on_track') is True)
+            if short_gap:
+                before_gap = self.latest
+            self.reset(keep_run=same_run, keep_flags=short_gap)
         self.run_id = run_id
         if incoming_game is not None:
             self.source_game = incoming_game
@@ -715,7 +830,7 @@ class RaceRadio:
         held = self.source_game == 'lmu' and (sample.get('lmu_scoring_held') is True
                                               or self.metadata.get('position_source') == 'HELD')
         if held:
-            self.metadata['position_source'] = 'HELD'
+            self._hold_traffic()
         previous = self.latest
         self.lap_safety_revoked = False
         self.latest, self.last_sample = dict(sample), now
@@ -724,11 +839,15 @@ class RaceRadio:
         if sample.get('is_replay') is not False or sample.get('on_track') is not True:
             self.pending.clear()
             self.blue_since, self.blue_called = None, False
+            self.blue_quiet_at = self.blue_late = self.blue_unknown_at = None
+            self.blue_start = self.blue_from = self.blue_ended = self.blue_bits = None
+            self.blue_behind = {}  # car -> when it was last seen behind
+            self.blue_seen = {}    # car -> when its place was last known
             self.traffic.reset()
             self.hazard.reset()
             self.pit_box.reset()
             return
-        if metadata is not None:
+        if metadata is not None and not held:
             if sample.get('on_pit_road') is False and sample.get('session_state') == 4 and not int(sample.get('session_flags') or 0) & 0xC119:
                 self.traffic.ingest(metadata, now)
             else:
@@ -790,15 +909,27 @@ class RaceRadio:
                     event['car'] = (car['idx'], key)
                     if side:
                         self.track_delivery(event, class_notice=(contacts, side))
+                    elif car['call_key'] == 'traffic_lapping_behind':
+                        self.track_delivery(event)
+                    if car['call_key'] and car['side'] == 'behind':
+                        self._name_behind(event, contacts, nearby)
             near = {car['idx'] for car in self.traffic.view(now)['nearby']}
             self.car_calls = {k: v for k, v in self.car_calls.items() if k[0] in near}
             self.traffic_call_gaps = {k: v for k, v in self.traffic_call_gaps.items() if k in self.car_calls}
         self._check_hazards(sample, metadata, now, held)
+        # A call left out leaves the queue when it would have ended. A danger that no longer holds on this sample just did.
+        self.pending = deque((e for e in self.pending if now < e.get('unsaid_until', math.inf)), maxlen=48)
         for hazard in self.hazard.view(now)[:1]:
             episode = hazard['idx'], hazard['kind'], hazard['evidence_epoch']
             if episode not in self._expired_hazards:
-                self.emit(hazard['kind'], now, priority=2, ttl=3, condition=('hazard', episode),
-                          cooldown=HAZARD_COOLDOWN_S, group='hazard')
+                event = self.emit(hazard['kind'], now, priority=2, ttl=3, condition=('hazard', episode),
+                                  cooldown=HAZARD_COOLDOWN_S, group='hazard')
+                if event:
+                    self.track_delivery(event)
+                    place = now, hazard['idx'], num(hazard.get('distance_pct')), hazard['kind']
+                    self._deliveries[event['id']]['hazard'] = place
+                    if self._hazard_told(*place):
+                        event['already_heard'] = True
         flags = num(sample.get('session_flags'))
         old_flags = self._flag_observation if self._flag_observed_at is not None and 0 <= now-self._flag_observed_at <= 2. else None
         if flags is not None:
@@ -879,18 +1010,33 @@ class RaceRadio:
             self.briefed = True
             self.emit('briefing', now, self.briefing(), ttl=120, condition=('pre_race', None), cooldown=3600)
         if state == 4 and previous.get('session_state') in (1, 2, 3) and flags is not None and not int(flags) & (0x4 | 0x80000000):
-            self.emit('race_started', now, '경기 상태로 전환됐습니다. 출발 신호는 게임에서 확인하세요.', priority=1, cooldown=3600)
+            self.start_notice_at = now + START_NOTICE_S
+        if ((state != 4 or flags is not None and int(flags) & (0x4 | 0x80000000))
+                and any(e['key'] == 'race_started' for e in self.pending)):
+            for event in [e for e in self.pending if e['key'] == 'race_started']:
+                self.pending.remove(event)
+                receipt = self._deliveries.get(event['id']) or {}
+                if not receipt.get('started') and not receipt.get('completed'):
+                    self.sent.pop('race_started', None)  # withdrawn before it was needed: a later start may say it
+        if self.start_notice_at is not None:
+            if state != 4 or flags is not None and int(flags) & (0x4 | 0x80000000):
+                self.start_notice_at = None  # The green says it itself.
+            elif now >= self.start_notice_at:
+                self.start_notice_at = None
+                self.track_delivery(self.emit('race_started', now, '경기 상태로 전환됐습니다. 출발 신호는 게임에서 확인하세요.', priority=1, cooldown=3600))
         self._pit(sample, previous, now)
         threshold = self.pit_box.ingest(sample, previous, self.metadata, now)
         if threshold is not None and self.pit_box_enabled:
             self.emit(f'pit_box_{threshold}', now, priority=2, ttl=.8,
                       condition=('pit_box', threshold), cooldown=0, group='pit_box')
-        self._laps(sample, previous, now)
+        # Only changes with a current, explicit endpoint can bridge the missing samples.
+        baseline = before_gap or previous
+        self._laps(sample, baseline, now)
         self._defer_lap(now)
         self._position(sample, now)
-        self._warnings(sample, previous, now)
+        self._warnings(sample, previous, now, warning_before=baseline)
         self._weather(sample, now)
-        self._results(sample, previous, now, metadata)
+        self._results(sample, baseline, now, metadata)
         if self.damage_check_at is not None and now >= self.damage_check_at:
             self.damage_check_at = None
             warnings = num(sample.get('engine_warnings'))
@@ -898,30 +1044,56 @@ class RaceRadio:
             if warnings is not None and flags is not None and not int(warnings) & 0x180 and not int(flags) & 0x100000:
                 self.say('no_repair', now, role='race', condition=('racing', None), cooldown=120, ttl=12)
         remaining = num(sample.get('session_time_remaining_s'))
-        old_remaining = num(previous.get('session_time_remaining_s'))
+        old_remaining = num(baseline.get('session_time_remaining_s'))
         if remaining is not None:
             timer = next((e for e in self.pending if e['group']=='time_remaining'), None)
             if timer and (timer['condition'] or (None,))[0]=='time_left':
                 threshold, tolerance = timer['condition'][1]
-                if not threshold - tolerance <= remaining <= threshold:
+                if (state != 4 or remaining <= 0 or remaining > threshold or now - timer['at'] >= 90
+                        or timer.get('speech_text') == SHORT_TIME and remaining >= 60):
                     self.pending.remove(timer)
+                elif ((remaining < threshold - tolerance or now >= timer['expires_at'])
+                      and (voiced := self._voiced(timer, now)) != 'playing'):
+                    # A queued exact number has gone stale. Use a fresh identifier and a prepared reminder.
+                    self.pending.remove(timer)
+                    if not voiced and tolerance != threshold and old_remaining is not None and remaining <= old_remaining:
+                        reminder = SHORT_TIME if remaining < 60 else speech_fields('time_remaining', 2)['spoken_text']
+                        self.emit(timer['key'], now, reminder,
+                                  ttl=min(90 - (now - timer['at']), remaining), condition=('time_left', (threshold, threshold)),
+                                  group='time_remaining', cooldown=0, prepared_only=True, speech_text=reminder)
+                        self._supersede(timer)
         if state == 4 and remaining is not None and old_remaining is not None:
             for threshold in (600, 300, 120, 60):
-                if old_remaining > threshold >= remaining:
+                if old_remaining > threshold >= remaining > 0:
                     tolerance = 10 if threshold <= 120 else 18
                     self.emit(f'time_{threshold}', now, f'경기 시간 약 {threshold // 60}분 남았습니다. 종료 후 마지막 랩은 게임 지시를 확인하세요.',
                               ttl=tolerance, condition=('time_left', (threshold, tolerance)), group='time_remaining', cooldown=3600,
-                              speech_text=self.wording('time_left', min=threshold // 60))
+                              speech_text=radio_phrases.build('time_left', 0, min=threshold // 60)['text'])
         laps_left = num(sample.get('session_laps_remaining'))
-        old_laps = num(previous.get('session_laps_remaining'))
-        if state == 4 and laps_left is not None and old_laps is not None:
-            for count in (10, 5, 2, 1):
-                if old_laps > count >= laps_left and 0 < laps_left < 32767:
-                    # Prefer the official flag when it carries the same information.
-                    if not (flags is not None and int(flags) & {10: 0x800, 5: 0x1000, 1: 0x2}.get(count, 0)):
-                        basis = '선두' if self.source_game == 'lmu' else '내 차량'
-                        self.emit(f'laps_{count}', now, f'{basis} 기준 {count}랩 남았다는 표시입니다.', condition=('laps_left', count), group='laps_remaining', cooldown=3600,
-                                  speech_text=self.wording('laps_left', laps=count))
+        old_laps = num(baseline.get('session_laps_remaining'))
+        queued = next((e for e in self.pending if e['group'] == 'laps_remaining'), None)
+        retry = False
+        if queued and (state != 4 or laps_left is None or not 0 < laps_left <= queued['condition'][1]
+                       or (now >= queued['expires_at'] or laps_left <= queued['condition'][1] - 1)
+                       and self._voiced(queued, now) != 'playing'):
+            self.pending.remove(queued)
+            retry = (not self._voiced(queued, now) and state == 4 and laps_left is not None and 0 < laps_left <= queued['condition'][1] - 1
+                     and now < queued['expires_at'])
+        if state == 4 and laps_left is not None and old_laps is not None and 0 < laps_left <= 10:
+            count = math.ceil(laps_left)
+            crossed = any(old_laps > mark >= laps_left for mark in (10, 5, 2, 1))
+            # Prefer the official flag when it carries the same information.
+            official = int(flags or 0) & {10: 0x800, 5: 0x1000, 1: 0x2}.get(count, 0)
+            if (crossed or retry) and not official:
+                basis = '선두' if self.source_game == 'lmu' else '내 차량'
+                exact = count in radio_phrases.RANGES['laps']
+                self.emit(f'laps_{count}', now, f'{basis} 기준 {count}랩 남았다는 표시입니다.',
+                          condition=('laps_left', count), group='laps_remaining', cooldown=3600,
+                          ttl=90 if crossed else queued['expires_at'] - now,
+                          role='spotter' if exact else 'strategy',
+                          speech_text=self.wording('laps_left' if exact else 'laps_to_go', laps=count))
+                if retry and not crossed:  # a new mark is a message of its own
+                    self._supersede(queued)
 
     def _tire_advice_allowed(self, sample):
         return (sample.get('on_pit_road') is False and sample.get('session_state') == 4
@@ -1229,10 +1401,18 @@ class RaceRadio:
                         self.say('consistent', now, {'gap': max(.1, spread)}, condition=('lap', lap), delay=6, cooldown=300, ttl=40)
         self.tainted = self.tainted or dirty
         if incidents is not None and old_incidents is not None and incidents > old_incidents:
-            limit = num(self.metadata.get('incident_limit'))
-            if limit is not None and 0 < limit - incidents <= 8:
-                self.say('incident_limit', now, {'points': incidents, 'left': limit - incidents},
-                         priority=2 if limit - incidents <= 4 else 1, condition=('incidents', incidents), cooldown=8, group='incident')
+            limit = next_incident_limit(self.metadata, incidents)
+            # Outside the recorded numbers the plain call still sounds.
+            if limit is not None and limit - incidents in range(1, 9) and incidents in range(1, 41):
+                built = radio_phrases.build('incident_limit', self.variant_counts.get('incident_limit', 0),
+                                            points=incidents, left=limit - incidents)['text']
+                screen = built
+                if num(self.metadata.get('incident_penalty')) is not None:
+                    kind = '페널티' if limit != num(self.metadata.get('incident_limit')) else '실격'
+                    screen = f'인시던트 {int(incidents)}점 · {kind} {int(limit)}점까지 {int(limit - incidents)}점'
+                self.emit('incident_limit', now, screen, role='race', speech_text=built,
+                         priority=2 if limit - incidents <= 4 else 1, condition=('incident_limit', (incidents, limit)),
+                         ttl=90, cooldown=0, group='incident')
             else:
                 self.emit('incident', now, f'인시던트 누적 {int(incidents)}점입니다.', condition=('incidents', incidents), cooldown=8)
             if incidents - old_incidents >= 2:
@@ -1265,6 +1445,8 @@ class RaceRadio:
             candidate['deferred_id'] = event['id']
             event.update(deferred_lap=True,lap_content='numeric_only',lap_delivery_key=candidate['token'],
                          original_event_id=candidate['original_id'],completed_lap=candidate['lap'])
+            if self.qualifying:
+                event['result_lap'] = int(candidate['lap'])
             self.track_delivery(event)
 
     def _black_flag(self, active, old_flags, now):
@@ -1332,8 +1514,8 @@ class RaceRadio:
             if event is not None:
                 self.position_changed = False
 
-    def _warnings(self, s, p, now):
-        warning, old = num(s.get('engine_warnings')), num(p.get('engine_warnings'))
+    def _warnings(self, s, p, now, *, warning_before=None):
+        warning, old = num(s.get('engine_warnings')), num((warning_before or p).get('engine_warnings'))
         if warning is not None and old is not None and num(s.get('speed_mps')) is not None and s['speed_mps'] > 2:
             for bit, key in [(1, 'water_temp'), (2, 'fuel_pressure'), (4, 'oil_pressure'), (0x40, 'oil_temp'), (0x80, 'mandatory_repair'), (0x100, 'optional_repair')]:
                 if int(warning) & bit and not int(old) & bit:
@@ -1388,11 +1570,75 @@ class RaceRadio:
         # identified contacts yield; new arrivals can still be announced.
         if not self.blue_called:
             return now - self.sent.get('blue', -math.inf) >= 10
-        return any(event['key'] == 'blue' and now < event['expires_at']
+        # A call left out covers them until its turn comes: whoever it would have named first then gets the approach call.
+        return any(event['key'] == 'blue' and now < event['expires_at'] and 'unsaid_until' not in event
                    and idx in (event.get('class_notice') or {}).get('cars', ())
                    for event in self.pending)
 
+    def _name_behind(self, event, contacts, nearby):
+        self._deliveries[event['id']]['behind'] = tuple(
+            c['idx'] for c in nearby if c['side'] == 'behind' and c['idx'] in contacts and c['gap_estimate_s'] <= TOLD_GAP_S)
+
+    def _blue_cars(self, now, within):
+        """Cars behind a blue flag can be for: another class not known to be slower, or a lap ahead in any class."""
+        return [c['idx'] for c in self.traffic.view(now)['nearby'] if c['side'] == 'behind' and c['gap_estimate_s'] <= within
+                and (c.get('kind') in ('faster_class', 'lapping_car', 'other_class') or (c.get('laps_ahead') or 0) >= 1)]
+
+    def _heard_behind(self, cars, sample, now):
+        # Counted to the moment the call was due: a car still behind under the same flag is no news later on.
+        due = sample['session_time'] - (now - (self.blue_quiet_at or now))
+        return all(due - self.behind_told.get(idx, -math.inf) <= TOLD_S for idx in cars)
+
+    def _blue_blinked(self, now):
+        """The flag went out for a moment only, and every car a new call could be about was named since it came out."""
+        if (self.blue_from is None
+                or any(self.behind_told.get(idx, -math.inf) < self.blue_from for idx in self.traffic.unmeasured)
+                or any(BLUE_LOST_S >= now - seen > 0 for seen in self.blue_seen.values())):
+            return False
+        return all(
+            self.behind_told.get(idx, -math.inf) >= self.blue_from
+            for idx, seen in self.blue_behind.items() if now - seen <= BLUE_BEHIND_S)
+
+    def _blue_told(self, sample, now):
+        """Has the driver just heard about every car this flag can be for? Unknown traffic never silences it."""
+        if self.blue_unknown_at is not None:
+            return self.blue_quiet_at is not None and now - self.blue_unknown_at < UNKNOWN_S
+        near = self._blue_cars(now, BLUE_NEAR_S)
+        # Without a near car, one named before is alongside or gone and the flag is still out.
+        return ((bool(near) or self.blue_quiet_at is not None)
+                and (self._heard_behind(near, sample, now) or self._blue_blinked(now)))
+
+    def _blue_answered(self, sample, now):
+        """The approach call still being said when the flag was called has now named every car the flag was called for."""
+        event = next((e for e in self.pending if e['key'] == 'blue' and not e.get('already_heard')), None)
+        receipt = self._deliveries.get(event['id']) if event else None
+        if receipt and not receipt.get('started') and not receipt['completed'] and receipt.get('behind'):
+            called = sample['session_time'] - (now - event['at'])
+            if (any(self.behind_told.get(idx, -math.inf) >= called for idx in receipt['behind'])
+                    and self.traffic.view(now).get('available') is True
+                    and self._heard_behind((*receipt['behind'], *self._blue_cars(now, BLUE_NEAR_S)), sample, now)):
+                event['already_heard'], self.blue_quiet_at = True, now
+
     def _blue_flag(self, sample, now):
+        for idx in (*self._blue_cars(now, TOLD_GAP_S), *(c['idx'] for c in self.traffic.view(now)['nearby']
+                    if c['side'] == 'behind' and (c.get('kind') in ('faster_class', 'lapping_car')
+                                                  or (c.get('laps_ahead') or 0) >= 1))):
+            self.blue_behind[idx] = now
+        for car in self.metadata.get('cars') or ():
+            on_track = progress(car) is not None
+            if car.get('on_pit_road') is True or on_track and car.get('class_id') is not None:
+                self.blue_seen[car.get('idx')] = now
+            elif on_track:
+                self.blue_seen[car.get('idx')] = now - .001  # there, but nobody knows what it is
+            else:
+                self.blue_seen.setdefault(car.get('idx'), now - .001)
+        # Only the blue flag itself going out can be a blink: on every sample nothing else has changed.
+        flags, active, before = num(sample.get('session_flags')), self._blue_flag_active(sample, now), self.blue_bits
+        self.blue_bits = int(flags) & ~0x20 if active else None
+        out = (flags is not None and sample.get('session_state') == 4 and sample.get('on_pit_road') is False
+               and int(flags) == (self.blue_ended[2] if before is None and self.blue_ended else before))
+        if not active and not out:
+            self.blue_ended = None
         if (num(sample.get('session_flags')) is None and self._flag_observed_at is not None
                 and 0 <= now-self._flag_observed_at <= 2. and sample.get('on_pit_road') is False):
             if not self.blue_called:
@@ -1403,15 +1649,44 @@ class RaceRadio:
                 # Cleared/unknown flags end this episode permanently. An old
                 # waiting call must not return when a new brief flag appears.
                 self.pending = deque((event for event in self.pending if event['key'] != 'blue'), maxlen=48)
+                self.blue_ended = (now, self.blue_start, before) if out and self.blue_start is not None else None
             self.blue_since, self.blue_called = None, False
+            self.blue_quiet_at = self.blue_late = self.blue_unknown_at = None
             self.flag_episodes.pop('blue',None)
         elif self.blue_since is None:
             self.blue_since = now
-        elif now - self.blue_since >= BLUE_HOLD_S and (not self.blue_called or self._flag_retry_due('blue',now)):
-            fresh = not self.blue_called
-            event = self.emit('blue', now, priority=2, condition=('blue', self.blue_since), cooldown=10 if fresh else 0)
+            ended, self.blue_ended = self.blue_ended, None
+            self.blue_from = (ended[1] if ended and 0 <= now - ended[0] <= BLUE_GAP_S and ended[2] == self.blue_bits else None)
+            self.blue_start = sample['session_time'] if self.blue_from is None else self.blue_from
+        else:
+            if before != self.blue_bits:
+                self.blue_from, self.blue_start = None, sample['session_time']  # another flag came or went
+            due = now - self.blue_since >= BLUE_HOLD_S and (not self.blue_called or self._flag_retry_due('blue',now))
+            if self.traffic.view(now).get('available') is True:
+                self.blue_unknown_at = None
+            elif self.blue_unknown_at is None:
+                self.blue_unknown_at = now
+            told = self._blue_told(sample, now)
+            # Left out once, the flag is looked at again on every sample: a car not named yet still raises the call.
+            late = not due and self.blue_quiet_at is not None and not told
+            if not due and not late:
+                self._blue_answered(sample, now)
+                return
+            if late:
+                self.blue_late = self.sent.get('blue', -math.inf)
+            fresh = late or not self.blue_called
+            event = self.emit('blue', now, priority=2, condition=('blue', self.blue_since), cooldown=10 if fresh and not late else 0)
             self.blue_called = event is not None or self.blue_called
             self._track_flag_episode(event,'blue',now,fresh=fresh)
+            if event:
+                self._name_behind(event, self._blue_cars(now, TOLD_GAP_S), self.traffic.view(now)['nearby'])
+                if told:
+                    event['already_heard'] = True
+                    self.blue_quiet_at = self.blue_quiet_at or now
+                else:
+                    self.blue_quiet_at = None
+                if self.blue_late is not None:
+                    self.sent['blue'] = self.blue_late  # The next flag waits from the call that was left out.
             # A completed blue warning already asks the driver to check behind.
             # Share only confirmed contacts with generic class-approach messages;
             # never suppress side overlap/clear or an unrelated newly arriving car.
@@ -1600,6 +1875,9 @@ class RaceRadio:
         if kind == 'position': return (str(self.metadata.get('session_type') or '').strip().lower() == 'race'
                                        and self.current_position() == value and s.get('session_state') == 4)
         if kind == 'laps_left': return num(s.get('session_laps_remaining')) is not None and value - 1 < s['session_laps_remaining'] <= value and s.get('session_state') == 4
+        if kind == 'incident_limit':
+            return (s.get('session_state') == 4 and not self.result and s.get('incidents') == value[0]
+                    and next_incident_limit(self.metadata, value[0]) == value[1])
         if kind == 'incidents': return s.get('incidents') == value
         if kind == 'tow': return (num(s.get('tow_time_s')) or 0) > 0
         if kind == 'low_fuel': return num(s.get('fuel_l')) is not None and s['fuel_l'] < fuel_low_limit(s) and s.get('session_state') in (4, 5) and not int(s.get('session_flags') or 0) & 1
@@ -1652,6 +1930,9 @@ class RaceRadio:
                 **({'control_workload_in_s': s['control_workload_in_s']} if 'control_workload_in_s' in s else {}),
                 **({'brief_workload_in_s': self.latest['brief_workload_in_s']} if 'brief_workload_in_s' in self.latest else {}),
                 'session_time': self.latest.get('session_time'), 'lap_number': self.latest.get('lap_number'), 'distance_pct': self.latest.get('distance_pct'),
+                **{key: s.get(key) for key in ('session_state', 'session_flags', 'on_pit_road', 'on_track',
+                                                'is_replay', 'track_surface', 'tow_time_s', 'fuel_l', 'pit_sv_flags',
+                                                'pit_sv_fuel', 'declared_wet')},
                 'connected': self.last_sample is not None and 0 <= now - self.last_sample < .5,
                 'history': list(self.history), 'capabilities': self.capabilities(),
                 'traffic': self.traffic.view(now), 'hazards': self.hazard.view(now), 'pit_box': {**self.pit_box.view(), 'enabled': self.pit_box_enabled},
@@ -1672,6 +1953,18 @@ class RaceRadio:
             if not event and receipt['run_id'] == self.run_id and not receipt['completed']:
                 self._brief_observation(identifier, receipt, status, playback, now, ack=True)
             return False
+        if event and event.get('already_heard') and status == 'muted':
+            # Its turn came and nothing was played. The page says so: a copy without the mark is played and ends as usual.
+            event = next(e for e in self.pending if e['id'] == identifier)
+            if 'unsaid_until' not in event:
+                event['unsaid_until'] = now + UNSAID_S
+                if event['group'] == 'hazard':
+                    # Two of these would have been said one after the other. They cut a flag short, so that one adds nothing.
+                    event['unsaid_until'] = self.unsaid_until = max(now, self.unsaid_until) + UNSAID_S
+            episode = self.flag_episodes.get(event['key'])
+            if episode and event.get('flag_episode') == episode['token']:
+                episode['completed'] = True  # Settled as if said: nothing to try again.
+            return True
         if event:
             if event['key'] == 'briefing':
                 self.briefing_delivered = True

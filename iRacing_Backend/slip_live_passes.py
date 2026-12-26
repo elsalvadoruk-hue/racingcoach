@@ -285,6 +285,8 @@ class SlipLivePassProducer:
         frame.update(session_time=stamp,distance_pct=pct,lap_number=int(lap),sample_seq=seq,session_num=session_num,
                      vx_mps=number(obs.get('vx_mps')),vy_mps=number(obs.get('vy_mps')),
                      yaw_left_radps=number(obs.get('yaw_left_radps')),observed_at=now,occurred_at=number(occurred_at))
+        if units.get('dcBrakeBias') == '' and not 1 < (frame['brake_bias'] or 0) <= 100:
+            frame['brake_bias'] = None
         optional = sample_optional(sample)
         frame.update({field:number(value) for field,value in optional.items()})
         frame['evidence_channels'] = tuple(EVIDENCE_FIELDS[field] for field in optional)
@@ -762,7 +764,7 @@ def analyze_live_pass(job):
             validity=validity,lap=job.lap,start_s=occurrence[0],end_s=occurrence[1],session=job.session,
             scope=digest(job.identity),corner=corner_key(corner,window),window=digest([VERSION,window]),
             geometry=digest(shape),calibration=digest([ANGLE_VERSION,'iracing_forward_left_v1',
-                MEASUREMENT_VERSION,(input_measurements or {}).get('measurement_basis'),'ORIGIN_UNVERIFIED']),
+                MEASUREMENT_VERSION,'ORIGIN_UNVERIFIED']),
             tyre_epoch=digest([job.session,job.lap,'UNKNOWN_TYRE_EPOCH']),setup=setup,
             checks=checks,conditions=conditions,controls=controls,metrics=phase_metrics,
             practical=dict(schema_version=1,run_hash=digest(job.run_id),producer_generation=job.generation,

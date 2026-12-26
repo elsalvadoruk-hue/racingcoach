@@ -18,7 +18,7 @@ import time
 
 from live_input_channels import (adapter_channel_quality, valid_bool_flag, valid_clutch,
                                  valid_individual_phase, valid_rpm, valid_wheel_rotation_radps)
-from lmu_frame import GEOMETRY, normalise as normalise_frame, normalise_traffic
+from lmu_frame import GEOMETRY, shared_session_key, normalise as normalise_frame, normalise_traffic
 from lmu_journal import FrameJournal
 from lmu_race_signals import last_lap_signal, yellow_signal
 
@@ -249,6 +249,7 @@ class LmuIrsdk:
         self.left_right = LeftRight()
         self.position_et = None
         self.projected = {}
+        self.crossings = {}
 
     # --- connection -----------------------------------------------------
     def startup(self, *_args, **_kwargs):
@@ -288,6 +289,7 @@ class LmuIrsdk:
         self.vars, self.info = {}, {}
         self.left_right.reset()
         self.projected.clear()
+        self.crossings.clear()
 
     def _slip_observation(self, raw, *, live):
         from slip_lmu_inputs import normalise_lmu_slip
@@ -368,6 +370,9 @@ class LmuIrsdk:
             snapshot = dict(snapshot, slip_observation=self._slip_observation(raw, live=not self.normalised))
         self.snapshot = snapshot
         self._translate(snapshot, traffic, raw_inputs=raw_inputs)
+        shared = shared_session_key(raw) if not self.normalised else None
+        if shared:
+            self.info['WeekendInfo']['LmuSharedSession'] = shared
 
     def _hold_scoring(self, s):
         """Bridge frames without aligned scoring (and so without the session's
@@ -383,6 +388,20 @@ class LmuIrsdk:
                 and 0 <= s['telemetry_et'] - held['scoring_et'] <= SCORING_HOLD_SECONDS):
             return {**s, **held, 'scoring_held': True}
         return s
+
+    def _line_distance(self, idx, distance, key, completed, start, at):
+        # A newly counted lap may still have a slightly negative scoring anchor.
+        old = self.crossings.get(idx)
+        if key and completed is not None and at is not None:
+            crossed = bool(old and old[0]==key and 0<=at-old[2]<=.5 and
+                           (completed==old[1]+1 or completed==old[1] and old[3]))
+            self.crossings[idx] = key,completed,at,crossed
+            if (crossed and start is not None and 0<=at-start<=.3
+                    and distance is not None and -5<=distance<0):
+                return 0.
+        else:
+            self.crossings.pop(idx,None)
+        return distance
 
     def _project(self, idx, distance, speed, scoring_at, at, length, key):
         """Integrate successive speeds, rather than current speed times all elapsed time.
@@ -489,6 +508,7 @@ class LmuIrsdk:
         # before scoring confirms the new lap.
         distance = self._project(player_id, s.get('lap_distance_m'), s.get('speed_mps'),
                                  scoring_et, telemetry_et, length, key)
+        distance = self._line_distance(player_id, distance, key, s.get('total_laps'), s.get('lap_start_et'), telemetry_et)
         on_track = (s.get('realtime') is True and s.get('paused') is not True
                     and s.get('control_code') == 0 and s.get('in_garage_stall') is not True
                     and s.get('finish_status') in (0, 1, None))
@@ -591,6 +611,8 @@ class LmuIrsdk:
             i = c['vehicle_id']
             dist = distance if i == player_id else self._project(
                 i, c.get('lap_distance_m'), c.get('speed_mps'), scoring_et, telemetry_et, length, key)
+            if i != player_id:
+                dist = self._line_distance(i, dist, key, c.get('total_laps'), c.get('lap_start_et'), telemetry_et)
             arrays['CarIdxLapCompleted'][i] = c.get('total_laps')
             arrays['CarIdxLapDistPct'][i] = _fraction(dist, length)
             arrays['CarIdxPosition'][i] = c.get('overall_position') or 0

@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -144,6 +145,20 @@ class AnalysisCacheTests(unittest.TestCase):
         self.assertLess(corners[0]['exit'], len(grid['distance_pct']) - 1)
         self.assertGreater(corners[0]['exit_pct'], .99)
         self.assertTrue(grid['_coverage'][corners[0]['entry']:corners[0]['exit'] + 1].all())
+
+    def test_a_damaged_corner_file_does_not_stop_the_analysis(self):
+        from analysis_support import CornerDefinitionStore
+        for damage in (b'{"version": 1, "items": {', bytes(50), b'[]'):
+            with self.subTest(damage=damage[:9]), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'corners.json'
+                path.write_bytes(damage)
+                api._CORNER_DEFINITIONS.clear()
+                with patch.object(api, '_CORNER_DEFINITION_STORE', CornerDefinitionStore(path)), \
+                     patch.object(api, '_corner_identity_persistent', return_value=True):
+                    analyzer = api.TelemetryAnalyzer(self.late_corner())
+                    self.assertEqual(len(analyzer._detect_corners(analyzer._lap_grid(analyzer.valid_laps[0]))), 1)
+                self.assertEqual(path.read_bytes(), damage)
+        api._CORNER_DEFINITIONS.clear()
 
     def test_second_analyzer_reuses_grids_and_metrics_with_equal_results(self):
         data = self.late_corner()

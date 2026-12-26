@@ -292,12 +292,11 @@ class IBTReader:
         track_length_km = parse_number(weekend.get("TrackLength"))
         track_length_m = track_length_km * 1000.0 if track_length_km else None
 
-        fixed_setup_raw = weekend_options.get("IsFixedSetup") if isinstance(weekend_options, dict) else None
-        fixed_setup_value: Optional[bool]
-        if fixed_setup_raw is None or str(fixed_setup_raw).strip() == "":
-            fixed_setup_value = None
-        else:
-            fixed_setup_value = bool(safe_int(fixed_setup_raw) or 0)
+        from setup_capabilities import fixed_setup
+        nested = weekend.get("WeekendOptions")
+        fixed_setup_value = fixed_setup(weekend) if isinstance(nested, dict) else None
+        if fixed_setup_value is None and isinstance(weekend_options, dict):
+            fixed_setup_value = fixed_setup({"WeekendOptions": weekend_options})
 
         metadata = {
             "track_name": weekend.get("TrackDisplayName") or regex_value(session_text, r"TrackDisplayName:\s*([^\n]+)") or "Unknown Track",

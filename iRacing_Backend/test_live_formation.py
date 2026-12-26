@@ -5,6 +5,8 @@ import radio_phrases
 import tempfile
 from pathlib import Path
 
+from formation_text import FormationLapRecords
+
 from live_formation import FormationBrief, RaceHistory, TOPICS, CLOSING, history_facts, strength_of_field
 from live_telemetry import LiveTelemetry
 from radio_audio import shown_text
@@ -15,6 +17,112 @@ FACTS = {'race_min': 45, 'race_laps': None, 'class_position': 7, 'class_cars': 2
 
 def sample(pct, state=3, speed=30., **more):
     return {'session_state': state, 'speed_mps': speed, 'distance_pct': pct % 1, 'on_pit_road': False, 'on_track': True, 'is_replay': False, **more}
+
+
+class ConfirmedLapTests(unittest.TestCase):
+    def test_only_already_finished_clean_laps_survive_a_missing_lap_number(self):
+        for accepted_at in (200, 201, 202):
+            for problem in ('none', 'dirty', 'different_run', 'no_acceptance'):
+                with self.subTest(accepted_at=accepted_at, problem=problem):
+                    records = FormationLapRecords()
+                    for i in range(-1, 204):
+                        lap = 1 if i < 0 else 2 if i < 200 else 3
+                        s = sample(i/200, 4, session_time=100.+i/2, lap_number=None if i == 201 else lap,
+                                   incidents=0, fuel_l=40.-i/100, track_temp_c=25., track_wetness=1,
+                                   tire_compound=0, lmu_count_lap_flag=2, lmu_lap_invalidated=False)
+                        if problem == 'dirty' and i == 100:
+                            s['on_track'] = False
+                        run = 'new' if problem == 'different_run' and i >= 201 else 'old'
+                        accepted = [{'lap': 2, 'time': 100.}] if i >= accepted_at and problem != 'no_acceptance' else []
+                        records.ingest(s, run, 'lmu', accepted)
+                        if i >= 200 and problem == 'none':
+                            self.assertEqual(len(records.records), int(i >= accepted_at))
+                    self.assertEqual([r['lap'] for r in records.records], [2] if problem == 'none' else [])
+                    self.assertFalse(records.current['clean'])
+                    self.assertNotIn(None, records.completed)
+
+    @staticmethod
+    def _pass(records, lap, at, fuel, accepted, *, run='run', dirty=False):
+        for i in range(5):
+            row = sample(i * .24, 4, session_time=at + i * .25, lap_number=lap,
+                         incidents=0, fuel_l=fuel, track_temp_c=25., track_wetness=1,
+                         tire_compound=0, lmu_count_lap_flag=2, lmu_lap_invalidated=False)
+            if dirty and i == 2:
+                row['on_track'] = False
+            records.ingest(row, run, 'lmu', list(accepted))
+
+    def test_lap_number_rollback_does_not_reuse_a_confirmation(self):
+        for missing in (False, True):
+            for retained, dirty in ((True, False), (False, False), (True, True)):
+                with self.subTest(missing=missing, retained=retained, dirty=dirty):
+                    records = FormationLapRecords()
+                    old = {'lap': 2, 'time': 101.1}
+                    fresh = {'lap': 2, 'time': 95.5}
+                    self._pass(records, 1, 0., 42., [])
+                    self._pass(records, 2, 1.25, 40., [], dirty=dirty)
+                    self._pass(records, 3, 2.5, 39., [old])
+                    history = [old] if retained else []
+                    if missing:
+                        self._pass(records, None, 3.75, 25., history)
+                    t = 5. if missing else 3.75
+                    self._pass(records, 1, t, 20., history)
+                    self.assertFalse(records.completed)
+                    self._pass(records, 2, t + 1.25, 10., history)
+                    self._pass(records, 3, t + 2.5, 9., history + [fresh])
+                    self._pass(records, 4, t + 3.75, 8., history + [fresh, {'lap': 3, 'time': 99.}])
+                    result = [(v['lap'], v['time'], v['fuel_range']) for v in records.records]
+                    first = [] if dirty else [(2, 101.1, [40., 40.])]
+                    self.assertEqual(result, first + [(3, 99., [9., 9.])])
+
+    def test_old_unconfirmed_lap_cannot_be_consumed_at_or_after_rollback(self):
+        records = FormationLapRecords()
+        self._pass(records, 1, 0., 42., [])
+        self._pass(records, 2, 1.25, 40., [])
+        self._pass(records, 3, 2.5, 39., [])
+        self.assertIn(2, records.completed)
+        self._pass(records, 1, 3.75, 20., [{'lap': 2, 'time': 101.1}])
+        self.assertFalse(records.completed)
+        self.assertFalse(records.records)
+        self._pass(records, 2, 5., 10., [], run='new')
+        self._pass(records, 3, 6.25, 9., [{'lap': 2, 'time': 95.5}], run='new')
+        self.assertFalse(records.records)
+
+    def test_new_run_can_confirm_the_same_lap_number_and_time(self):
+        records = FormationLapRecords()
+        for run, fuel in [('first', 40.), ('second', 10.)]:
+            self._pass(records, 1, 0., fuel + 2, [], run=run)
+            self._pass(records, 2, 1.25, fuel, [], run=run)
+            self._pass(records, 3, 2.5, fuel - 1, [{'lap': 2, 'time': 101.1}], run=run)
+            self.assertEqual([(r['lap'], r['fuel_range']) for r in records.records], [(2, [fuel, fuel])])
+
+    def test_live_scoring_history_cannot_relabel_a_second_pass_through_lap_two(self):
+        # The iRacing radio keeps the previous times. LMU can revoke the
+        # latest one but still keep an older entry in the scoring history.
+        for game, top in (('iracing', 3), ('lmu', 4)):
+            with self.subTest(game=game):
+                now = [0.]
+                live = LiveTelemetry(clock=lambda: now[0])
+                identity = {'game': game, 'car_id': '7', 'track_id': '9'}
+                laps = [(1, None, 42., 50), (2, 25., 40., 52), (3, 26., 39., 53)]
+                if top == 4:
+                    laps.append((4, 26.5, 38., 4))
+                laps += [(1, None, 20., 49), (2, 24.5, 10., 48), (3, 24., 8., 4)]
+                runs = set()
+                for number, last, fuel, ticks in laps:
+                    for i in range(ticks):
+                        now[0] += .5
+                        row = sample(i/50 if ticks < 5 else i/ticks, 4, session_num=0, session_time=now[0],
+                                     lap_number=number, lap_completed=number-1, lap_last_s=last,
+                                     lap_current_s=i*.5, incidents=0, session_flags=0,
+                                     brake=0., throttle=.4, steering_rad=0., fuel_l=fuel,
+                                     track_temp_c=25., track_wetness=1, tire_compound=0,
+                                     lmu_count_lap_flag=2, lmu_lap_invalidated=False)
+                        live.ingest(identity, row)
+                        runs.add(live.run_id)
+                self.assertEqual(len(runs), 1)
+                self.assertEqual([r['time'] for r in live.radio.laps if r['lap'] == 2], [26., 24.])
+                self.assertEqual([(r['time'], r['fuel_range']) for r in live.formation_records.records
+                                  if r['lap'] == 2], [(26., [40., 40.])])
 
 
 class FormationBriefTests(unittest.TestCase):
@@ -91,6 +199,26 @@ class FormationBriefTests(unittest.TestCase):
                     self.assertIn(text, prepared, key)
                     self.assertNotIn('[', shown_text(text))
                     self.assertNotIn('  ', shown_text(text))
+
+
+class IncidentRuleTests(unittest.TestCase):
+    def said(self, **metadata):
+        from live_formation import usable
+        from race_result import incident_rules
+        known = {key: value for key, value in incident_rules(metadata).items() if value is not None}
+        rules = next(topic for topic in TOPICS if topic[0] == 'rules')
+        return [radio_phrases.build(key, 0, **values)['text'] for key, values in usable(rules, known)]
+
+    def test_the_first_penalty_is_never_called_a_disqualification(self):
+        both = ['인시던트 한도는 17점입니다.', '인시던트 25점이면 실격입니다.']
+        self.assertEqual(self.said(incident_penalty=17, incident_limit=25), both)
+        self.assertEqual(self.said(incident_penalty=20, incident_limit=None), ['인시던트 한도는 20점입니다.'])
+        for penalty in (None, 25, 30):
+            self.assertEqual(self.said(incident_penalty=penalty, incident_limit=25), ['인시던트 한도는 25점입니다.'])
+        self.assertEqual(self.said(), [])
+        self.assertEqual(self.said(incident_penalty=17.5, incident_limit=25), ['인시던트 한도는 25점입니다.'])
+        self.assertEqual(self.said(incident_penalty=17, incident_limit=25.5), ['인시던트 한도는 17점입니다.'])
+        self.assertEqual({radio_phrases.build('form_incident_penalty', seed, points=17)['text'] for seed in range(9)}, {both[0]})
 
 
 class StrengthOfFieldTests(unittest.TestCase):

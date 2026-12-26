@@ -13,7 +13,7 @@ from driver_style import CALCULATION_VERSION as INPUT_VERSION
 from analysis_support import OBSERVATION_CONTRACT_VERSION
 
 
-CALCULATION_VERSION = 'observed-metrics-v5'
+CALCULATION_VERSION = 'observed-metrics-v6'
 
 
 def _mapping(value):
@@ -234,6 +234,11 @@ def build_observation_metrics(telemetry, observation, *, start_idx=0, end_idx=No
         return unavailable_metrics('SOURCE_SEGMENT_UNAVAILABLE')
     game = observation.get('game')
     replay_evidence = _replay_evidence(channels, count)
+    if game == 'iracing' and 'IsReplayPlaying' not in channels:
+        from driver_history_summary import occupied_ibt
+        occupied = occupied_ibt(telemetry, count)
+        if occupied is not None:
+            replay_evidence = np.where(occupied, 0., np.nan), None
     result = dict(schema_version=1, calculation_version=CALCULATION_VERSION, input_version=INPUT_VERSION,
                   observation_contract_version=OBSERVATION_CONTRACT_VERSION,
                   driving=_driving(telemetry, times, left, right, offset, game, replay_evidence), laps=[],

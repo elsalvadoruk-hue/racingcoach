@@ -132,20 +132,29 @@ class TelemetryRepository(_SemanticRepository):
     def _array_bytes(parsed):
         """Count shared NumPy backing arrays once, including derived lap grids."""
         seen = set()
-
-        def size(value):
+        pending = [getattr(parsed, 'channels', {}), vars(parsed).get('_analysis_cache', {})]
+        total = 0
+        array = np.ndarray
+        while pending:
+            value = pending.pop()
             if id(value) in seen:
-                return 0
-            if isinstance(value, np.ndarray):
+                continue
+            if isinstance(value, array):
                 seen.add(id(value))
-                return size(value.base) if isinstance(value.base, np.ndarray) else value.nbytes
-            if isinstance(value, (dict, tuple, list)):
+                if isinstance(value.base, array):
+                    pending.append(value.base)
+                else:
+                    total += value.nbytes
+            elif isinstance(value, (dict, tuple, list)):
                 seen.add(id(value))
+                # A different request may be adding computed lap grids. Take
+                # a snapshot and skip plain scalars in the large metric maps.
                 items = tuple(value.values()) if isinstance(value, dict) else value
-                return sum(map(size, items))
-            return 0
-
-        return size((getattr(parsed, 'channels', {}), vars(parsed).get('_analysis_cache', {})))
+                for item in items:
+                    kind = type(item)
+                    if kind is not float and kind is not int and kind is not str and item is not None and kind is not bool:
+                        pending.append(item)
+        return total
 
     def _trim(self, keep=()):
         if self.max_bytes is None:
@@ -153,7 +162,7 @@ class TelemetryRepository(_SemanticRepository):
                 self._cache.popitem(last=False)
             return
         protected = {*self._selected, *((self.namespace,key) for key in keep)}
-        if len(self._cache) <= 1:
+        if len(self._cache) <= 1 or all((self.namespace, key) in protected for key in self._cache):
             return
         sizes = {key: self._array_bytes(parsed) for key, parsed in self._cache.items()}
         total = sum(sizes.values())
@@ -170,16 +179,29 @@ class TelemetryRepository(_SemanticRepository):
                 self.max_bytes = max_bytes
                 self._trim()
 
-    def select(self, *recordings):
-        """Keep the last displayed target and local reference, even if they exceed the budget."""
+    def select(self, *recordings, accept=None):
+        """Pin the displayed recordings. A cancelled view can decline the selection after trimming."""
         with self._lock:
             recordings = tuple(parsed for parsed in recordings if self.current(parsed))
-            self._selected = tuple((self.namespace,parsed.signature) for parsed in recordings)
-            if self.max_bytes is not None:
-                for parsed in recordings:
-                    self._cache[parsed.signature] = parsed
-                    self._cache.move_to_end(parsed.signature)
-                self._trim()
+            previous = self._selected
+            cache = self._cache
+            # Only copy references. The recordings and their arrays are immutable here.
+            before = cache.copy() if self.max_bytes is not None else None
+            accepted = False
+            try:
+                self._selected = tuple((self.namespace, parsed.signature) for parsed in recordings)
+                if self.max_bytes is not None:
+                    for parsed in recordings:
+                        cache[parsed.signature] = parsed
+                        cache.move_to_end(parsed.signature)
+                    self._trim()
+                accepted = accept is None or accept()
+            finally:
+                if not accepted:
+                    self._selected = previous
+                    if before is not None:
+                        cache.clear()
+                        cache.update(before)
 
     def retain(self, parsed: ParsedTelemetry) -> bool:
         """Reinsert an active request's parsed file when the cache has room."""

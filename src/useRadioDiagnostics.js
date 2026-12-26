@@ -14,7 +14,8 @@ function countForRun(counts, event, field) {
 
 const needsImmediateReceipt = ({ key, status, dropped_parts: dropped }) =>
   (key === 'reentry_approach' && !dropped && (status === 'started' || status === 'completed'))
-  || (status === 'started' && (key?.startsWith('control_') || key?.startsWith('setup_')))
+  // A countdown is worded again unless the server knows that it is already being heard.
+  || (status === 'started' && /^(control_|setup_|(time|laps)_\d)/.test(key || ''))
   || (status === 'completed' && !dropped && (key === 'traffic_faster_behind' || key === 'traffic_slower_ahead' || key?.startsWith('catch_')));
 
 // Batched independently from the audio path; no recordings or credentials.
@@ -88,6 +89,20 @@ export default function useRadioDiagnostics(apiBase) {
         if (controller.signal.aborted) {
           events.forEach(event => countForRun(totals.current, event, 'diagnostics_unconfirmed'));
           return;
+        }
+        if (response.status === 422) {
+          // FastAPI rejects the entire request before storage. Keep all rows except the named invalid ones.
+          const { detail } = await Promise.race([response.json(), timeout]) || {};
+          if (Array.isArray(detail)) {
+            for (const [name, rows] of [['events', events], ['banter', banter], ['oval', oval]]) {
+              const invalid = new Set(detail.filter(({ loc }) => loc?.[0] === 'body' && loc[1] === name).map(({ loc }) => loc[2]));
+              for (let i = rows.length - 1; i >= 0; i--) {
+                if (!invalid.has(i)) continue;
+                if (name === 'events') countForRun(totals.current, rows[i], 'diagnostics_dropped');
+                rows.splice(i, 1);
+              }
+            }
+          }
         }
         if (!response.ok) throw new Error('log unavailable');
         succeeded = true;

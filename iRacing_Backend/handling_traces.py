@@ -1,6 +1,7 @@
 """Small, replayable corner bundles for session-log spare space; no stores or SDK."""
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import lzma
@@ -45,8 +46,11 @@ def groups(analyzer, summary, seed):
                and 0 <= c['entry_pct'] < c['exit_pct'] <= 1]
     rng = random.Random(int.from_bytes(hashlib.sha256(str(seed).encode()).digest()[:8], 'big'))
     rng.shuffle(corners)
-    metrics = {(p['corner_id'], p['lap']): p for p in summary.get('corner_passes', [])}
-    conditions = {p['lap']: p for p in summary.get('lap_conditions', [])}
+    counts = Counter(lap.lap_number for lap in laps)
+    def key(row):
+        return row['lap'], tuple(row.get('sample_range') or ())
+    metrics = {(p['corner_id'], key(p)): p for p in summary.get('corner_passes', [])}
+    conditions = {key(p): p for p in summary.get('lap_conditions', [])}
     for corner in corners[:MAX_CORNERS]:
         passes = []
         for lap, raw in raws:
@@ -67,7 +71,10 @@ def groups(analyzer, summary, seed):
                              'DERIVED_FROM_GPS_SPEED_RESAMPLED' if lmu and k in ('YawRate', 'LatAccel', 'LongAccel') else
                              'SCALED_STEERING_RESAMPLED' if lmu and k == 'SteeringWheelAngle' else
                              'RESAMPLED' if lmu else 'RECORDED') for k in UNITS}
+            identity = lap.lap_number, (lap.start_idx, lap.end_idx)
+            legacy = (lap.lap_number, ()) if counts[lap.lap_number] == 1 else None
             passes.append({
+                'sample_range': list(identity[1]),
                 'lap': lap.lap_number, 'lap_time_s': lap.lap_time_s, 'source': raw.source,
                 'tick_s': raw.tick_s, 'sample_start': int(start), 'samples': int(end - start),
                 'time_s': _values(raw.time_s[span] - raw.time_s[0]),
@@ -75,10 +82,10 @@ def groups(analyzer, summary, seed):
                 'connected': _edges(raw)[start:end - 1].tolist(),
                 'channels': columns,
                 'channel_provenance': provenance,
-                'conditions': conditions.get(lap.lap_number),
-                'measurement': metrics.get((corner['id'], lap.lap_number)),
+                'conditions': conditions.get(identity, conditions.get(legacy)),
+                'measurement': metrics.get((corner['id'], identity), metrics.get((corner['id'], legacy))),
                 'observations': [r for r in summary.get('handling_observations', [])
-                                 if r.get('corner_id') == corner['id'] and r.get('lap') == lap.lap_number],
+                                 if r.get('corner_id') == corner['id'] and key(r) in (identity, legacy)],
             })
         if len(passes) >= MIN_LAPS:
             yield {

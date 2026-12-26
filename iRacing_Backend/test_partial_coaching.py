@@ -133,6 +133,24 @@ class PartialCoachingTests(unittest.TestCase):
         self.assertIsNone(result['analyzable'])
         self.assertEqual(result['track_name'],'Test Track')
 
+    def test_changed_file_does_not_take_metadata_or_error_from_an_earlier_revision(self):
+        path = self.root / 'replaced.ibt'
+        path.write_bytes(b'partial')
+        index = FileMetadataIndex(self.root / 'changed.sqlite3')
+        open_original = Path.open
+
+        def replace_during_open(target, *args, **kwargs):
+            handle = open_original(target, *args, **kwargs)
+            if target == path and args == ('rb',):
+                with open_original(path, 'ab') as writer:
+                    writer.write(b'newer')
+            return handle
+
+        with patch.object(api, '_FILE_METADATA_INDEX', index), patch.object(Path, 'open', replace_during_open):
+            row = api.quick_file_visibility(path)
+        self.assertIsNone(index.get(api.file_signature(path)))
+        self.assertTrue(row['retryable'])
+
     def test_locked_file_is_pending_and_recovers_without_a_signature_change(self):
         path = self.root/'locked.ibt'
         session = b'WeekendInfo:\n TrackDisplayName: Test Track\n TrackLength: 4 km\n'
@@ -176,10 +194,59 @@ class PartialCoachingTests(unittest.TestCase):
         self.assertEqual(response.headers['Retry-After'], '2')
         self.assertNotIn('Errno', response.json()['detail'])
 
+    def test_event_keepalives_skip_database_work_but_refresh_a_changed_recording(self):
+        from unittest.mock import AsyncMock
+        signature = [('same.ibt', 100, 11)]
+        path = self.root / 'same.ibt'
+
+        async def scenario():
+            stream = (await api.telemetry_events()).body_iterator
+            try:
+                first = await anext(stream)
+                self.assertIn('same.ibt', first)
+                self.assertIn('"sessions": 1', first)
+                self.assertEqual(await anext(stream), ': keepalive\n\n')
+                signature[0] = ('same.ibt', 200, 13)
+                self.assertEqual(await anext(stream), ': keepalive\n\n')
+                signature[0] = ('same.ibt', 230, 14)
+                self.assertEqual(await anext(stream), ': keepalive\n\n')
+                latest = await anext(stream)
+                self.assertIn('"sessions": 2', latest)
+                self.assertIn('230', latest)
+            finally:
+                await stream.aclose()
+
+        with patch.object(api, 'list_ibt_files', return_value=[path]), \
+                patch.object(api, 'file_signature', side_effect=lambda _: signature[0]), \
+                patch.object(api, 'quick_file_visibility', return_value={'status': 'PENDING'}), \
+                patch.object(api, 'memory_runtime_info', side_effect=[{'sessions': i} for i in range(1, 6)]) as info, \
+                patch.object(api.asyncio, 'sleep', new_callable=AsyncMock):
+            asyncio.run(scenario())
+        self.assertEqual(info.call_count, 2)
+
+    def test_event_retries_same_header_after_transient_metadata_failure(self):
+        from unittest.mock import AsyncMock
+
+        async def scenario():
+            stream = (await api.telemetry_events()).body_iterator
+            try:
+                failure = await anext(stream)
+                self.assertIn('"error"', failure)
+                self.assertNotIn('private path', failure)
+                self.assertIn('"sessions": 8', await anext(stream))
+                self.assertEqual(await anext(stream), ': keepalive\n\n')
+            finally:
+                await stream.aclose()
+
+        with patch.object(api, 'list_ibt_files', return_value=[]), \
+                patch.object(api, 'memory_runtime_info', side_effect=[OSError('private path'), {'sessions': 8}]), \
+                patch.object(api.asyncio, 'sleep', new_callable=AsyncMock):
+            asyncio.run(scenario())
+
     def test_unlock_event_is_emitted_even_when_file_signature_is_unchanged(self):
         signature = ['same.ibt',100,123]
-        busy = {'telemetry': {'file_name': 'same.ibt', 'file_signature': signature, **api.waiting_file_visibility()}}
-        ready = {'telemetry': {'file_name': 'same.ibt', 'file_signature': signature, 'status': 'PENDING'}}
+        busy = api.waiting_file_visibility()
+        ready = {'status': 'PENDING'}
         async def scenario():
             response = await api.telemetry_events()
             stream = response.body_iterator
@@ -188,7 +255,10 @@ class PartialCoachingTests(unittest.TestCase):
             await stream.aclose()
             return first, second
         from unittest.mock import AsyncMock
-        with patch.object(api, 'get_status', side_effect=[busy,ready]), patch.object(api.asyncio, 'sleep', new_callable=AsyncMock):
+        with patch.object(api, 'list_ibt_files', return_value=[self.root / 'same.ibt']), \
+                patch.object(api, 'file_signature', return_value=signature), \
+                patch.object(api, 'quick_file_visibility', side_effect=[busy, ready]), \
+                patch.object(api.asyncio, 'sleep', new_callable=AsyncMock):
             first, second = asyncio.run(scenario())
         self.assertIn('WAITING_FILE', first)
         self.assertIn('PENDING', second)

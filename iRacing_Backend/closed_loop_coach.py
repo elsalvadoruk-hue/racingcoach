@@ -222,7 +222,8 @@ def session_objective_items(request: AnalyzeRequest, vehicle: dict[str, Any]) ->
         if tires.get("surface_temp_slope_c_per_lap") is not None:
             items.append(
                 f"표면 온도 추세: {tires['surface_temp_slope_c_per_lap']:+.2f} °C/lap, "
-                f"열간압력 추세: {(tires.get('hot_pressure_slope_kpa_per_lap') or 0):+.2f} kPa/lap."
+                + (f"열간압력 추세: {tires['hot_pressure_slope_kpa_per_lap']:+.2f} kPa/lap."
+                   if tires.get('hot_pressure_slope_kpa_per_lap') is not None else "열간압력 추세 미측정")
             )
         return items
     return [
@@ -446,9 +447,9 @@ def current_session_variability(result: dict[str, Any]) -> dict[str, Any]:
         for lap in (result.get("laps") or [])
         if str(lap.get("status") or "") == "VALID" and lap.get("lap_time_s") is not None
     ]
-    if not times:
+    if len(times) < 2:
         return {
-            "valid_laps": 0, "median_s": None, "stdev_s": None, "mad_s": None,
+            "valid_laps": len(times), "median_s": times[0] if times else None, "stdev_s": None, "mad_s": None,
             "robust_sigma_s": None, "natural_variability_s": None,
             "confidence": 0.0, "confidence_label": "NO_DATA", "consistency_score": None,
         }
@@ -561,7 +562,10 @@ def build_closed_loop_coach(
     )
 
     if setup_focus and setup_focus.get("tier") == "EXPLORATORY":
-        change_text = f"{setup_focus.get('label')}: {setup_focus.get('original_value')} → {setup_focus.get('value')} {setup_focus.get('unit') or ''}"
+        target = setup_focus.get("value")
+        display = (f"{target} {setup_focus.get('unit') or ''}".strip() if target not in (None, "")
+                   else setup_focus.get("step_text") or "Garage 1 click")
+        change_text = f"{setup_focus.get('label')}: {setup_focus.get('original_value')} → {display}"
         next_run = {
             "mode": "SETUP_EXPLORATION", "mode_label": "셋업 탐색 런", "title": change_text,
             "primary_instruction": "한 항목만 바꾸고 평소 페이스로 1~2랩 달리며 운전하기 편해지는지 확인하세요. 일정한 랩타임은 요구하지 않습니다. 속도 개선은 아직 미확정입니다.",

@@ -9,10 +9,10 @@ def num(x):
     return x if type(x) in (int, float) and isfinite(x) else None
 
 
-def comparable(a, b):
+def comparable(a, b, *, fuel_limit=6):
     return (a['wet'] is not None and a['compound'] is not None and a['wet'] == b['wet']
             and a['compound'] == b['compound'] and None not in (a['temp'], b['temp'])
-            and abs(a['temp'] - b['temp']) <= 3 and abs(a['fuel'] - b['fuel']) <= 6)
+            and abs(a['temp'] - b['temp']) <= 3 and abs(a['fuel'] - b['fuel']) <= fuel_limit)
 
 
 class CornerCosts:
@@ -89,15 +89,25 @@ class CornerCosts:
         def crossing(bound, idx):
             share = min(1., max(0., (bound-prev[1]) / max(1e-9, p-prev[1])))
             return prev[idx] + (curr[idx]-prev[idx])*share
-        if self.active is None:
-            z = next((z for z in self.zones if prev[1] <= z['start'] < p), None)
-            if z is None:
+        # The same two samples can bracket the end of one zone and the start of the next.
+        if self.active is not None:
+            self._advance(s,traffic_clear,prev,curr,new_penalty,crossing)
+            if self.active is not None:
                 return
+        for z in self.zones:
+            if not prev[1] <= z['start'] < p:
+                continue
             self.active = dict(zone=z, key=z['key'], begin=crossing(z['start'],0), fuel=crossing(z['start'],2),
                                entry_speed=crossing(z['start'],3),
                                wet=s.get('track_wetness'), compound=s.get('tire_compound'), temp=num(s.get('track_temp_c')),
                                lap=lap, distance=0., off=False, apex_off=False, penalty=False, clear=True, ambiguous=False,
                                inc=prev[6], steps=prev[7], coast=0., coasting=0., braking=False, throttle_seen=False)
+            self._advance(s,traffic_clear,prev,curr,new_penalty,crossing)
+            if self.active is not None:
+                break
+
+    def _advance(self,s,traffic_clear,prev,curr,new_penalty,crossing):
+        t,p,_,v,_,_,_,steps = curr
         a = self.active
         z = a['zone']
         end_t = crossing(z['finish'],0) if p >= z['finish'] else t
@@ -142,9 +152,11 @@ class CornerCosts:
             return
         for z in self.zones:
             rows = list(self.records.get(z['key'], ()))
-            relevant = [r for r in rows if comparable(r,current)]
-            clean = [r for r in relevant if r['clear'] and not r['off'] and not r['penalty'] and not r.get('ambiguous')
+            # Check fuel locally against both adjacent laps when current-load references are sparse.
+            relevant = [r for r in rows if comparable(r,current,fuel_limit=float('inf'))]
+            history = [r for r in relevant if r['clear'] and not r['off'] and not r['penalty'] and not r.get('ambiguous')
                      and (r.get('step_delta') == 0 if r.get('step_delta') is not None else r['points'] == 0)]
+            clean = [r for r in history if comparable(r,current)]
             normal = [r for r in clean if r['braking'] and r['coast'] < .18]
             options = []
             for low, high, cue in ((.35,.82,'coast_half'),(.82,1.55,'coast_second'),(1.55,2.5,'coast_here')):
@@ -157,6 +169,27 @@ class CornerCosts:
                     if len({b['lap'] for b in refs}) >= 2:
                         paired.append((r['lap'], median(b['used'] for b in refs)-r['used'],
                                        r['time']-median(b['time'] for b in refs)))
+                if len(paired)<2 and history and history[-1] in clean and history[-1]['fuel']>=current['fuel']:
+                    by_lap={}
+                    for r in reversed(history[-12:]):
+                        # Archived IDs support the matched-load path, not adjacent live lap arithmetic.
+                        if num(r['lap']) is None or r['lap'] in by_lap:
+                            break
+                        if by_lap:
+                            following=by_lap.get(r['lap']+1)
+                            if not following or not 0 <= r['fuel']-following['fuel'] <= 6:
+                                break
+                        by_lap[r['lap']]=r
+                    paired=[]
+                    for lap,r in by_lap.items():
+                        if not r['braking'] or not low <= r['coast'] < high:
+                            continue
+                        refs=[by_lap.get(lap-1),by_lap.get(lap+1)]
+                        if (all(b and b['braking'] and b['coast'] < .18 and comparable(r,b)
+                                and abs(r['entry_speed']-b['entry_speed'])<=3 and r['exit_speed']>=b['exit_speed']-2
+                                for b in refs) and refs[0]['fuel'] >= r['fuel'] >= refs[1]['fuel']):
+                            paired.append((lap, min(b['used'] for b in refs)-r['used'],
+                                           r['time']-min(b['time'] for b in refs)))
                 if len({x[0] for x in paired}) >= 2 and min(x[1] for x in paired) > .008:
                     options.append(dict(zone=z['key'],label=z['label'],entry=z['entry'],cue=cue,
                                         start=z.get('start',z['entry']),finish=z.get('finish',z['entry']),

@@ -34,27 +34,36 @@ class FormationArchive:
         self.requested = {}
         self.thread = None
         self.closing = False
+        self.pending = set()
+        self.retry = None
 
-    def submit(self, identity, now, result=None):
+    def submit(self, identity, now, result=None, *, ticket=None):
         key = RaceHistory.key(identity)
         if not key or self.closing:
             return False
         if result is None and now - self.requested.get(key, -1e30) < 2:
             return False
-        job = (deepcopy(identity), deepcopy(result))
-        try:
-            self.jobs.put_nowait(job)
-        except queue.Full:
-            return False
+        with self.lock:
+            if ticket and (ticket in self.pending or ticket == self.owner._history_saved
+                           or self.retry and ticket == self.retry[0] and now < self.retry[1]):
+                return False
+            try:
+                self.jobs.put_nowait((deepcopy(identity), deepcopy(result), ticket, now))
+            except queue.Full:
+                return False
+            if ticket:
+                self.pending.add(ticket)
         self.requested[key] = now
         if not self.thread or not self.thread.is_alive():
             self.thread = threading.Thread(target=self._work, name='formation-history', daemon=True)
             self.thread.start()
         return True
 
-    def _load(self, identity, result):
-        if result is not None:
-            self.owner.race_history.add(identity, result)
+    def _load(self, identity, result, ticket=None):
+        if result is not None and not self.owner.race_history.add(identity, result):
+            raise OSError('Could not persist race history')
+        if ticket:
+            self.owner._history_saved = ticket
         last = self.owner.race_history.last(identity)
         if last:
             last['at_label'] = date_label(last.get('at'))
@@ -84,8 +93,8 @@ class FormationArchive:
                     return
                 continue
             try:
-                identity, result = job
-                value = self._load(identity, result)
+                identity, result, ticket, now = job
+                value = self._load(identity, result, ticket)
                 with self.lock:
                     self.cache[RaceHistory.key(identity)] = value
                     while len(self.cache) > 8:
@@ -93,6 +102,10 @@ class FormationArchive:
             except Exception:
                 logging.getLogger('iRacingLive').exception('Could not refresh formation history')
             finally:
+                if ticket:
+                    with self.lock:
+                        self.pending.discard(ticket)
+                        self.retry = None if self.owner._history_saved == ticket else (ticket, now + 2)
                 self.jobs.task_done()
 
     def view(self, identity):

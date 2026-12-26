@@ -36,6 +36,8 @@ def main():
     parser = argparse.ArgumentParser(description='실제 주행 ZIP 또는 로컬 data 폴더를 읽기 전용으로 검사합니다.')
     parser.add_argument('inputs',type=Path,nargs='*',help='ZIP 파일 또는 폴더')
     parser.add_argument('--local',type=Path,help='로컬 data 폴더')
+    parser.add_argument('--telemetry',type=Path,default=Path.home()/'Documents/iRacing/telemetry',
+                        help='iRacing 원본 텔레메트리(.ibt) 폴더. 연료 추천 재생에 사용')
     parser.add_argument('--out',type=Path,help='새 결과 폴더')
     parser.add_argument('--baseline',type=Path,help='같은 검사로 작성한 이전 result.json')
     parser.add_argument('--workers',default=3,type=int,choices=range(1,9))
@@ -56,6 +58,8 @@ def main():
     if not entries:
         parser.error('검사 가능한 주행 세션이 없습니다.')
     prior = json.loads(args.baseline.read_bytes()) if args.baseline else None
+    for entry in entries:
+        entry.update(learned=args.local,telemetry=args.telemetry)
     entries.sort(key=lambda e:(e['game'],e['run']))
     print(f'검사 대상 {len(entries)}개',flush=True)
     results = []

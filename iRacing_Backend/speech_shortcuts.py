@@ -57,8 +57,9 @@ class SpeechShortcuts:
 
     def check_radio(self, rows, bindings=None):
         values = self.settings()['bindings'] if bindings is None else bindings
-        reserved = {b['code'] for b in values.values() if b}
-        if any(r['enabled'] and r['items'] and any(k['code'] in reserved for k in r['keys']) for r in rows):
+        reserved = {keyboard(b['code']) or b['code'] for b in values.values() if b}
+        if any(r['enabled'] and r['items'] and any((keyboard(k['code']) or k['code']) in reserved
+                                                  for k in r['keys']) for r in rows):
             raise ValueError('무전 버튼과 음성 질문에 같은 단축키를 사용할 수 없습니다.')
 
     def save(self, body):

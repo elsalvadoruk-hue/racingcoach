@@ -55,6 +55,33 @@ class ButtonSettingsTest(unittest.TestCase):
         self.assertEqual(loaded.maps['lmu']['key:120:1']['id'], 'mixed')
         self.assertEqual(loaded.save({'revision': 9, 'rows': old})['rows'], expected)
 
+    def test_old_mark_binding_is_ignored_without_losing_game_overrides(self):
+        old = dict(row('legacy'), items=['mark_corner'], keys=[dict(code='hid:'+'a'*24+':b7', label='Wheel')])
+        keep = [row('common'), dict(row('sim', 'lmu'), items=['best'])]
+        source = json.dumps({'revision': 9, 'rows': [keep[0], old, keep[1]]})
+        self.service.path.write_text(source, encoding='utf-8')
+        loaded = ButtonRadio(self.coach)
+        self.assertFalse(loaded.load_error)
+        self.assertEqual(loaded.rows, keep)
+        self.assertEqual(loaded.revision, 9)
+        self.assertEqual(self.service.path.read_text(encoding='utf-8'), source)
+        for game, expected in zip(('iracing', 'lmu'), keep):
+            self.assertEqual(loaded.maps[game], {'key:120:1': expected})
+        self.assertEqual(loaded.save({'revision': 9, 'rows': keep})['revision'], 10)
+        self.assertEqual(ButtonRadio(self.coach).rows, keep)
+        with self.assertRaises(ValueError):
+            loaded.save({'revision': 10, 'rows': [old]})
+
+    def test_old_mark_only_does_not_reserve_a_key(self):
+        self.service.path.write_text(json.dumps({'revision': 2, 'rows': [
+            dict(row('old'), items=['mark_corner'])]}), encoding='utf-8')
+        restored = ButtonRadio(self.coach)
+        self.assertEqual(restored.rows, [])
+        self.assertFalse(restored.load_error)
+        self.assertTrue(all(not mapping for mapping in restored.maps.values()))
+        restored.save({'revision': 2, 'rows': [row('new')]})
+        self.assertEqual(restored.maps['iracing']['key:120:1']['id'], 'new')
+
     def test_one_example_does_not_qualify_a_question(self):
         from radio_audio import RadioAudioCache
         self.coach.fixed_audio = RadioAudioCache(None, self.service.path.parent)

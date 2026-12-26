@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { initialModeForFile } from './analysisShared';
 import { API_BASE } from './analysisClient';
 import { isSelectableRecording } from '../lib/recordingFiles';
@@ -10,9 +10,11 @@ export function useTelemetryEvents({
   setReferenceLapManual, setSelectedFile, setSessionMode, setStatus, setTargetLap, setTargetLapManual,
   signatureRef, waitingFileRef, captureOwner
 }) {
+  const failedRef = useRef({ signature: '', count: 0, until: 0 });
   useEffect(() => {
     let eventSource = null, polling = null, cancelled = false, generation = 0, inFlight = false;
     const controllers = new Set();
+    let pendingEvent = null;
     const issue = () => {
       const ticket = ++generation, controller = new AbortController();
       let owner = captureOwner?.();
@@ -40,19 +42,21 @@ export function useTelemetryEvents({
         if (!signatureRef.current) signatureRef.current = signature;
         return;
       }
+      // The 10-second poll sees the same file again. One that cannot be analysed is retried ever more rarely.
+      const failed = failedRef.current;
+      if (!unlocked && failed.signature === signature && Date.now() < failed.until) return;
       const previousFile = selectedFileRef.current;
       const refreshedFiles = await loadFiles(operation);
       if (!operation.current()) return;
       const fileEntry = refreshedFiles.find(item => item.name === telemetry.file_name);
       if ((fileEntry && !isSelectableRecording(fileEntry)) || !isSelectableRecording(telemetry)) return;
-      signatureRef.current = signature;
-      if (activeTrialRef.current) { setNewFileNotice(telemetry.file_name); return; }
+      if (activeTrialRef.current) { signatureRef.current = signature; setNewFileNotice(telemetry.file_name); return; }
       analysisRequestRef.current.controller?.abort();
       setLoading(true); setSelectedFile(telemetry.file_name); selectedFileRef.current = telemetry.file_name;
       operation.adopt();
       restoreFileDraft(telemetry.file_name);
       const nextMode = initialModeForFile(fileEntry), nextPitRule = nextMode === 'ENDURANCE' ? 'CONCURRENT' : 'NOT_APPLICABLE';
-      const references = await loadExternalReferences(telemetry.file_name, true);
+      const references = await loadExternalReferences(telemetry.file_name, true, operation.current);
       if (!operation.current()) return;
       const runner = runAnalysisRef.current;
       if (runner) {
@@ -61,13 +65,22 @@ export function useTelemetryEvents({
           authorize: operation.current,
           externalReferencesOverride: (references.applied_selection || references.recommended_selection || []).slice(0, references.display_limit || references.max_selection || 9) });
         if (!operation.current()) return;
-        if (!result) { setSelectedFile(previousFile); selectedFileRef.current = previousFile; restoreFileDraft(previousFile); return; }
+        if (!result) {
+          const count = failed.signature === signature ? failed.count + 1 : 1;
+          failedRef.current = { signature, count, until: Date.now() + Math.min(600000, 60000 * 3 ** (count - 1)) };
+          setLoading(false); setSelectedFile(previousFile); selectedFileRef.current = previousFile; restoreFileDraft(previousFile);
+          operation.adopt();
+          if (previousFile) await loadExternalReferences(previousFile, true, operation.current);
+          return;
+        }
+        failedRef.current = { signature: '', count: 0, until: 0 };
+        signatureRef.current = signature;
         setSessionMode(nextMode); setPitRule(nextPitRule); setTargetLapManual(false); setReferenceLapManual(false);
       }
       if (operation.current()) void maybeStartGarage61Collection(telemetry.file_name, references);
     };
     const poll = async () => {
-      if (inFlight || cancelled) return;
+      if (inFlight || cancelled || pendingEvent?.current()) return;
       inFlight = true;
       const operation = issue();
       try {
@@ -82,8 +95,16 @@ export function useTelemetryEvents({
       eventSource.onmessage = event => {
         let payload;
         try { payload = JSON.parse(event.data); } catch { return; }
+        const telemetry = payload?.telemetry;
+        if (!telemetry?.file_name) return;
+        const key = JSON.stringify([telemetry.file_name, telemetry.file_signature, !!telemetry.retryable]);
+        if (pendingEvent?.key === key && pendingEvent.current()) return;
         const operation = issue();
-        void handleStatus(payload, operation).catch(() => {}).finally(operation.close);
+        pendingEvent = { key, current: operation.current };
+        void handleStatus(payload, operation).catch(() => {}).finally(() => {
+          if (pendingEvent?.current === operation.current) pendingEvent = null;
+          operation.close();
+        });
       };
       eventSource.onerror = () => { eventSource?.close(); startPolling(); };
     } catch { startPolling(); }

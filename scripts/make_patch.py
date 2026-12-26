@@ -26,10 +26,12 @@ import sys
 import tempfile
 import zipfile
 
+from audit_git import BUNDLED_RADIO, FALLBACK_FOLDER, private_asset
+
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = ROOT / "releases"
 # Compared with the old version file by file; everything else is small and always goes in.
-LARGE = ("data/radio_audio/", "data/spotter_audio/", "build/track-maps/", "public/track-maps/")
+LARGE = ("build/track-maps/", "public/track-maps/")
 # The receiver's own: shipped once with the first copy, changed by their use ever since.
 NEVER = ("data/",)
 STORED = {".mp3", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".woff", ".woff2"}
@@ -98,9 +100,8 @@ def archive_digest(archive: zipfile.ZipFile, name: str) -> str:
 
 def listing(folder: Path) -> dict[str, str]:
     """Every file of a shared copy with its hash, by its path with forward slashes."""
-    from make_share_copy import tree_files
-    return {path.relative_to(folder).as_posix(): digest(path)
-            for path in sorted(tree_files(folder))}
+    from make_share_copy import share_files
+    return {path.relative_to(folder).as_posix(): digest(path) for path in share_files(folder)}
 
 
 def identity(path: Path) -> tuple:
@@ -124,10 +125,10 @@ def publication_identity(value) -> tuple:
 
 def source_state(folder: Path) -> dict:
     """Bind path identity and content, including large files omitted from the ZIP."""
-    from make_share_copy import tree_files
+    from make_share_copy import share_files
     from app_update import canonical_path
     state, aliases = {}, set()
-    for path in sorted(tree_files(folder)):
+    for path in share_files(folder):
         canonical = canonical_path(path.relative_to(folder).as_posix())
         if canonical in aliases:
             raise ValueError('스냅샷에 중복 경로 별칭이 있습니다.')
@@ -343,14 +344,28 @@ def record(folder: Path, overwrite: bool = False) -> Path | None:
     return target
 
 
-def choose(old: dict[str, str], new: dict[str, str]) -> list[str]:
+def choose(old: dict[str, str], new: dict[str, str], published=None) -> list[str]:
     """Paths of the new copy that belong in the patch."""
     chosen = []
-    from app_update import canonical_path, _kept
+    from app_update import canonical_path, _kept, VOICE_PREFIXES, voice_lists, _read_list
+    from make_share_copy import exclude_program_file
+    if published is None:
+        lists = voice_lists(ROOT)
+        published = _read_list(lists[-1][1]) if lists else {}
     for path, value in new.items():
         canonical = canonical_path(path)
-        large = canonical.startswith(LARGE)
-        if _kept(path) and not canonical.startswith(LARGE[:2]):
+        if canonical.startswith(FALLBACK_FOLDER.casefold()) and BUNDLED_RADIO.get(path) != value:
+            raise ValueError(f'내장 안내 음원이 승인한 파일과 다릅니다: {path}')
+        voice = canonical.startswith(VOICE_PREFIXES)
+        if not voice and exclude_program_file(path):
+            continue
+        if voice:
+            if private_asset(path) or published.get(path) != value:
+                continue
+            if canonical == "data/reviewed_radio/manifest.json" and path in old:
+                continue  # The receiver may have replaced the first public selection.
+        large = voice or canonical.startswith(LARGE)
+        if _kept(path) and not voice:
             continue                                  # the receiver's own data: never replaced
         if large and old.get(path) == value:
             continue                                  # they have it already
@@ -390,8 +405,8 @@ def main() -> int:
         old = json.loads(baseline.read_text(encoding="utf-8"))["files"]
         # Reject linked inputs before creating even an empty output directory.
         if not out.parent.exists():
-            from make_share_copy import tree_files
-            tree_files(folder)
+            from make_share_copy import share_files
+            share_files(folder)
         out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='.patch-', dir=out.parent) as temporary:
             stage = Path(temporary)
@@ -401,9 +416,11 @@ def main() -> int:
             if version_of(snapshot) != new_version:
                 raise ValueError('캡처 중 버전이 변경되었습니다.')
             release = release_notes(snapshot, new_version)
-            chosen = choose(old, new)
-            from app_update import canonical_path
-            clips = sum(1 for path in chosen if canonical_path(path).startswith(LARGE[:2]))
+            from app_update import canonical_path, VOICE_PREFIXES, voice_lists, _read_list
+            lists = voice_lists(snapshot)
+            chosen = choose(old, new, _read_list(lists[-1][1]) if lists else {})
+            clips = sum(1 for path in chosen if canonical_path(path).startswith(VOICE_PREFIXES)
+                        and Path(path).suffix.lower() in {'.mp3', '.wav', '.ogg', '.opus', '.flac', '.m4a'})
             requirements = any(path.startswith("iRacing_Backend/requirements") and old.get(path) != new[path] for path in chosen)
             install = "\n   이번 업데이트는 필요한 패키지가 바뀌었습니다. 켜기 전에 설치.bat을 한 번 더 실행하세요.\n" if requirements else ""
             note = NOTE.format(old=args.old, new=new_version, clips=clips, install=install, notes=release)

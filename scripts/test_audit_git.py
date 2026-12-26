@@ -1,6 +1,8 @@
 """Security checks use synthetic data and temporary repositories only."""
 import json
 import base64
+import hashlib
+import io
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +14,7 @@ import audit_git
 
 class BundledRadioTests(unittest.TestCase):
     def test_only_known_bytes_at_the_bundled_clip_paths_are_allowed(self):
+        self.assertEqual(len(audit_git.BUNDLED_RADIO), 18)
         for path in audit_git.BUNDLED_RADIO:
             with self.subTest(path=path):
                 clip = (audit_git.ROOT / path).read_bytes()
@@ -21,6 +24,33 @@ class BundledRadioTests(unittest.TestCase):
 
 
 class GitAuditTests(unittest.TestCase):
+    def test_retired_media_and_private_files_are_blocked_in_git(self):
+        paths = ['public/engineer-demo/A-short.mp3', 'public/engineer-demo/LICENSE.txt',
+                 'public/personal-engineer.json', 'src/.personal-engineer-tmp',
+                 'src/personal-engineer/history.jsonl', 'public/engineer-models/cpu/test.bin',
+                 'public/model.onnx', 'public/private.opus']
+        ignored = subprocess.run(['git', 'check-ignore', '--no-index', *paths], cwd=audit_git.ROOT,
+                                 check=True, capture_output=True, text=True)
+        self.assertEqual(set(ignored.stdout.splitlines()), set(paths))
+        for path in paths:
+            self.assertIn('forbidden path', audit_git.findings(path, b'private'), path)
+
+    def test_historical_media_exception_requires_exact_bytes_and_keeps_identifier_checks(self):
+        name = 'public/engineer-demo/A-short.mp3'
+        clip = b'ExamplePrivateUser'
+        manifest = f'{name} {hashlib.sha256(clip).hexdigest()}\n'
+        with patch.object(audit_git, 'HISTORICAL_MEDIA', hashlib.sha256(manifest.encode()).hexdigest()), \
+                patch.object(audit_git, 'local_markers', return_value=[clip]):
+            for history, data in ((True, clip), (True, clip + b'changed'), (False, clip)):
+                tree = f'100644 blob abc\t{name}\0' if history else f'100644 abc 0\t{name}\0'
+                with patch.object(audit_git, 'git', side_effect=([b'commit\n'] if history else []) + [tree.encode()]), \
+                        patch.object(subprocess, 'Popen') as process:
+                    process.return_value.stdout = io.BytesIO(f'abc blob {len(data)}\n'.encode() + data + b'\n')
+                    issues = audit_git.audit(history=history)['findings']
+                rules = {item['rule'] for item in issues}
+                self.assertIn('local private identifier', rules)
+                self.assertEqual('forbidden path' in rules, not history or data != clip)
+
     def test_private_files_and_audio_are_rejected(self):
         for name in ['data/settings.json', 'a/gcp-key.json', 'a/garage61_api_token.txt',
                      'x.mp3', 'a.sqlite3', 'session.duckdb', 'session.duckdb.wal',

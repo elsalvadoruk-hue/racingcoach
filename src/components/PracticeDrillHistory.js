@@ -4,23 +4,26 @@ import { Alert, AlertDescription } from './ui/alert';
 
 const OUTCOME = { INPUT_ACHIEVED: '입력 목표 달성 · 페이스는 다음 주행에서 확인',
   STOPPED: '연습 종료', RESTARTED: '다시 시작', SESSION_CHANGED: '세션 변경으로 종료',
-  IDENTITY_CHANGED: '차량·트랙 변경으로 종료', DISCONNECTED: '연결 종료',
+  TASK_CHANGED: '과제 변경으로 종료', IDENTITY_CHANGED: '차량·트랙 변경으로 종료', DISCONNECTED: '연결 종료',
   INTERRUPTED: '앱 종료로 중단', IN_PROGRESS: '진행 중' };
 
 export default function PracticeDrillHistory({ apiBase, taskId, revision = 0 }) {
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
+  const [snapshot, setSnapshot] = useState(null);
+  const sameTask = snapshot?.taskId === taskId && snapshot?.apiBase === apiBase;
+  const data = sameTask ? snapshot?.data : null;
+  const error = sameTask ? snapshot?.error : null;
   useEffect(() => {
     if (!open || !taskId) return undefined;
-    let alive = true;
-    Promise.resolve().then(() => fetch(`${apiBase}/api/practice/${taskId}/drills`))
+    const controller = new AbortController();
+    const { signal } = controller;
+    Promise.resolve().then(() => fetch(`${apiBase}/api/practice/${taskId}/drills`, { signal }))
       .then(async (response) => {
         if (!response.ok) throw new Error('반복 연습 기록을 읽지 못했습니다.');
         return response.json();
-      }).then((value) => { if (alive) { setData(value); setError(''); } })
-      .catch((failure) => { if (alive) setError(failure.message); });
-    return () => { alive = false; };
+      }).then((value) => { if (!signal.aborted) setSnapshot({ apiBase, taskId, data: value }); })
+      .catch((failure) => { if (!signal.aborted) setSnapshot({ apiBase, taskId, error: failure.message }); });
+    return () => controller.abort();
   }, [apiBase, taskId, open, revision]);
   return (
     <details className="rounded-lg border border-border p-3" onToggle={(event) => setOpen(event.currentTarget.open)}>

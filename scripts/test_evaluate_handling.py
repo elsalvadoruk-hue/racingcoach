@@ -376,7 +376,7 @@ class HandlingEvaluationTests(unittest.TestCase):
         analyzer = SimpleNamespace(
             telemetry=SimpleNamespace(metadata=dict(game='iracing'), signature=('synthetic',)),
             channels=raws[0].channels,
-            valid_laps=[SimpleNamespace(lap_number=i) for i in range(len(raws))],
+            valid_laps=[SimpleNamespace(lap_number=i, start_idx=i, end_idx=i + 1) for i in range(len(raws))],
             _lap_grid=lambda lap: dict(raw=raws[lap.lap_number], distance_pct=raws[lap.lap_number].pct),
             _raw_lap_for=lambda grid: grid['raw'],
             _corner_metrics=lambda *args: {},

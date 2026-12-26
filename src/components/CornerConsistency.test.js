@@ -37,3 +37,12 @@ test('the lap filter keeps the valid laps inside the chosen lap-time range', () 
   fireEvent.change(screen.getByLabelText('포함할 가장 느린 랩타임'), { target: { value: '85' } });
   expect(changes[0]).toEqual([80, 85]);
 });
+
+test('a duplicate lap number does not admit an excluded segment to time or consistency statistics', () => {
+  const laps = [2, 3, 4, 2].map((lap_number, i) => ({ lap_number, status: 'VALID', lap_time_s: [90, 92, 95, 100][i], sample_range: [6000*i, 6000*i+5999] }));
+  const allowed = lapsInRange(laps, [90, 95]);
+  expect([...allowed]).toEqual(['2@0:5999', 3, 4]);
+  const stats = summarize(laps.map((lap, i) => ({ lap: lap.lap_number, sample_range: lap.sample_range, time_s: 4+i })), allowed, 3);
+  expect(stats.count).toBe(3);
+  expect(stats.median).toBe(5);
+});

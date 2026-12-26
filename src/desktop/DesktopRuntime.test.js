@@ -11,12 +11,12 @@ jest.mock('../components/LiveCoach', () => ({ __esModule: true, default: (props)
 
 function host() {
   return { apiBase: 'http://localhost:24158', status: { speech: { enabled: true, recognition_installed: true, credential_configured: true } },
-    armed: false, phase: 'idle', inputDevice: 'saved-mic', mode: 'measured', speak: true, wallEnabled: false,
+    armed: false, phase: 'idle', inputDevice: 'saved-mic', mode: 'measured', speak: true, wallSpeak: true, wallEnabled: false,
     wallPreferences: { level: 'important' }, notes: [],
     audioOutput: { outputId: 'saved-speaker', volume: .63, muted: true, rate: 1.3, spotterRate: 1.05, pitwallRate: 1.25, effect: { level: 'off' },
       refresh: jest.fn(), changeOutput: jest.fn(), changeVolume: jest.fn(), toggleMute: jest.fn(), changeRate: jest.fn(), changeSpotterRate: jest.fn(), changePitwallRate: jest.fn(), changeEffect: jest.fn() },
     spotter: { enabled: false, settings: { voice: 'Aoede' }, toggle: jest.fn(), changeSettings: jest.fn() },
-    changeInputDevice: jest.fn(), prepare: jest.fn(), setMode: jest.fn(), setSpeak: jest.fn(), toggleWall: jest.fn(), changeWallPreferences: jest.fn() };
+    changeInputDevice: jest.fn(), prepare: jest.fn(), setMode: jest.fn(), setSpeak: jest.fn(), setWallSpeak: jest.fn(), toggleWall: jest.fn(), changeWallPreferences: jest.fn() };
 }
 
 beforeEach(() => {
@@ -36,6 +36,7 @@ test('desktop controls operate the one production radio host and retain its save
     await runtime.change('volume', 42); await runtime.change('muted', false); await runtime.change('rate', 1.35);
     await runtime.change('spotterRate', 1); await runtime.change('pitwallRate', 1.2);
     await runtime.change('spotterSettings', { repeat_seconds: 5 }); await runtime.change('wallPreferences', { hold_lead_s: 2 });
+    await runtime.change('wallSpeak', false);
   });
   expect(mockHost.spotter.toggle).toHaveBeenCalledTimes(1); expect(mockHost.toggleWall).toHaveBeenCalledTimes(1);
   expect(mockHost.changeInputDevice).toHaveBeenCalledWith('second-mic'); expect(mockHost.audioOutput.changeOutput).toHaveBeenCalledWith('');
@@ -44,6 +45,8 @@ test('desktop controls operate the one production radio host and retain its save
   expect(mockHost.audioOutput.changePitwallRate).toHaveBeenCalledWith(1.2);
   expect(mockHost.audioOutput.changeRate).toHaveBeenCalledWith(1.35); expect(mockHost.spotter.changeSettings).toHaveBeenCalledWith({ repeat_seconds: 5 });
   expect(mockHost.changeWallPreferences).toHaveBeenCalledWith({ hold_lead_s: 2 });
+  expect(runtime.controls).toMatchObject({ speak: true, wallSpeak: true });
+  expect(mockHost.setWallSpeak).toHaveBeenCalledWith(false); expect(mockHost.setSpeak).not.toHaveBeenCalled();
   rerender(<DesktopRuntimeProvider apiBase={mockHost.apiBase} visible>{value => <output>{value.controls.volume}</output>}</DesktopRuntimeProvider>);
   expect(mockHostMounts.mock.calls.at(-1)[0]).toMatchObject({ visible: true, monitor: true });
 });

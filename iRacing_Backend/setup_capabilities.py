@@ -37,6 +37,7 @@ def profile_for(identity):
         result={**arb('pit',S24 if car=='porsche992cup' else S4),
                 'rear_wing':dict(timing='pit',source=S4 if car=='porsche9922cup' else S24,unit='°')}
         if car=='porsche9922cup':
+            # Official 992.2 manual V1 p19: setting 7 is softer than 6 (and than 5 at the front).
             result['front_arb']['soft_to_stiff']=[1,2,3,4,7,5,6]
             result['rear_arb']['soft_to_stiff']=[1,2,3,4,5,7,6]
     elif car=='ligierjsp320':result={'rear_wing':dict(timing='pit',source=S4,unit='°')}

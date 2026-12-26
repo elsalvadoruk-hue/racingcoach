@@ -3,6 +3,7 @@ import io
 import hashlib
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -82,6 +83,9 @@ class PatchTests(unittest.TestCase):
     def make(self, **changes):
         new = self.root / "new"
         write(new, copy("1.0.1", **changes))
+        if "data/radio_audio/ccc.mp3" in changes:
+            public = {"data/radio_audio/ccc.mp3": hashlib.sha256(b"new clip").hexdigest()}
+            write(new, {"releases/voice-1.0.1.json": json.dumps({"files": public})})
         (new / "패치 노트.txt").write_text("■ 1.0.1 (테스트)\n\n테스트 변경\n", encoding="utf-8")
         out, printed = self.root / "patch.zip", io.StringIO()
         with patch.object(sys, "argv", ["make_patch.py", "--from", "1.0.0", "--new", str(new), "--out", str(out)]), redirect_stdout(printed):
@@ -98,7 +102,8 @@ class PatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         names = set(archive.namelist())
         self.assertEqual(names, {"업데이트 안내.txt", "패치 노트.txt", "iRacing_Backend/backend_api.py", "iRacing_Backend/requirements_core.txt", "실행.bat",
-                                 "build/index.html", "build/track-maps/official/2/active.svg", "data/radio_audio/ccc.mp3"})
+                                 "build/index.html", "build/track-maps/official/2/active.svg", "data/radio_audio/ccc.mp3",
+                                 "releases/voice-1.0.1.json"})
         self.assertEqual(archive.read("data/radio_audio/ccc.mp3"), b"new clip")
         note = archive.read("업데이트 안내.txt").decode("utf-8-sig")
         self.assertIn("1.0.0 → 1.0.1", note)
@@ -124,6 +129,18 @@ class PatchTests(unittest.TestCase):
         code, archive, _ = self.make(**{'data/corner-notes.json': '{"text": "private corner note"}'})
         self.assertEqual(code, 0)
         self.assertNotIn('data/corner-notes.json', archive.namelist())
+
+    def test_contaminated_copy_cannot_publish_private_paths_or_hashes_in_release_records(self):
+        name = 'data/personal-engineer/diagnostics/private-name.jsonl'
+        code, archive, printed = self.make(**{name: 'private'})
+        self.assertEqual(code, 1)
+        self.assertIsNone(archive)
+        self.assertNotIn('private-name', printed)
+        self.assertFalse((make_patch.RELEASES / '1.0.1.json').exists())
+        self.assertEqual((self.root / 'new' / name).read_bytes(), b'private')
+        with self.assertRaisesRegex(ValueError, '개인 파일'):
+            make_share_copy.zip_share(self.root / 'new')
+        self.assertFalse((self.root / 'new.zip').exists())
 
     def test_changed_packages_and_removed_files_are_pointed_out(self):
         code, archive, printed = self.make(**{"iRacing_Backend/requirements_core.txt": "fastapi\nnewpackage\n", "실행.bat": None})
@@ -153,6 +170,105 @@ class PatchTests(unittest.TestCase):
 
 
 class ShareManifestTests(unittest.TestCase):
+    def test_every_built_in_fallback_clip_is_approved_and_shared(self):
+        import audit_git
+        from live_damage import DAMAGE_AUDIO_FALLBACKS
+        from builtin_radio import VOICES
+        from radio_audio import _RANGE_CLIPS
+        folder = 'iRacing_Backend/radio_fallbacks/'
+        used = {f'{folder}{key}.ogg' for key in (*DAMAGE_AUDIO_FALLBACKS, *_RANGE_CLIPS.values(),
+                                                 *('less_minute_' + voice.lower() for voice in VOICES['spotter'][1:]))}
+        self.assertEqual(len(used), 18)
+        root = make_share_copy.ROOT
+        self.assertEqual({p for p in audit_git.BUNDLED_RADIO if p.startswith(folder)}, used)
+        self.assertEqual({p for p in make_share_copy.backend_files(root) if p.startswith(folder)}, used)
+        self.assertEqual({p.relative_to(root).as_posix() for p in (root / folder).iterdir()}, used)
+        self.assertTrue(used <= set((root / '.gitignore').read_text('utf8').replace('!/', '').split()))
+        self.assertEqual(set(make_patch.choose({}, {p: audit_git.BUNDLED_RADIO[p] for p in used})), used)
+        for path in (*used, folder + 'private.ogg', folder + 'private.opus'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                make_patch.choose({}, {path: 'changed'})
+            self.assertIn('forbidden path', audit_git.findings(path, b'changed'))
+        ignored = subprocess.run(['git', 'check-ignore', '--no-index', folder + 'private.opus', folder + 'fill_zero.ogg'],
+                                 cwd=root, capture_output=True, text=True)
+        self.assertEqual(ignored.stdout.split(), [folder + 'private.opus'])
+
+    def test_a_replaced_fallback_clip_stops_the_share(self):
+        import audit_git
+        folder = 'iRacing_Backend/radio_fallbacks/'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clips = {p: (make_share_copy.ROOT / p).read_bytes() for p in audit_git.BUNDLED_RADIO if p.startswith(folder)}
+            write(root, {**clips, folder + 'private.ogg': b'x', 'iRacing_Backend/live_damage.py': b''})
+            with patch.object(make_share_copy, 'bundled_bridge_files', lambda *_: []), \
+                    patch.object(make_share_copy, 'tire_reader_files', lambda *_: []):
+                self.assertEqual({p for p in make_share_copy.backend_files(root) if p.startswith(folder)}, set(clips))
+                (root / folder / 'fill_zero.ogg').write_bytes(clips[folder + 'fill_zero.ogg'] + b'x')
+                with self.assertRaises(ValueError):
+                    make_share_copy.backend_files(root)
+
+    def test_old_installation_files_and_private_data_cannot_enter_share_or_patch(self):
+        stale = {'public/engineer-demo/A-short.mp3', 'build/ENGINEER-DEMO/LICENSE.txt',
+                 'public/engineer-demo/notes.txt', 'build/engineer-models/cpu/test.bin',
+                 'public/personal-engineer.json', 'src/personal-engineer/history.jsonl',
+                 'src/components/PersonalEngineer.jsx', 'src/components/engineer/CornerMark.jsx',
+                 'src/lib/engineerPlayer.js', 'src/usePersonalEngineer.js', 'scripts/engineer_previews.py',
+                 'src/lib/radioOnset.js', 'src/lib/radioUsage.js', 'src/lib/radioOnset.test.js', 'src/lib/radioUsage.test.js',
+                 'src/components/RadioButtonSettings.mark.test.jsx', 'scripts/drive_audit/engineer.py',
+                 'iRacing_Backend/test_corner_mark_button.py', 'manual/개인-엔지니어.md', 'manual/개인-무전-확장-기획.md',
+                 'iRacing_Backend/engineer_service.py', 'iRacing_Backend/test_engineer_service.py',
+                 'iRacing_Backend/requirements_engineer.txt', 'data/personal-engineer.json',
+                 'data/engineer-models/test.bin', 'data/personal-engineer/diagnostics/user.jsonl',
+                 'public/race-radio/unpublished.ogg', 'build/private.opus', 'public/model.onnx'}
+        valid = {'iRacing_Backend/race_engineer.py', 'iRacing_Backend/requirements_voice.txt',
+                 'iRacing_Backend/test_engineer_variation.py', 'src/components/RadioButtonSettings.jsx',
+                 'manual/개발-안내.md',
+                 'src/data/officialTrackMaps.json', 'build/index.html', 'public/race-radio/index.html',
+                 'scripts/audit_git.py', 'scripts/assets/podium-trophies.png'}
+        self.assertIn('audit_git.py', make_share_copy.SCRIPTS)
+        self.assertNotIn('engineer_previews.py', make_share_copy.SCRIPTS)
+        self.assertEqual(set(make_patch.choose({}, dict.fromkeys(stale | valid, 'asset'), {})), valid)
+        bad_manifest = {'data/radio_audio/engineer-models/profile.json': 'private'}
+        self.assertEqual(make_patch.choose({}, bad_manifest, bad_manifest), [])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'source'
+            out = Path(directory) / 'share'
+            write(root, {**dict.fromkeys(stale, b'private'), **dict.fromkeys(valid, b'normal'),
+                         'iRacing_Backend/backend_api.py': 'APP_VERSION = "3.0.0"\n'})
+            with patch.object(make_share_copy, 'ROOT', root), \
+                    patch.object(make_share_copy, 'SCRIPTS', ('audit_git.py',)), \
+                    patch.object(make_share_copy, 'validate_share_inputs'), \
+                    patch.object(make_share_copy, 'personal_markers', return_value={}), \
+                    patch.object(make_share_copy.app_settings, 'data_dir', return_value=root / 'data'), \
+                    patch('launch_app.build_is_current', return_value=True), \
+                    patch.object(sys, 'argv', ['make_share_copy.py', '--no-audio', '--zip', '--out', str(out)]):
+                self.assertEqual(make_share_copy.main(), 0)
+            names = set(make_patch.listing(out))
+            self.assertTrue(valid <= names)
+            self.assertFalse(names & stale)
+            with zipfile.ZipFile(out.with_suffix('.zip')) as archive:
+                self.assertEqual(set(archive.namelist()), {'share/' + name for name in names})
+            self.assertTrue(all((root / name).read_bytes() == b'private' for name in stale))
+
+    def test_existing_share_with_retired_manual_cannot_be_zipped_or_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / 'old'
+            write(folder, {'manual/개인-엔지니어.md': 'retired'})
+            for operation in (make_share_copy.zip_share, make_patch.listing):
+                with self.assertRaisesRegex(ValueError, '이전 버전'):
+                    operation(folder)
+            self.assertFalse(folder.with_suffix('.zip').exists())
+
+    def test_install_instructions_retain_stock_radio_and_local_questions(self):
+        guide = make_share_copy.FIRST_RUN
+        installer = (make_share_copy.ROOT / '설치.bat').read_text(encoding='utf-8')
+        self.assertNotIn('개인 엔지니어', guide)
+        self.assertNotIn('personal engineer', installer.casefold())
+        self.assertIn('엔지니어 자동 안내', guide)
+        self.assertIn('한국어 로컬 질문', guide)
+        self.assertIn('requirements_core.txt', installer)
+        self.assertIn('requirements_voice.txt', installer)
+
     def test_lock_files_are_required_and_each_hash_is_checked_before_copy(self):
         for name in ('lmu_lock.c', 'lmu_lock/lmu_lock.dll', 'lmu_lock/manifest.json'):
             for missing in (True, False):
@@ -236,7 +352,7 @@ class ShareManifestTests(unittest.TestCase):
         files=make_share_copy.tire_reader_files(root)
         self.assertIn('iRacing_Backend/tire_reader/positions.py',files)
         self.assertIn('iRacing_Backend/tire_reader/coaching.py',files)
-        for module in ('glyphs','digit_model','pressure_floor','pressure_jump'):
+        for module in ('glyphs','digit_model','pressure_floor','pressure_jump','recent_observations'):
             self.assertIn(f'iRacing_Backend/tire_reader/{module}.py',files)
         self.assertEqual(len([name for name in files if name.endswith(('.png','.jpg'))]),13)
         self.assertIn('tire_overlay.py',make_share_copy.SCRIPTS)

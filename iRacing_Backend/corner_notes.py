@@ -37,7 +37,8 @@ class CornerNotesStore:
             if (not isinstance(identity, list) or len(identity) != 4
                     or identity[0] not in ('iracing', 'lmu') or not isinstance(identity[1], str)
                     or not isinstance(identity[2], str) or type(identity[3]) is not int or not 0 <= identity[3] <= 200
-                    or not isinstance(value, dict) or not isinstance(value.get('text'), str)):
+                    or not isinstance(value, dict) or not isinstance(value.get('text'), str)
+                    or ('apex_pct' in value and position_bucket(value['apex_pct']) != identity[3])):
                 raise ValueError('메모 파일 형식을 확인해 주세요.')
         return data['notes']
 
@@ -54,7 +55,8 @@ class CornerNotesStore:
         if not isinstance(text, str) or len(text) > 300:
             raise ValueError('메모는 300자 이내로 입력해 주세요.')
         key = self._key(game, track_id, track_config, pct)
-        row = {'text': text, 'updated_at': datetime.now(timezone.utc).isoformat(), 'number': number, 'name': name}
+        # Keep the legacy bucket as the storage key, and the actual position for corner matching.
+        row = {'text': text, 'apex_pct': float(pct), 'updated_at': datetime.now(timezone.utc).isoformat(), 'number': number, 'name': name}
         with self._lock:
             notes = self._load()
             if text:

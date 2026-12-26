@@ -87,26 +87,40 @@ export function useUpdateStatus(apiBase, fetcher = fetch) {
   }, [status, restart, call]);
   useEffect(() => {
     if (!restart) return undefined;
+    let active = true, checking = false;
+    let controller, limit;
+    // Installing packages or building the screen takes minutes. Only the window is released; the check goes on.
+    const expiry = restart.slow ? null : setTimeout(() => setRestart((current) => current && { ...current, slow: true }),
+      Math.max(0, 30000 - (Date.now() - restart.since)));
     const timer = setInterval(async () => {
+      if (!active || checking) return;
+      checking = true;
+      controller = new AbortController();
       try {
-        const response = await fetcher(`${apiBase}/api/update`);
-        const data = await response.json();
-        if (data.app?.current && data.app.current !== restart.from) { window.location.reload(); return; }
+        // A request caught by the restart may never be answered. The next one starts afresh.
+        const data = await Promise.race([
+          fetcher(`${apiBase}/api/update`, { signal: controller.signal }).then(response => response.ok ? response.json() : null),
+          new Promise(resolve => { limit = setTimeout(() => { resolve(null); controller.abort(); }, 10000); })]);
+        if (!active || !data?.app?.current) return;
+        if (data.app.current !== restart.from) { window.location.reload(); return; }
         if (restart.sawDown) {
           setRestart(null); setStatus(data);
           setError('다시 시작했지만 업데이트가 적용되지 않았습니다. 실행.bat 창의 메시지를 확인하세요.');
-        } else if (Date.now() - restart.since > 30000) {
-          setRestart(null); setError('앱이 다시 시작되지 않았습니다. 실행.bat 창을 닫고 다시 실행하세요.');
-        }
-      } catch { setRestart((current) => current && { ...current, sawDown: true }); }
+        } else if (restart.slow) setStatus(data);
+      } catch {
+        if (active && !restart.sawDown) setRestart((current) => current && { ...current, sawDown: true });
+      } finally { clearTimeout(limit); checking = false; }
     }, 1500);
-    return () => clearInterval(timer);
+    return () => { active = false; clearTimeout(expiry); clearTimeout(limit); clearInterval(timer); controller?.abort(); };
   }, [restart, apiBase, fetcher]);
   const startRestart = useCallback(async () => {
     const from = status?.app.current;
     if (await call('/app/restart', 'POST')) setRestart({ from, sawDown: false, since: Date.now() });
   }, [status, call]);
-  return { status, error, call, restarting: Boolean(restart), startRestart };
+  const waiting = !restart?.slow ? '' : restart.sawDown
+    ? '아직 업데이트를 적용하는 중일 수 있습니다. 실행.bat 창의 진행 상황을 확인하세요. 끝나면 이 화면이 저절로 새로 고쳐집니다.'
+    : '앱이 아직 꺼지지 않았습니다. 실행.bat 창의 메시지를 확인하세요. 다시 시작되면 이 화면이 저절로 새로 고쳐집니다.';
+  return { status, error: error || waiting, call, restarting: Boolean(restart && !restart.slow), startRestart };
 }
 
 function ProgramSection({ app, call, restarting, startRestart }) {

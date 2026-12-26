@@ -118,6 +118,7 @@ class LmuPassageTests(unittest.TestCase):
         item, = view['advice']
         self.assertEqual((item['control'],item['action'],item['call']),('tc','observe',None))
         self.assertIn('1.8초',item['text'])
+        self.assertEqual(item['observation'], '가속 시간의 60% 작동')
         self.assertTrue(item['screen_only'])
         self.assertEqual(self.log.pending()[0][-1]['paths']['tc']['general_pass'],3)
 

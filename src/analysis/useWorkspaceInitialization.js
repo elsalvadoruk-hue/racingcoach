@@ -75,7 +75,7 @@ export function useWorkspaceInitialization({
           if (!operation.current() || selectedFileRef.current !== ownedFile) return;
           if (result) {
             setTargetLapManual?.(restoredLaps);
-            setReferenceLapManual?.(restoredLaps);
+            setReferenceLapManual?.(restoredLaps && savedLaps.referenceSelectionOverride !== 'AUTO' && savedLaps.referenceLapOverride != null);
             void maybeStartGarage61Collection(firstFile, referencePayload, operation.current);
             return;
           }

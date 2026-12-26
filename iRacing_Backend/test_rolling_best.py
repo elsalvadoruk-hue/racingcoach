@@ -66,6 +66,34 @@ class RollingBestTests(BackToBackLaps, unittest.TestCase):
         optimal = analyzer._personal_optimal()
         self.assertLessEqual(optimal["theoretical_optimal_time_s"], 80)
 
+    def test_concurrent_cold_grid_computations_keep_one_registered_owner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        import analysis_laps
+
+        source = self.telemetry([(50, 50), (49, 51)])
+        left, right = api.TelemetryAnalyzer(source), api.TelemetryAnalyzer(source)
+        lap = left.valid_laps[0]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for method, module, routine in (('_lap_grid', np, 'argsort'),
+                                            ('_coaching_grid', analysis_laps, 'mask_grid_to_clean_windows')):
+                with self.subTest(method=method):
+                    original = getattr(module, routine)
+                    rendezvous = threading.Barrier(2)
+
+                    def both(*args, **kwargs):
+                        rendezvous.wait(timeout=5)
+                        return original(*args, **kwargs)
+
+                    with patch.object(module, routine, both):
+                        futures = [pool.submit(getattr(a, method), lap) for a in (left, right)]
+                        first, second = [pending.result(timeout=10) for pending in futures]
+                    self.assertTrue(first is second)
+                    self.assertEqual(len(left._grid_cache), len(right._grid_ids))
+                    self.assertIs(left._grid_ids[id(first)][0], first)
+                    self.assertIs(first, getattr(right, method)(lap))
+
     def test_one_lap_has_no_rolling_best(self):
         analyzer = api.TelemetryAnalyzer(self.telemetry([(40, 40)]))
         self.assertIsNone(analyzer._rolling_best()["rolling_best_time_s"])

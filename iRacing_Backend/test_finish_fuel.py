@@ -214,12 +214,109 @@ class TimedFinishTests(unittest.TestCase):
         self.assertNotIn('finish_laps', {r['key'] for r in self.wall.candidates(view, s, {})})   # only just changed: wait and see
         view, s = self.view(905., .05, .0, lap=11)
         self.assertNotIn('finish_laps', {r['key'] for r in self.wall.candidates(view, s, {})})   # the tank still reaches the flag: nothing to do
-        view, s = self.view(905., .05, .0, lap=11, fuel=20.)
+        view, s = self.view(905., .05, .0, lap=11, fuel=24.)          # the extra lap alone makes it short
         report = {r['key']: r for r in self.wall.candidates(view, s, {})}['finish_laps']
         self.assertEqual(report['speech_text'], '한 랩 늘었습니다. 연료가 모자랍니다.')
+        self.assertEqual(report['priority'], 2)
         self.wall.delivered(report, s['session_time'])
-        view, s = self.view(880., .30, .25, lap=11, fuel=20.)
+        view, s = self.view(880., .30, .25, lap=11, fuel=23.)
         self.assertNotIn('finish_laps', {r['key'] for r in self.wall.candidates(view, s, {})})
+
+    def test_a_lap_more_before_a_stop_that_was_due_is_no_shortage(self):
+        from radio_audio import ONE_LAP_MORE, RadioAudioCache
+        view, s = self.view(950., .50, .20, fuel=20.)                 # a stop is needed for 21 laps already
+        self.wall.candidates(view, s, {})
+        view, s = self.view(930., .80, .75, fuel=19.)
+        self.wall.candidates(view, s, {})
+        view, s = self.view(905., .05, .0, lap=11, fuel=18.)
+        self.assertGreater(view['fuel_finish_shortfall_l'], 0)
+        report = {r['key']: r for r in self.wall.candidates(view, s, {})}['finish_laps']
+        self.assertEqual((report['text'], report['speech_text'], report['priority']),
+                         ('한 랩 늘었습니다. 급유 계획에 반영했습니다.', '한 랩 늘었습니다.', 1))
+        self.assertTrue(report['prepared_only'])
+        self.assertTrue(RadioAudioCache(None, 'missing').cached(report['engineer'], ONE_LAP_MORE))   # shipped with the app
+        self.wall.delivered(report, s['session_time'])
+        view, s = self.view(880., .30, .25, lap=11, fuel=17.)
+        self.assertNotIn('finish_laps', {r['key'] for r in self.wall.candidates(view, s, {})})
+
+    def test_two_laps_more_before_a_due_stop_say_nothing_wrong(self):
+        view, s = self.view(905., .05, .0, lap=11, fuel=15.)
+        total = view['finish_total_laps']
+        self.wall.finish_seen = {'said': total - 2, 'now': total, 'since': s['session_time'] - 30, 'due': (0, 15.1)}
+        self.assertNotIn('finish_laps', {r['key'] for r in self.wall.candidates(view, s, {})})
+        self.assertEqual(self.wall.finish_seen['said'], total)
+
+    def drive(self, own, fuel, *, pit=None):
+        """The leader tips over the line after the first look; the lap more stays for 20 s."""
+        found, view = {}, None
+        for t in range(0, 24, 2):
+            view, s = self.view(950. - t, own + .01 * t, .499 if not t else .501 + .01 * t, fuel=fuel(t),
+                                on_pit_road=bool(pit and pit(t)))
+            if not t:
+                start = view
+            found.update({r['key']: r for r in self.wall.candidates(view, s, {})})
+        self.assertEqual(view['finish_total_laps'], start['finish_total_laps'] + 1)
+        return start, view, found.get('finish_laps')
+
+    def test_a_driver_who_was_saving_to_the_flag_keeps_the_shortage(self):
+        # Twenty seconds later the same tank would read as beyond saving, once by time and once by rounding.
+        for own, start_fuel, burn in ((.28, 21.89, .024), (.274, 21.884, .0225)):
+            with self.subTest(own=own):
+                self.setUp()
+                start, end, report = self.drive(own, lambda t: start_fuel - burn * t)
+                self.assertIs(start['fuel_save_feasible'], True)
+                self.assertIs(end['fuel_save_feasible'], False)
+                self.assertEqual((report['speech_text'], report['priority']), ('한 랩 늘었습니다. 연료가 모자랍니다.', 2))
+
+    def test_a_due_stop_is_judged_before_the_lap_was_added(self):
+        start, _, report = self.drive(.28, lambda t: 18. - .024 * t)
+        self.assertIs(start['fuel_save_feasible'], False)
+        self.assertEqual((report['speech_text'], report['priority']), ('한 랩 늘었습니다.', 1))
+
+    def test_only_a_clear_measured_judgement_of_this_stint_drops_the_shortage(self):
+        def keys(seen_view, fuel=18., stop=0):
+            self.setUp()
+            view, s = self.view(950., .28, .499, fuel=18.)
+            self.wall.candidates({**view, **seen_view}, s, {})
+            self.wall.fuel_plan_stop = stop
+            for t in (2, 24):
+                view, s = self.view(950. - t, .28 + .01 * t, .501 + .01 * t, fuel=fuel - .02 * t)
+                found = {r['key']: r for r in self.wall.candidates(view, s, {})}
+            return found['finish_laps']['priority']
+        self.assertEqual(keys({}), 1)
+        # Not measured yet: "not feasible" alone is no proof of a stop.
+        self.assertEqual(keys({'fuel_save_pct': None, 'fuel_save_feasible': False}), 2)
+        # Exactly the limit, with the last bit against it.
+        self.assertEqual(keys({'fuel_save_pct': 10., 'fuel_save_feasible': False}), 2)
+        self.assertEqual(keys({}, stop=1), 2)        # another stint, seen while the reports were off
+        self.assertEqual(keys({}, fuel=20.), 2)      # fuel came in and no stop was seen
+
+    def test_a_judgement_from_an_older_use_does_not_drop_the_shortage(self):
+        # Between two reports the thirsty lap leaves the last five: 11.4 % to save becomes 9.3 %, or nothing at all.
+        for own, start_fuel, old_use in ((.28, 21.93, 2.56), (.28, 24.4, 2.85)):
+            with self.subTest(old_use=old_use):
+                self.setUp()
+                s = self.at(950., own, .499, fuel=start_fuel)
+                old = self.wall.view(s, old_use, 3)
+                self.assertGreaterEqual(old['fuel_save_pct'], 11)
+                self.assertLess(self.wall.view(s, USE, 3)['fuel_save_pct'], 10)
+                self.wall.candidates(old, s, {})
+                self.assertIsNotNone(self.wall.finish_seen['due'])
+                for t in (2, 24):
+                    view, s = self.view(950. - t, own + .01 * t, .501 + .01 * t, fuel=start_fuel - .025 * t)
+                    found = {r['key']: r for r in self.wall.candidates(view, s, {})}
+                self.assertEqual((found['finish_laps']['priority'], found['finish_laps']['speech_text']),
+                                 (2, '한 랩 늘었습니다. 연료가 모자랍니다.'))
+
+    def test_fuel_taken_after_the_judgement_brings_the_shortage_back(self):
+        # The stop that was due is done, and the lap more came with it: now the tank really is short.
+        self.wall.finish_seen = {'said': 20, 'now': 20, 'since': 1740., 'due': (0, 3.)}
+        view, s = self.view(950., .28, .501, fuel=22., on_pit_road=True)
+        self.wall.candidates(view, s, {})
+        view, s = self.view(925., .53, .751, fuel=21.5)
+        self.assertGreater(view['fuel_finish_shortfall_l'], .1)
+        report = {r['key']: r for r in self.wall.candidates(view, s, {})}['finish_laps']
+        self.assertEqual(report['priority'], 2)
 
     def test_laps_to_go_is_answered_at_once_as_one_number(self):
         view, s = self.view(946., .20, .50)

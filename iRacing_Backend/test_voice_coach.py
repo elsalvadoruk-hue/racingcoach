@@ -348,7 +348,10 @@ class VoiceCoachTests(unittest.TestCase):
         self.live.ingest(self.identity, {**self.sample, 'session_time': 51, 'lap_number': 4,
             'distance_pct': .01, 'fuel_l': 16., 'on_pit_road': False, 'incidents': 0})
         context = self.live.context()
-        self.assertEqual(context['fuel_l_per_lap'], 4.)
+        # The line is halfway between 16.04 L at 99% and 16 L at 1%.
+        # The final .02 L was consumed on the new lap.
+        self.assertEqual(context['fuel_l_per_lap'], 3.98)
+        self.assertAlmostEqual(self.live.lap_fuel['start_fuel'], 16.02)
         answer, source = self.coach.answer('연료 몇 랩 갈 수 있어?', context)
         self.assertIn('4랩분', answer); self.assertEqual(source, 'MEASURED')
         self.live.ingest({**self.identity, 'subsession_id': '100'}, {**self.sample, 'session_time': 2})
@@ -374,6 +377,31 @@ class VoiceCoachTests(unittest.TestCase):
         self.assertEqual(review['linked_count'], 0)
         self.assertEqual(review['pending'][0]['id'], note['id'])
 
+    def test_panel_status_keeps_the_original_feed_without_unused_field_rows(self):
+        from test_race_engineer import race_fixture
+        self.live.ingest(self.identity, dict(self.sample, session_time=126., lap_number=4,
+                         session_type='Race', lap_completed=3, session_state=4,
+                         distance_pct=.5, class_position=2), race_fixture())
+        app = FastAPI()
+        register_voice_routes(app, self.coach, lambda _name: None, MagicMock(), api.TelemetryAnalyzer, api.AnalyzeRequest)
+        self.live.hotkey_events.append(dict(serial=1, down=True, context={'private': True}))
+        with TestClient(app) as client:
+            full = client.get('/api/live-coach/status')
+            slim = client.get('/api/live-coach/status', headers={'Accept': 'application/json; profile=live-panel'})
+            self.assertEqual(slim.status_code, 200)
+            self.assertIn('no-store', slim.headers['cache-control'])
+            self.assertIn('accept', slim.headers['vary'].lower())
+            self.assertNotIn('private', slim.text)
+            self.assertNotIn('recent', slim.json())
+            expected = full.json()
+            self.assertEqual(len(expected['pit_wall']['class_cars']), 3)
+            expected['pit_wall']['class_cars'] = []
+            self.assertEqual(slim.json(), expected)
+            self.assertGreater(len(full.content), len(slim.content))
+            self.assertEqual(client.get('/api/live-coach/status?after=1').json()['hotkey_events'], [])
+        self.assertEqual(len(self.live.status()['pit_wall']['class_cars']), 3)
+        self.assertEqual(len(self.live.context()['pit_wall']['class_cars']), 3)
+
     def test_global_f8_edges_freeze_location_and_ignore_key_repeat(self):
         user32 = MagicMock()
         user32.GetAsyncKeyState.side_effect = [0x8000, 0x8000, 0]
@@ -384,7 +412,8 @@ class VoiceCoachTests(unittest.TestCase):
             self.live._poll_hotkey()
             self.live._poll_hotkey()
         self.assertEqual([e['down'] for e in self.live.hotkey_events], [True, False])
-        capture = self.coach.capture(hotkey_serial=1)
+        with patch.object(self.live, 'status', side_effect=AssertionError('hotkeys use their edge queue')):
+            capture = self.coach.capture(hotkey_serial=1)
         self.assertEqual(capture['context']['snapshot']['distance_pct'], .25)
         user32.GetAsyncKeyState.assert_called_with(0x77)
         app = FastAPI()

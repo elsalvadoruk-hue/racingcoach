@@ -88,10 +88,14 @@ class StrategyRegressions(unittest.TestCase):
         view = self.view()
         self.assertEqual(view['fuel_finish_shortfall_l'], 3)
         self.assertEqual(view['fuel_reserve_l'], 1)
+        self.assertEqual(view['fuel_to_add_l'], 4)
+        self.assertEqual(view['fuel_recommended_l'], 4)
         self.assertAlmostEqual(view['fuel_target_l_per_lap'], 10/6.5, places=3)
         self.assertAlmostEqual(view['fuel_save_pct'], 23.1)
         answer = measured_answer('strategy', '연료 부족하지 않겠지?', view)
-        for word in ('3.0리터', '4.0리터', '절약', '여유분'):
+        # Keep both facts in the calculation. Speak only the order in litres.
+        self.assertEqual(answer.count('리터'), 1)
+        for word in ('부족', '추가 4.0리터', '절약', '여유분'):
             self.assertIn(word, answer)
 
     def test_timer_expiration_does_not_drop_player_last_lap(self):

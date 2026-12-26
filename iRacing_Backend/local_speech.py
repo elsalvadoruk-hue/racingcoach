@@ -17,6 +17,7 @@ from radio_buttons import wordings
 from speech_feedback import notify_recognition
 from local_question_answers import TOPICS, EXTRA_TOPICS, REPORTS, enrich, missing_reason, render as render_question
 from voice_notes import public_note
+from race_engineer import fuel_answer_current, fuel_answer_guard
 import pit_voice_commands
 import local_speech_enhancement as enhancement
 import pit_command_audio
@@ -434,6 +435,8 @@ class LocalQuestions:
                                 more = await asyncio.to_thread(render_question, additional, current, self.buttons)
                                 for key in ('parts','display','spoken','missing_data','missing_audio'):
                                     rendered[key].extend(more[key])
+                                if more.get('fuel_plan'):
+                                    rendered['fuel_plan'] = True
                                 rendered.setdefault('additional_evidence', {})[additional] = more.get('answer_evidence', {})
                             parts, spoken = rendered['parts'], rendered['display']
                             audible = rendered['spoken']
@@ -449,11 +452,10 @@ class LocalQuestions:
                                 missing_data = [TOPICS[topic][1]]
                             else:
                                 rendered = await asyncio.to_thread(self.buttons.render, [topic], current, driving=True)
-                                parts, spoken = rendered['parts'], rendered['spoken']
-                                audible = spoken if parts else []
+                                parts = rendered['parts']
+                                audible = rendered['spoken'] if parts else []
+                                spoken = [text for _, text in candidates] if not parts or len(candidates) == len(audible) else audible
                                 reason = 'prepared' if parts else 'audio_unavailable'
-                                if not parts:
-                                    spoken = [text for _, text in candidates]
             if reason == 'data_unavailable' and topic:
                 missing_reasons = [missing_reason(topic, current)]
                 missing_data = missing_data or [TOPICS[topic][1]]
@@ -470,6 +472,14 @@ class LocalQuestions:
                         spoken, audible = [unavailable], [unavailable]
                     except (OSError, ValueError, KeyError):
                         missing_audio.append('데이터 부족 안내')
+            fuel_guard = None
+            if (topic and spoken and rendered.get('fuel_plan')
+                    and reason in ('prepared', 'prepared_partial', 'audio_unavailable')
+                    and (current.get('pit_wall') or {}).get('fuel_quantity_status') == 'CURRENT'):
+                fuel_guard = fuel_answer_guard(current)
+                latest = await asyncio.to_thread(self.coach.live.context, include_recent=False)
+                if not fuel_answer_current(fuel_guard, latest):
+                    reason, parts, spoken, audible, rendered = 'stale', [], [], [], {}
             if (parts or spoken) and (not self.same_session(context) or self.runtime.owner != payload.owner):
                 reason, parts, spoken, audible = 'stale', [], [], []
             if topic == 'slip_recent' and reason in ('text_only', 'prepared', 'prepared_partial', 'audio_unavailable', 'data_unavailable'):
@@ -511,11 +521,14 @@ class LocalQuestions:
             if focus:
                 detail['race_focus'] = {key:value for key,value in focus.items() if key not in ('normal','short')}
                 detail['focus_signature'] = focus_signature
-            if topic and audible and reason != 'data_unavailable' and (dialogue_meta['action'] != 'standalone' or topic in ('fuel_save','corner_repeat')):
+            if (topic and audible and reason != 'data_unavailable' and
+                    (fuel_guard or dialogue_meta['action'] != 'standalone' or topic in ('fuel_save','corner_repeat'))):
                 from local_question_dialogue import rival
                 topics = list(dict.fromkeys([topic, *additional_topics]))
                 detail['playback_check'] = {'spoken':audible, 'topics':topics,
                                             'rivals':{item:rival(current,item) for item in topics}}
+                if fuel_guard:
+                    detail['playback_check']['fuel_guard'] = fuel_guard
             if topic == 'slip_recent' and audible and reason in ('prepared','prepared_partial','data_unavailable'):
                 detail['playback_check'] = {'spoken':audible,'slip_target':slip_question.playback_target(
                     current,available=reason != 'data_unavailable')}
@@ -768,6 +781,9 @@ def register(router, coach, buttons):
                 valid = bool(valid and slip_question.playback_valid(expected['slip_target'],latest)
                              and service.runtime.owner == payload.owner and require_logs()==consent)
                 return {'valid':valid,'slip_target':expected['slip_target'] if valid else None}
+            fuel_guard = expected.get('fuel_guard')
+            if fuel_guard and not fuel_answer_current(fuel_guard, current):
+                return {'valid':False}
             spoken = []
             for index, topic in enumerate(expected['topics']):
                 await asyncio.to_thread(enrich, topic, current, coach.live)
@@ -776,6 +792,10 @@ def register(router, coach, buttons):
                 spoken.extend(fresh['spoken'])
             valid = (service.same_session(current) and all(rival(current,t)==expected['rivals'][t] for t in expected['topics'])
                      and spoken == expected['spoken'] and service.runtime.owner == payload.owner and require_logs()==consent)
+            if valid and fuel_guard:
+                latest = await asyncio.to_thread(coach.live.context, include_recent=False)
+                valid = (fuel_answer_current(fuel_guard, latest) and service.same_session(latest)
+                         and service.runtime.owner == payload.owner and require_logs() == consent)
         return {'valid': valid}
 
     @router.post('/local-speech/test')

@@ -867,7 +867,7 @@ class DriverReportTests(unittest.TestCase):
                 if variant == 'missing':
                     laps[0]['conditions'].pop('setup_hash')
                 else:
-                    laps[0]['conditions']['fuel_level_l'] = 51.
+                    laps[0]['conditions']['fuel_level_l'] = 44.  # followed by a 6 L refill
                 self.store.record_source(payload)
                 pace = self.report()['pace']
                 self.assertEqual(pace['median_lap_s'], 100.)

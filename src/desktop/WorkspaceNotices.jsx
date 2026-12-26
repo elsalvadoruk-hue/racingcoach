@@ -7,6 +7,9 @@ export default function WorkspaceNotices({ workspace: w, busy, onNavigate }) {
   // Wait for the workspace to own the chosen references before invoking its existing apply action.
   useEffect(() => {
     const next = queued.current;
+    if (next && (next.filename !== w.selectedFile || next.pending !== w.pendingReferences)) {
+      queued.current = null; setApplying(false); return;
+    }
     if (!next || w.loading || w.activeTrial || w.referenceMode !== next.mode
       || JSON.stringify(w.selectedExternalReferences) !== JSON.stringify(next.files)) return;
     queued.current = null;
@@ -17,7 +20,13 @@ export default function WorkspaceNotices({ workspace: w, busy, onNavigate }) {
     if (busy || w.activeTrial || !w.pendingReferences?.length) return;
     const mode = w.referenceMode === 'LOCAL' ? 'AGGREGATE' : w.referenceMode;
     const files = [...w.pendingReferences];
-    queued.current = { files, mode }; setApplying(true);
+    if (w.externalReferences && files.some(name => !w.externalReferences.some(file =>
+      file.name === name && file.usable !== false && file.compatible !== false))) {
+      w.setPendingReferences(null);
+      w.setError?.('현재 주행과 맞는 Garage61 랩을 다시 선택해 주세요.');
+      return;
+    }
+    queued.current = { files, mode, filename: w.selectedFile, pending: w.pendingReferences }; setApplying(true);
     w.setSelectedExternalReferences(files); w.setReferenceMode(mode);
   };
   return <div className="desktop-workspace-notices" aria-label="주행 연결 알림">

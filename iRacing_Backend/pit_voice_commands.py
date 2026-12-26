@@ -201,7 +201,8 @@ def plan(command, context):
         from race_engineer import RaceEngineer
         view=context.get('pit_wall') or {}
         liters=RaceEngineer._pit_fuel_litres(view,context.get('snapshot') or {}) if view.get('active') else None
-        if (view.get('stops_needed')!=1 or view.get('fuel_next_stop_full') or liters is None or not 1<=liters<=150):
+        if (view.get('stops_needed')!=1 or view.get('fuel_next_stop_full') or view.get('finish_provisional')
+                or liters is None or not 1<=liters<=150):
             raise ValueError('한 번의 추가 급유로 완주하는 계획과 급유량이 확인돼야 합니다. 여러 번 정차하거나 급유가 필요하지 않은 경우 자동 설정하지 않습니다.')
         command.update(name=f'완주용 추가 급유량 {liters}리터 설정',calls=[(2,liters)],mask=0x10,wanted=0x10,fuel=liters)
     if 'fuel' in command:

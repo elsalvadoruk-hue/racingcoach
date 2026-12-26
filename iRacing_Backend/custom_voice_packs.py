@@ -233,6 +233,7 @@ class CustomVoicePacks:
             return {'text':row['text'],'audio_base64':'data:'+audio_mime(row)+';base64,'+base64.b64encode(data).decode('ascii')}
     def spotter(self,default=None):
         from spotter import VARIANTS
+        from race_radio import STATIC_CALLS, WHITE_FLAG_ONLY
         from oval_spotter import OPTIONAL_CLIPS
         with self.lock:
             clips={}
@@ -261,6 +262,14 @@ class CustomVoicePacks:
                         if choice:choices.append(choice)
                 if not choices:raise MissingCustomAudio('스포터 기본 음성이 없습니다. 설정 → 업데이트 → 빠진 음성 받기를 완료한 뒤 스포터를 다시 켜세요. 준비되지 않은 상황: '+key)
                 clips[key]={**choices[0],'variants':choices}
+                if key == 'white' and not any(WHITE_FLAG_ONLY in (c['text'], c.get('source_text')) for c in choices):
+                    # Keep the LMU rotation intact. A global white in iRacing must
+                    # never fall back to a clip declaring the player's final lap.
+                    check_lap, check_game = STATIC_CALLS['white'][:2]
+                    by_text = {c['text']: c for c in choices}
+                    clips[key]['flag_only'] = (by_text.get(check_game) or prepared_default(WHITE_FLAG_ONLY)
+                                               or by_text.get(check_lap) or prepared_default(check_game)
+                                               or prepared_default(check_lap))
             # Custom packs may supply only the first repair wording. The second
             # slot is used in the pit and must never fall back to "prepare to pit".
             repair = clips['repair']['variants']

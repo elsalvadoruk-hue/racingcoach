@@ -19,7 +19,8 @@ goto finished
 
 :no_python
 echo Python 3.10 or later was not found.
-echo Download racingcoach-setup-2.0.3.zip from the latest GitHub Releases page.
+echo For a first installation, download racingcoach-setup-*.zip from:
+echo https://github.com/elsalvadoruk-hue/racingcoach/releases/latest
 echo It includes Python and the screen. Extract it and run its installer.
 echo For a source installation instead:
 echo Install Python 3.12, run the installer bat file once, then try again.

@@ -47,7 +47,7 @@ class PresentationTests(unittest.TestCase):
 
     def test_short_known_straight_does_not_flash_and_next_corner_hides_early(self):
         self.corner('C1', .2)
-        self.assertEqual(self.tick(4., brake=0., throttle=1., workload_in_s=5.)['state'], 'waiting')
+        self.assertEqual(self.tick(4., brake=0., throttle=1., workload_in_s=4.9)['state'], 'waiting')
         result = self.tick(.1, workload_in_s=15.)
         self.assertEqual(result['state'], 'holding')
         self.assertEqual(self.tick(.1, workload_in_s=1.)['state'], 'busy')

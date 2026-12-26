@@ -2,11 +2,12 @@
 import math
 
 from instant_answers import instant_answer, number
-from radio_buttons import TOPICS as BUTTON_TOPICS, wordings as button_wordings
+from radio_buttons import TOPICS as BUTTON_TOPICS, wordings as button_wordings, read_answer
 from radio_phrases import build
 import local_question_details as details
 import local_question_audio as question_audio
-from precision_audio import fuel_caveat
+from precision_audio import fuel_caveat, wording
+from radio_audio import CALLS as RADIO_CALLS
 
 
 EXTRA_TOPICS = {
@@ -104,7 +105,11 @@ def enrich(topic, context, live):
                 {'lap': row['lap'], 'corners': [dict(c) for c in row['corners']]}
                 for row in getattr(corners, 'question_history', ())]
         if topic in ('incidents', 'incident_limit'):
-            context['question_incident_limit'] = getattr(getattr(live, 'radio', None), 'metadata', {}).get('incident_limit')
+            from race_result import incident_rules, next_incident_limit
+            rules = getattr(getattr(live, 'radio', None), 'metadata', {})
+            points = (context.get('snapshot') or {}).get('incidents')
+            context['question_incident_limit'] = next_incident_limit(rules, points) or rules.get('incident_limit')
+            context['question_incident_dq'] = incident_rules(rules).get('incident_dq')
         if topic == 'sof' and context.get('game')=='iracing':
             from live_formation import strength_of_field
             race=getattr(getattr(live,'pit_wall',None),'race',{}) or {}
@@ -135,6 +140,10 @@ def phrase(key, **values):
 
 
 def wordings(topic, context, style='default'):
+    if topic in ('fuel_add', 'fuel_finish', 'fuel_save'):
+        pit = context.get('pit_wall') or {}
+        if pit.get('fuel_quantity_status', 'CURRENT') != 'CURRENT' or pit.get('finish_provisional'):
+            return []
     if topic == 'race_focus':
         from race_focus import words
         return words(context, style)
@@ -170,7 +179,9 @@ def wordings(topic, context, style='default'):
         if limit is None or limit != int(limit) or not 1 <= limit <= 1000:
             return []
         if topic == 'incident_limit':
-            return [phrase('form_incident_limit', points=limit)]
+            dq = number(context.get('question_incident_dq'))
+            return [phrase('form_incident_limit', points=limit)] + (
+                [phrase('form_incident_dq', points=dq)] if dq is not None and dq > limit else [])
         if points is not None and points == int(points) and 0 <= points <= limit:
             return [phrase('incident_limit', points=points, left=limit-points)]
         return []
@@ -181,7 +192,15 @@ def wordings(topic, context, style='default'):
         if short is None or short < 0:
             return []
         if short > 0 and (view.get('fuel_evidence') or {}).get('verdict') != 'BORDERLINE':
+            if view.get('fuel_no_stop_longer') or short < 1:
+                # The shortage assumes an uninterrupted race. Speak only
+                # the actual order in litres, including in short answers.
+                return [RADIO_CALLS['fuel_short']]
             return [phrase('fuel_short_by', short=math.ceil(short))]
+        if view.get('fuel_no_stop_longer'):
+            # The general lap button gives the serviced distance. Do not
+            # pair it with the range of a car that has yet to refuel.
+            return [wording('fuel_borderline')] if short > 0 else []
         # No prepared yes/no sentence: read the range and finish distance as a
         # pair, never tell a driver to stop saving or change their pace.
         distance = button_wordings('fuel_range', context, style)
@@ -192,7 +211,7 @@ def wordings(topic, context, style='default'):
         amount = number(view.get('fuel_next_stop_l'))
         if amount is None or amount < 0:
             return []
-        if amount == 0:
+        if amount == 0 and not view.get('fuel_recommended_l'):
             return [phrase('pit_fuel_add', liters=0)]
         if view.get('fuel_next_stop_full') and not (number(view.get('tank_capacity_l')) or 0) > 0:
             return []
@@ -223,12 +242,15 @@ def _groups(topic, context, style, detail):
     if not words:
         return []
     caveat = fuel_caveat(topic, context.get('pit_wall') or {})
-    # Keep the caveat and the calculation atomic if a required clip is missing.
-    groups = [(topic, ([caveat] if caveat else []) + words)]
+    # Never read a calculation without its required caveat.
+    groups = [(topic, ([caveat] if caveat and caveat not in words else []) + words)]
     if topic == 'fuel_finish' and (number((context.get('pit_wall') or {}).get('fuel_finish_shortfall_l')) or 0) > 0:
         extra = wordings('fuel_add', context, style)
         if extra:
-            groups.append(('fuel_add', extra))
+            # Only the actual order includes reserve and the effect of the stop.
+            # Keep a required caveat with the order even if a clip is missing.
+            warning = [] if caveat == wording('fuel_borderline') else [RADIO_CALLS['fuel_short']]
+            groups = [('fuel_add', ([caveat] if caveat else []) + warning + extra)]
     elif topic in ('catch_ahead', 'defend_time'):
         extra = button_wordings('laps', context, style)
         if extra:
@@ -265,7 +287,9 @@ def _groups(topic, context, style, detail):
             groups.append((topic, [('strategy', details.LINES['fuel_basis'])]))
             if (number((context.get('pit_wall') or {}).get('fuel_reserve_l')) or 0) > 0:
                 groups.append((topic, [('strategy', details.LINES['fuel_reserve'])]))
-            extra = button_wordings('fuel_average', context, style) + button_wordings('laps', context, style)
+            extra = button_wordings('fuel_average', context, style)
+            if topic != 'fuel_finish' or not (context.get('pit_wall') or {}).get('fuel_no_stop_longer'):
+                extra += button_wordings('laps', context, style)
             if extra:
                 groups.append((topic, extra))
         elif topic in ('corner_loss', 'corner_gain', 'corner_repeat'):
@@ -320,20 +344,31 @@ def render(topic, context, buttons, *, detail='default'):
         groups.extend(prepared)
     for item, candidates in groups:
         candidates = [question_audio.select(role, text, packs, detail=detail) for role, text in candidates]
-        clips = []
+        clips, audible = [], []
         try:
             for role, text in candidates:
                 fuel_take = button_fuel_audio.by_wording().get(text) if role == 'strategy' else None
-                clips.append(buttons.read_clip(fuel_take[0] if fuel_take else item, role, text))
+                clip, said = read_answer(buttons, fuel_take[0] if fuel_take else item, role, text, context)
+                clips.append(clip)
+                audible.append(said)
         except (OSError, ValueError, KeyError):
             if TOPICS[item][1] not in missing_audio:
                 missing_audio.append(TOPICS[item][1])
             display.extend(text for _, text in candidates)
+            # A complete warning is useful without the fill clip. Never do
+            # the reverse or read a partial target or service instruction.
+            if (item == 'fuel_add' and clips and len(clips) == len(candidates) - 1
+                    and candidates[-2] in (wording('fuel_borderline'), RADIO_CALLS['fuel_short'])):
+                for (_, text), clip in zip(candidates[:-1], clips):
+                    if text not in seen:
+                        seen.add(text)
+                        parts.append(clip)
+                        spoken.append(text)
             continue
-        for (_, text), clip in zip(candidates, clips):
+        for (_, text), clip, said in zip(candidates, clips, audible):
             if text not in seen:
                 parts.append(clip)
-                spoken.append(text)
+                spoken.append(said)
                 display.append(text)
                 seen.add(text)
     if topic == 'race_focus' and display:
@@ -357,5 +392,6 @@ def render(topic, context, buttons, *, detail='default'):
         explanation.append(explanation_line(key))
     display.extend(line for line in explanation + data_notes if line not in display)
     return {'parts': parts, 'spoken': spoken, 'display': display,
+            'fuel_plan': any(item in ('fuel_add', 'fuel_finish', 'fuel_save') for item, _ in groups),
             'missing_data': missing_data, 'missing_audio': missing_audio,
             'answer_evidence': evidence, 'explanation': explanation, 'data_notes': data_notes, 'detail': detail}

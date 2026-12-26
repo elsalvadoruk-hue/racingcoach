@@ -52,7 +52,7 @@ test('queued feedback retains the loaded frontend and originating backend versio
   expect(event.backend_version).toBe('2.1.2');
 });
 
-test.each(['control_bias_forward','setup_rear_arb_pit'])('%s playback starts notify the HUD immediately while ordinary logs stay batched', async key => {
+test.each(['control_bias_forward','setup_rear_arb_pit','time_60','laps_5'])('%s playback starts notify the HUD immediately while ordinary logs stay batched', async key => {
   const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
   act(() => result.current({ event_id: 'lap', key: 'lap_time' }, 'started'));
   expect(fetch).not.toHaveBeenCalled();
@@ -165,4 +165,24 @@ test('unknown receipts are not attributed to another drive or counted as queue d
   const events = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).events[0]);
   expect(events.map(e => e.diagnostics_unconfirmed || 0)).toEqual([0, 0, 0, 1]);
   expect(events.map(e => e.diagnostics_dropped)).toEqual([0, 0, 0, 0]);
+});
+
+test('a FastAPI 422 identifies only the invalid event, keeps later receipts and counts the drop', async () => {
+  fetch.mockImplementation(async (_url, options) => {
+    const events = JSON.parse(options.body).events;
+    const bad = events.findIndex(event => event.distance_pct === -1);
+    return bad < 0 ? { ok: true } : { ok: false, status: 422, json: async () => ({
+      detail: [{ loc: ['body', 'events', bad, 'distance_pct'], type: 'greater_than_equal' }],
+    }) };
+  });
+  const { result } = renderHook(() => useRadioDiagnostics('http://synthetic'));
+  act(() => {
+    result.current({ event_id: 'off-track', run_id: 'A', distance_pct: -1 }, 'observed');
+    result.current({ event_id: 'ok', run_id: 'A', distance_pct: .45 }, 'completed');
+  });
+  await act(async () => jest.advanceTimersByTime(1000));
+  await act(async () => jest.advanceTimersByTime(1000));
+  const sent = JSON.parse(fetch.mock.calls.at(-1)[1].body).events;
+  expect(sent.map(event => event.event_id)).toEqual(['ok']);
+  expect(sent[0].diagnostics_dropped).toBe(1);
 });

@@ -230,6 +230,12 @@ class TirePerformance:
             self._invalidate('unknown_conditions')
             self.previous = self.active = None
             return
+        # LMU's live adapter cannot establish vertical load from speed and yaw.
+        if s.game == 'lmu' and any(finite(rows[-1].get(k)) is None for k in
+                                    ('lat_accel_mps2','long_accel_mps2','vert_accel_mps2')):
+            self._invalidate('lmu_acceleration_unavailable')
+            self.previous = self.active = None
+            return
         if key != self.key:
             self.key = key
             self.controls = tuple(finite(rows[-1].get(k)) for k in ('abs_setting','tc_setting','brake_bias'))
@@ -262,9 +268,15 @@ class TirePerformance:
             self.incidents = row['incidents']
         numeric = [finite(row.get(k)) for k in ('distance_pct','speed_mps','steering_rad','yaw_rate',
                    'brake','throttle','lat_accel_mps2','long_accel_mps2','vert_accel_mps2')]
+        known = row.get('incidents') is not None
+        if s.game == 'lmu':
+            from lmu_frame import comparison_evidence
+            impact = finite(row.get('lmu_last_impact_et'))
+            known = (comparison_evidence(row) and row.get('track_surface')==3 and row.get('session_state')==4
+                     and row.get('car_left_right')==1 and (not impact or at-impact>8))
         if (any(v is None for v in numeric) or row.get('on_track') is not True
                 or row.get('on_pit_road') is not False or row.get('is_replay') is not False
-                or row.get('car_left_right') not in (0,1) or row.get('incidents') is None
+                or row.get('car_left_right') not in (0,1) or not known
                 or row.get('session_flags') is None or int(row['session_flags']) & 0xC108 or at < self.cool_until
                 or tuple(finite(row.get(k)) for k in ('abs_setting','tc_setting','brake_bias')) != self.controls):
             self.active = None

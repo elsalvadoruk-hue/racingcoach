@@ -42,6 +42,117 @@ class RaceRadioTests(unittest.TestCase):
     def keys(self):
         return [e['key'] for e in self.events()]
 
+    def test_a_reminder_the_driver_is_hearing_is_not_said_again(self):
+        def new(group, known):
+            return [e['spoken_text'] for e in self.events() if e['group'] == group and e['id'] not in known]
+        for kind, start, end in (('time', 'completed', 0), ('time', 'interrupted', 1), ('time', None, 1),
+                                 ('laps', 'completed', 0), ('laps', 'interrupted', 1), ('laps', None, 1)):
+            with self.subTest(kind=kind, start=start):
+                self.setUp()
+                self.tick(session_flags=0x10040000)
+                field, group = (('session_time_remaining_s', 'time_remaining') if kind == 'time' else
+                                ('session_laps_remaining', 'laps_remaining'))
+                self.tick(**{field: 61 if kind == 'time' else 6})
+                self.tick(**{field: 60 if kind == 'time' else 5})
+                event = next(e for e in self.events() if e['group'] == group)
+                for i in range(1, 121):
+                    self.tick(**{field: 60 - i/10 if kind == 'time' else 5 if i < 90 else 4})
+                    if start and i == 85:
+                        self.assertIsNotNone(self.radio.get(event['id'], self.now))
+                        self.radio.delivery(event['id'], 'started')
+                    if start and i == 110:
+                        self.assertEqual(new(group, {event['id']}), [])
+                        self.radio.delivery(event['id'], start)
+                self.assertEqual(len(new(group, {event['id']})), end)
+
+    def test_a_short_gap_or_a_late_start_notice_does_not_repeat_a_reminder(self):
+        for kind in ('time', 'laps'):
+            for case, seen in (('gap', 1), ('late', 1), ('never heard', 2)):
+                with self.subTest(kind=kind, case=case):
+                    self.setUp()
+                    self.tick(session_flags=0x10040000)
+                    field, group = (('session_time_remaining_s', 'time_remaining') if kind == 'time' else
+                                    ('session_laps_remaining', 'laps_remaining'))
+                    self.tick(**{field: 61 if kind == 'time' else 6})
+                    self.tick(**{field: 60 if kind == 'time' else 5})
+                    event = next(e for e in self.events() if e['group'] == group)
+                    ids, i = {event['id']}, 0
+                    while i < 125:
+                        step = 11 if case == 'gap' and i == 87 else 1          # 1.1 s without a sample
+                        i += step
+                        self.tick(advance=step/10, **{field: 60 - i/10 if kind == 'time' else 5 if i < 90 else 4})
+                        if case == 'gap' and i == 85:
+                            self.radio.delivery(event['id'], 'started')
+                        if case == 'gap' and i == 110 or case == 'late' and i == 112:
+                            self.radio.delivery(event['id'], 'completed')
+                        if case == 'late' and i == 103:                         # it began at 9.5 s
+                            self.radio.delivery(event['id'], 'started')
+                            self.assertEqual([e for e in self.events() if e['group'] == group], [])
+                        if case != 'late' or i > 103:
+                            ids |= {e['id'] for e in self.events() if e['group'] == group}
+                    self.assertEqual(len(ids), seen)
+
+    def late(self, kind):
+        """A reminder and, ten seconds later, its newer wording. The first one's start is not known yet."""
+        self.setUp()
+        self.tick(session_flags=0x10040000, session_time_remaining_s=200, session_laps_remaining=6 if kind != 'time' else 20)
+        first = dict(time=dict(session_time_remaining_s=60), laps=dict(session_laps_remaining=5),
+                     both=dict(session_time_remaining_s=60, session_laps_remaining=5))[kind]
+        if 'session_time_remaining_s' in first:
+            self.tick(session_time_remaining_s=61)
+        self.tick(**first)
+        old = {e['group']: e for e in self.events() if e['group'] in ('time_remaining', 'laps_remaining')}
+        for i in range(1, 103):
+            self.tick(**{k: v - i/10 if v == 60 else 5 if i < 90 else 4 for k, v in first.items()})
+        return old, first
+
+    def left(self):
+        return sorted(e['spoken_text'] for e in self.events() if e['group'] in ('time_remaining', 'laps_remaining'))
+
+    def test_a_reminder_cut_off_after_a_late_start_is_said_again(self):
+        for kind, text in (('time', '1분 미만 남았습니다.'), ('laps', '4랩 남았습니다.')):
+            for status, dropped, kept in (('interrupted', 0, [text]), ('failed', 0, [text]), ('completed', 1, [text]),
+                                          ('completed', 0, [])):
+                with self.subTest(kind=kind, status=status, dropped=dropped):
+                    (old, first), ids = self.late(kind), set()
+                    old, = old.values()
+                    ids = {e['id'] for e in self.events()}
+                    self.radio.delivery(old['id'], 'started')
+                    self.assertEqual(self.left(), [])
+                    self.tick(advance=.2, **{k: 49.6 if v == 60 else 4 for k, v in first.items()})
+                    self.radio.delivery(old['id'], status, dropped_parts=dropped)
+                    self.tick(advance=.1, **{k: 49.5 if v == 60 else 4 for k, v in first.items()})
+                    self.assertEqual(self.left(), kept)
+                    self.assertTrue(all(e['id'] not in ids for e in self.events() if e['group'] == old['group']))
+
+    def test_a_second_attempt_at_the_same_reminder_still_replaces_the_newer_wording(self):
+        for kind in ('time', 'laps'):
+            for statuses in (('failed', 'started', 'completed'), ('started', 'interrupted', 'started', 'completed')):
+                with self.subTest(kind=kind, statuses=statuses):
+                    old, _ = self.late(kind)
+                    old, = old.values()
+                    for status in statuses:
+                        self.radio.delivery(old['id'], status)
+                    self.assertEqual(self.left(), [])
+
+    def test_a_late_start_only_silences_its_own_newer_wording(self):
+        old, _ = self.late('both')
+        self.assertEqual(self.left(), ['1분 미만 남았습니다.', '4랩 남았습니다.'])
+        self.radio.delivery(old['time_remaining']['id'], 'started')
+        self.assertEqual(self.left(), ['4랩 남았습니다.'])
+        # The last lap is a message of its own, not a newer wording of two laps.
+        self.setUp()
+        self.tick(session_flags=0x10040000, session_laps_remaining=3)
+        self.tick(session_laps_remaining=2)
+        two = next(e for e in self.events() if e['group'] == 'laps_remaining')
+        for _ in range(300):
+            self.tick(session_laps_remaining=2)
+        self.tick(session_laps_remaining=1)
+        one = [e['id'] for e in self.events() if e['key'] == 'laps_1']
+        self.assertEqual(len(one), 1)
+        self.radio.delivery(two['id'], 'started')
+        self.assertEqual([e['id'] for e in self.events() if e['key'] == 'laps_1'], one)
+
     def test_pit_service_is_announced_once_per_visit_through_gaps_and_status_changes(self):
         def issued(key):
             return self.radio.variant_counts.get(key, 0)

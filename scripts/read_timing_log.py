@@ -41,7 +41,7 @@ def progress(car):
 
 def time_at(points, value):
     for (t0, p0), (t1, p1) in zip(points, list(points)[1:]):
-        if p0 <= value <= p1 and p1 > p0:
+        if p0 <= value <= p1 and p1 > p0 and 0 < t1 - t0 <= 2.5:
             return t0 + (t1 - t0) * (value - p0) / (p1 - p0)
     return None
 
@@ -66,11 +66,16 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding='utf-8')
     path = Path(args.file) if args.file else None
     if path is None:
-        files = sorted((ROOT / 'data' / 'timing-logs').glob('timing-*.jsonl.gz'), key=lambda p: p.stat().st_mtime)
+        from app_settings import timing_log_dir
+        folder = timing_log_dir()
+        files = sorted(folder.glob('timing-*.jsonl.gz'), key=lambda p: p.stat().st_mtime)
         if not files:
-            print('기록 파일이 없습니다 (data/timing-logs).')
+            print(f'기록 파일이 없습니다 ({folder}).')
             return 1
         path = files[-1]
+    if args.csv and Path(args.csv).exists() and path.samefile(args.csv):
+        print('CSV 출력 파일은 원본 로그와 달라야 합니다.')
+        return 1
     header, rows = timing_log.read(path)
     print(f'파일: {path.name}  트랙: {header.get("track")}  행: {len(rows)}')
     green = [row for row in rows if row.get('state') == 4]
@@ -131,12 +136,15 @@ def main(argv=None) -> int:
     for row in rows:
         t = row['t']
         cars = {c['idx']: c for c in row['c']}
+        for idx in tracks.keys() - cars.keys():
+            del tracks[idx]
         for car in row['c']:
             p = progress(car)
             if p is None or car.get('on_pit_road'):
+                tracks.pop(car['idx'], None)
                 continue
             track = tracks[car['idx']]
-            if track and p < track[-1][1]:
+            if track and (p < track[-1][1] or not 0 < t - track[-1][0] <= 2.5):
                 track.clear()                                 # reset / tow: positions are not continuous
             track.append((t, p))
             while track and t - track[0][0] > HISTORY_S:

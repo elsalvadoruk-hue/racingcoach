@@ -13,6 +13,8 @@ export function ClosedLoopCoachPanel({ coach, currentFile, memory }) {
   const personalization = coach.personalization || {};
   const setup = coach.top_setup_candidate;
   const recovery = focus?.estimated_recovery_s;
+  const variability = coach.natural_variability;
+  const measuredSigma = variability?.valid_laps < 2 ? null : variability?.robust_sigma_s ?? variability?.natural_variability_s;
   const changeTarget = setup
     ? (hasSetupNumericValue(setup.value)
       ? `${formatSetupNumber(setup.value)} ${setup.unit || ''}`.trim()
@@ -46,7 +48,7 @@ export function ClosedLoopCoachPanel({ coach, currentFile, memory }) {
       <div className="grid gap-3 md:grid-cols-3">
         <div className="rounded-xl border border-border bg-background/45 p-3">
           <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">현재 자연 편차</div>
-          <div className="mt-1 font-mono text-lg font-semibold text-foreground">±{Number(coach.natural_variability?.natural_variability_s || 0).toFixed(3)} s</div>
+          <div className="mt-1 font-mono text-lg font-semibold text-foreground">{measuredSigma == null ? '미측정' : '±' + Number(measuredSigma).toFixed(3) + ' s'}</div>
           <div className="mt-1 text-xs text-muted-foreground">표본 {coach.natural_variability?.valid_laps || 0}랩 · {coach.natural_variability?.confidence_label || 'NO_DATA'} 신뢰도</div>
         </div>
         <div className="rounded-xl border border-primary/20 bg-primary/10 p-3">

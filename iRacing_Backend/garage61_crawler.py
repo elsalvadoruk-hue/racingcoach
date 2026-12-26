@@ -547,14 +547,13 @@ def bind_rows_to_local_csv(rows: list[dict[str, Any]], reference_dir: Path) -> i
 
 
 def load_catalog(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"schema_version": 2, "laps": {}, "context_scans": {}}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except FileNotFoundError:
         return {"schema_version": 2, "laps": {}, "context_scans": {}}
-    if not isinstance(payload, dict):
-        return {"schema_version": 2, "laps": {}, "context_scans": {}}
+    if not isinstance(payload, dict) or any(key in payload and not isinstance(payload[key], dict)
+                                            for key in ("laps", "context_scans")):
+        raise ValueError("Garage61 목록 형식이 잘못되었습니다.")
     if not isinstance(payload.get("laps"), dict):
         payload["laps"] = {}
     if not isinstance(payload.get("context_scans"), dict):
@@ -618,6 +617,10 @@ def _car_label_matches(option: str, desired: str) -> bool:
     desired_token = name_token(desired)
     if option_token and desired_token and option_token == desired_token:
         return True
+    classes = {"gt3", "gt4", "cup"}
+    option_class, desired_class = classes.intersection(words(option)), classes.intersection(words(desired))
+    if option_class and desired_class and option_class != desired_class:
+        return False
     ignored = {"gt3", "evo", "car", "the"}
     wanted = [token for token in words(desired) if token not in ignored]
     if not wanted:

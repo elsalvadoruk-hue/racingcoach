@@ -116,7 +116,7 @@ class PitCycles:
                 car, me = cars[rival], cars[own]
                 key = 'pit_cycle_ahead' if pair.before < 0 else 'pit_cycle_behind'
                 stop = pair.visits[own].entered
-                if stop != self.heard_stop:
+                if stop != self.heard_stop and me.rank and car.rank and me.rank != car.rank and (me.rank > car.rank) == (pair.before < 0):
                     candidates.append((abs(me.rank - car.rank) != 1, abs(me.progress - car.progress),
                                        key, (stop, rival, car.rank)))
         if candidates:
@@ -145,14 +145,21 @@ class PitCycles:
             return at - pair.start <= 360
         if any(v.returned is None or v.returned == at for v in pair.visits.values()):
             return True
-        car = cars[rival]
-        if order(cars[own], car) != -pair.before or (pair.samples and car.rank != pair.rank_after):
+        car, me = cars[rival], cars[own]
+        delta = car.progress - me.progress
+        if car.group != me.group or abs(delta) >= .45 or delta * pair.before >= 0 or (pair.samples and car.rank != pair.rank_after):
             return False
+        if pair.confirmed is not None:
+            return at - pair.confirmed <= 20
+        if order(me, car) != -pair.before:
+            pair.samples = 0  # the four confirming samples must follow each other
+            # iRacing corrects the class position at the next line, up to a lap after both cars are back.
+            return at - max(v.returned for v in pair.visits.values()) <= 360
         pair.samples += 1
         pair.rank_after = car.rank
         if pair.samples == 4:
             pair.confirmed = at
-        return pair.confirmed is None or at - pair.confirmed <= 20
+        return True
 
     def valid(self, key, token, sample):
         at = num(sample.get('session_time'))

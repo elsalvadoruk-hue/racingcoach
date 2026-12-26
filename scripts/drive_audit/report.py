@@ -14,6 +14,40 @@ RECEIVE = dict(receive_stale='원천 갱신 지연', receive_backend_peak='처�
                receive_stale_frame='오래된 프레임',receive_transport_delay='전송 지연 추정')
 
 
+STATUS = dict(observed='맞음',review='결함 의심',limited='한 랩분 초과',unknown='미검증',error='재생 오류')
+
+
+def replays(runs):
+    """Show fuel advice separately for each learning condition."""
+    races_run = [r for r in runs if r.get('session')=='Race']
+    lines = ['## 연료 추천', '',
+             '현재 코드로 경기를 다시 재생한 결과입니다. 미검증은 확인할 자료가 부족하다는 뜻입니다.', '',
+             '| 항목 | 경기 | ' + ' | '.join(STATUS.values()) + ' |', '|---|---:|' + '---:|'*len(STATUS)]
+    cases, rows = {}, []
+    for r in races_run:
+        for e in r.get('fuel', ()):
+            if e['details'].get('source') == 'history':
+                continue
+            case = e['details'].get('condition') or '재생하지 못함'
+            cases.setdefault(case,Counter())[e['status']] += 1
+            if e['status'] != 'unknown':
+                rows.append((r,e))
+    for case,found in cases.items():
+        lines.append(f'| 연료 · {case} | {sum(found.values())} | ' + ' | '.join(str(found[s]) for s in STATUS) + ' |')
+    if rows:
+        lines += ['', '| 실행 | 트랙 | 항목 | 조건 | 결과 | 내용 |', '|---|---|---|---|---|---|']
+        for r,e in rows:
+            d = e['details']
+            facts = (f" 추천 {d['recommended_l']} L, 필요 {d['needed_l']} L." if d.get('needed_l') is not None else
+                     f" {d['error']} {d['location']}" if 'error' in d else '')
+            if d.get('hidden_s'):
+                facts += f" 진입 {d['hidden_s']}초 전부터는 화면에 없었습니다."
+            case = d.get('condition') or '-'
+            lines.append(f"| {r['run'][:8]} | {r['track']} | 연료 | {case} | "
+                         f"{STATUS[e['status']]} | {e['reason']}{facts} |")
+    return lines + ['']
+
+
 def write(report, folder):
     folder.mkdir(parents=True,exist_ok=False)
     (folder/'result.json').write_text(json.dumps(report,ensure_ascii=False,allow_nan=False),encoding='utf8')
@@ -21,6 +55,7 @@ def write(report, folder):
              '최초 지연 원인과 긴 경기의 연속성은 미확인입니다. 수신 관련 검토 대상 세션은 다음과 같습니다. '
              '보관 표본 사이의 간격만으로 실제 수신 장애를 확정할 수 없습니다.', '']
     groups = {key:[r for r in report['runs'] if r['game']==key and 'error' not in r] for key in LABELS}
+    lines[2:2] = replays([r for runs in groups.values() for r in runs])
     for game,runs in groups.items():
         receive = Counter(x for r in runs for x in {e['kind'] for e in r['delivery']
                           if e['kind'].startswith('receive_') and e['status'] in ('review','conflict')})
@@ -103,7 +138,7 @@ def write(report, folder):
         out = csv.writer(f)
         out.writerow(['game','run','section','t','kind','status','reason','details'])
         for r in report['runs']:
-            for section in ('delivery','expected','simulation'):
+            for section in ('delivery','expected','simulation','fuel'):
                 for e in r.get(section,[]):
                     out.writerow([r['game'],r['run'],section,e['t'],e['kind'],e['status'],e['reason'],
                                   json.dumps(e['details'],ensure_ascii=False)])

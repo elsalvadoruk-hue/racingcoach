@@ -130,7 +130,7 @@ class SlipQuestionLanguageTests(unittest.TestCase):
                 self.assertFalse(result['corrections'])
                 self.assertIsNone(pit.parse(raw))
                 self.assertIsNone(select(raw,'피트 급유 15리터','iracing'))
-        self.assertIsNone(classify('방금 코너 어땠어','lmu')['topic'])
+        self.assertEqual(classify('방금 코너 어땠어','lmu')['topic'],'slip_recent')
 
     def test_other_subject_time_negation_compounds_and_pit_commands_are_not_recent_slip(self):
         for raw in ('방금 어땠어', '지난 랩 코너 어땠어', '어제 방금 코너 어땠어',

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
+import { lapKeyForRows, parseLapChoice } from '../analysis/analysisShared';
+
 // Expert view: several laps of the file on one distance axis, MoTeC/Mu style. Pick laps and channels,
 // read every lap's value under the cursor, drag across the chart to zoom, or jump to a corner.
 // Data: /api/lap-overlay (the analysis' own lap grids); gaps stay gaps.
@@ -34,8 +36,10 @@ export function defaultLaps(laps, preferred = []) {
   const complete = laps.filter((lap) => finite(lap.lap_time_s));
   const valid = complete.filter((lap) => lap.status === 'VALID' || lap.measurement_eligible === true).sort((a, b) => a.lap_time_s - b.lap_time_s);
   const picked = [];
-  [...preferred, ...valid.map((lap) => lap.lap_number)].forEach((number) => {
-    if (number != null && !picked.includes(number) && complete.some((lap) => lap.lap_number === number) && picked.length < 4) picked.push(number);
+  const key = lapKeyForRows(laps);
+  const available = new Set(complete.map(key));
+  [...preferred, ...valid.map(key)].forEach(id => {
+    if (available.has(id) && !picked.includes(id) && picked.length < 4) picked.push(id);
   });
   return picked;
 }
@@ -56,6 +60,12 @@ function AddLaps({ otherFiles, references, loadLaps, onAdd, full }) {
     return () => { live = false; };
   }, [file, loadLaps]);
   if (!otherFiles.length && !references.length) return null;
+  const fileKey = lapKeyForRows(fileLaps);
+  const addLap = () => {
+    const { number, range } = parseLapChoice(lap);
+    onAdd({ source: 'IBT', filename: file, lap: number, ...(range ? { sample_range: range } : {}) });
+    setLap('');
+  };
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3" data-testid="lap-overlay-add">
       <span className="text-xs font-semibold text-muted-foreground">다른 랩 더하기 (최대 {MAX_EXTRA}개 · 같은 트랙·레이아웃)</span>
@@ -67,9 +77,9 @@ function AddLaps({ otherFiles, references, loadLaps, onAdd, full }) {
           </select>
           <select value={lap} onChange={(event) => setLap(event.target.value)} aria-label="그 파일의 랩" disabled={!fileLaps.length} className="rounded-lg border border-border bg-background px-2 py-1.5 text-sm">
             <option value="">랩</option>
-            {fileLaps.map((item) => <option key={item.lap_number} value={item.lap_number} disabled={item.measurement_eligible === false}>랩 {item.lap_number} · {lapTime(item.lap_time_s)}{item.measurement_eligible === true ? ' (유효성 확인 필요)' : item.measurement_eligible === false ? ' (측정 자료 부족)' : item.valid ? '' : ' (무효)'}</option>)}
+            {fileLaps.map((item) => <option key={fileKey(item)} value={fileKey(item)} disabled={item.measurement_eligible === false}>랩 {item.lap_number} · {lapTime(item.lap_time_s)}{item.measurement_eligible === true ? ' (유효성 확인 필요)' : item.measurement_eligible === false ? ' (측정 자료 부족)' : item.valid ? '' : ' (무효)'}</option>)}
           </select>
-          <button type="button" disabled={!file || !lap || full} onClick={() => { onAdd({ source: 'IBT', filename: file, lap: Number(lap) }); setLap(''); }}
+          <button type="button" disabled={!file || !lap || full} onClick={addLap}
             className="rounded-lg border border-border px-2.5 py-1.5 text-sm disabled:opacity-40">이 랩 더하기</button>
         </div>
       )}
@@ -160,7 +170,7 @@ export function PanBar({ range, onChange, wheelPan = true, controls = 'lap-overl
   );
 }
 
-const extraKey = (extra) => (extra.source === 'IBT' ? `ibt:${extra.filename}#${extra.lap}` : `g61:${extra.filename}`);
+const extraKey = (extra) => (extra.source === 'IBT' ? `ibt:${extra.filename}#${extra.lap}${extra.sample_range ? '@' + extra.sample_range.join(':') : ''}` : `g61:${extra.filename}`);
 
 export default function LapOverlay({ laps = [], corners = [], preferredLaps = [], preferredExtras = [], preferredBaseKey = null, load, otherFiles = [], references = [], loadLaps, fillHeight = false, readoutGroupSize = 0 }) {
   const complete = useMemo(() => laps.filter((lap) => finite(lap.lap_time_s)), [laps]);
@@ -183,17 +193,21 @@ export default function LapOverlay({ laps = [], corners = [], preferredLaps = []
   const [history, setHistory] = useState([]);
   const svgRef = useRef(null);
   const [chartSize, setChartSize] = useState(null);
-  const lapKey = laps.map((lap) => lap.lap_number).join(',');
+  const keyFor = lapKeyForRows(laps);
+  const lapKey = laps.map(keyFor).join(',');
 
   useEffect(() => { setChosen(defaultLaps(laps, preferredLaps)); setExtras(preferredExtras.slice(0, MAX_EXTRA)); setBaseKey(preferredBaseKey); setRange([0, 1]); setFetchRange([0, 1]); setHistory([]); setCorner(''); }, [lapKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     let live = true;
-    if (!load || (!chosen.length && !extras.length)) { setData(null); return undefined; }
+    if (!load || (!chosen.length && !extras.length)) { setData(null); setLoading(false); setError(''); return undefined; }
     setLoading(true); setError('');
     const shownWidth = Math.max(1e-6, rangeRef.current[1] - rangeRef.current[0]);
     const points = Math.min(4000, Math.max(300, Math.round(1500 * ((fetchRange[1] - fetchRange[0]) / shownWidth))));
-    load({ laps: chosen, extra: extras.map(({ source, filename, lap }) => ({ source, filename, lap })), base_key: baseKey,
+    const selections = chosen.map(id => parseLapChoice(id));
+    const ranges = selections.map(selection => selection.range);
+    load({ laps: selections.map(selection => selection.number), ...(ranges.some(Boolean) ? { lap_ranges: ranges } : {}),
+      extra: extras.map(({ source, filename, lap, sample_range }) => ({ source, filename, lap, ...(sample_range ? { sample_range } : {}) })), base_key: baseKey,
       start_pct: fetchRange[0], end_pct: fetchRange[1], points })
       .then((payload) => { if (live) { setData(payload); setCursor(null); } })
       .catch((failure) => { if (live) setError(failure?.message || '랩 자료를 불러오지 못했습니다.'); })
@@ -369,18 +383,19 @@ export default function LapOverlay({ laps = [], corners = [], preferredLaps = []
         </div>
         <div className="overlay-lap-list flex flex-wrap gap-2" role="group" aria-label="겹쳐 볼 랩 목록" tabIndex={0}>
           {complete.map((lap) => {
-            const on = chosen.includes(lap.lap_number);
-            const isBase = on && baseOf === String(lap.lap_number);
+            const id = keyFor(lap);
+            const on = chosen.includes(id);
+            const isBase = on && baseOf === String(id);
             return (
-              <span key={lap.lap_number} className={`inline-flex items-center overflow-hidden rounded-lg border text-sm ${on ? 'border-foreground/40' : 'border-border opacity-70'}`}>
-                <button type="button" aria-pressed={on} onClick={() => toggleLap(lap.lap_number)} className="inline-flex items-center gap-2 px-2.5 py-1.5">
-                  <span className="h-2.5 w-2.5 rounded-full" style={{ background: on ? colourOf(lap.lap_number) : 'transparent', border: '1px solid currentColor' }} />
+              <span key={id} className={`inline-flex items-center overflow-hidden rounded-lg border text-sm ${on ? 'border-foreground/40' : 'border-border opacity-70'}`}>
+                <button type="button" aria-pressed={on} onClick={() => toggleLap(id)} className="inline-flex items-center gap-2 px-2.5 py-1.5">
+                  <span className="h-2.5 w-2.5 rounded-full" style={{ background: on ? colourOf(id) : 'transparent', border: '1px solid currentColor' }} />
                   <span className="font-mono">랩 {lap.lap_number}</span>
                   <span className="font-mono text-xs text-muted-foreground">{lapTime(lap.lap_time_s)}</span>
                   {lap.status !== 'VALID' && <span className="text-xs text-warning">{lap.measurement_eligible ? '유효성 확인 필요' : '무효'}</span>}
                 </button>
                 {on && (
-                  <button type="button" aria-label={`랩 ${lap.lap_number}을 기준으로`} title="시간 차이의 기준 랩" onClick={() => setBaseKey(String(lap.lap_number))}
+                  <button type="button" aria-label={`랩 ${lap.lap_number}을 기준으로`} title="시간 차이의 기준 랩" onClick={() => setBaseKey(String(id))}
                     className={`border-l border-border px-2 py-1.5 ${isBase ? 'text-warning' : 'text-muted-foreground hover:text-foreground'}`}>★</button>
                 )}
               </span>
